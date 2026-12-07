@@ -9,6 +9,9 @@ import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
 import base.endpoint_id;
+import lookup.attrs;
+import lookup.pkarr;
+import lookup.dns;
 import relay.proto;
 import relay.handshake;
 import relay.client;
