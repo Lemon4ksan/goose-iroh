@@ -104,7 +104,9 @@ fn test_spki_and_secret_key() {
     assert(!ok_bad);
 
     let sig = iroh_base::secret_key_sign(sk, "iroh-phase1");
-    assert(core::ed25519_verify(pub_id.bytes, "iroh-phase1", sig));
+    assert(iroh_base::endpoint_id_verify(pub_id, "iroh-phase1", sig[..]));
+    assert(!iroh_base::endpoint_id_verify(pub_id, "iroh-wrong", sig[..]));
+    assert(!iroh_base::endpoint_id_verify(pub_id, "iroh-phase1", "short"));
 
     iroh_base::zeroize_secret_key(sk);
     let zeros: u8[32] = [0; 32];

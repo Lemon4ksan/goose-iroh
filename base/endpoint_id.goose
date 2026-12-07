@@ -138,6 +138,16 @@ fn secret_key_sign(sk: const SecretKey&, message: const u8[:]) -> u8[64] {
     return core::ed25519_sign(sk.seed, message);
 }
 
+// Verifies a 64-byte Ed25519 signature against `id` and `message` (RFC 8032 §5.1.7).
+fn endpoint_id_verify(id: const EndpointId&, message: const u8[:], signature: const u8[:]) -> bool {
+    guard signature.len == 64 else { return false; }
+    var sig64: u8[64] = [0; 64];
+    for i in 64 {
+        sig64[i] = signature[i];
+    }
+    return core::ed25519_verify(id.bytes, message, sig64);
+}
+
 // Wipes secret seed material cleanly in memory.
 fn zeroize_secret_key(sk: SecretKey&) {
     core::secure_zeroize_32(sk.seed);
