@@ -336,10 +336,59 @@ fn test_negative_boundaries() {
     assert(!st_c2.connected && st_s2.closed > 0);
 }
 
+fn test_family_selection_and_config_bounds() {
+    // 1. Unframed raw ALPN string must be rejected by endpoint_bind
+    var raw_alpn_cfg = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_udp: false, .. };
+    assert(raw_alpn_cfg.alpn_wire.try_set("iroh/raw"));
+    let _, e_raw = ie::endpoint_bind(raw_alpn_cfg);
+    assert(e_raw == ie::IrohEndpointError.InvalidConfig);
+
+    // 2. IPv4 UDP endpoint skips incompatible [::1] + unspecified 0.0.0.0/:: and picks 127.0.0.1
+    let cfg_c = make_loopback_cfg(TEST_ALPN, true);
+    let cfg_s = make_loopback_cfg(TEST_ALPN, true);
+    var ep_c, err_c = ie::endpoint_bind(cfg_c);
+    var ep_s, err_s = ie::endpoint_bind(cfg_s);
+    assert(err_c == ie::IrohEndpointError.None && err_s == ie::IrohEndpointError.None);
+    defer ie::endpoint_close(ep_c);
+    defer ie::endpoint_close(ep_s);
+
+    let v6_lo, ok_v6 = core::parse_ip_addr("::1");
+    let v4_unspec, ok_v4u = core::parse_ip_addr("0.0.0.0");
+    assert(ok_v6 && ok_v4u);
+
+    var bad_only = iroh_base::EndpointAddr { id: ep_s.local_id, .. };
+    assert(bad_only.ip_addrs.try_push(iroh_base::IpPortAddr { ip: v4_unspec, port: 9999 }));
+    assert(bad_only.ip_addrs.try_push(iroh_base::IpPortAddr { ip: v6_lo, port: 9998 }));
+    let now_ns = clock_ns() as u64;
+    let _, e_bad = ie::endpoint_dial(ep_c, bad_only, TEST_ALPN, now_ns);
+    assert(e_bad == ie::IrohEndpointError.NoDirectIpAddress);
+
+    let real_s = ie::endpoint_addr(ep_s);
+    var mixed = iroh_base::EndpointAddr { id: ep_s.local_id, .. };
+    assert(mixed.ip_addrs.try_push(iroh_base::IpPortAddr { ip: v6_lo, port: 9998 }));
+    assert(mixed.ip_addrs.try_push(real_s.ip_addrs[0]));
+    let cid_mix, e_mix = ie::endpoint_dial(ep_c, mixed, TEST_ALPN, now_ns);
+    assert(e_mix == ie::IrohEndpointError.None && cid_mix > 0);
+    assert(ie::endpoint_next_timeout_ns(ep_c) > now_ns);
+
+    var st_c = EpNodeStats { .. };
+    var st_s = EpNodeStats { .. };
+    for _ in 80 {
+        let t = clock_ns() as u64;
+        ie::endpoint_step(ep_c, t);
+        ie::endpoint_step(ep_s, t);
+        drain_node_events(ep_c, st_c);
+        drain_node_events(ep_s, st_s);
+        if st_c.connected && st_s.incoming { break; }
+    }
+    assert(st_c.connected && st_s.incoming);
+}
+
 fn main() {
     test_udp_loopback_and_streams();
     test_concurrent_udp_bidirectional_dial();
     test_wire_sni_omitted();
     test_negative_boundaries();
+    test_family_selection_and_config_bounds();
     print("IROH_ENDPOINT_OK\n");
 }

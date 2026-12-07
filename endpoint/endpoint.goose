@@ -79,9 +79,49 @@ struct Endpoint {
     pending_tx_pkt:  u8[..1500]            = [],
     pending_tx_ip:   u8[..64]              = [],
     pending_tx_port: u16                   = 0,
+    tx_errors:       u64                   = 0,
 }
 
 // ---- Configuration & Lifecycle Helpers -------------------------------------
+
+fn is_valid_alpn_wire(alpn_wire: const u8[:]) -> bool {
+    guard alpn_wire.len <= 255 else { return false; }
+    var cursor: i64 = 0;
+    while cursor < alpn_wire.len {
+        let llen = alpn_wire[cursor] as i64;
+        let start = core::add_sat_i64(cursor, 1);
+        let end = core::add_sat_i64(start, llen);
+        guard llen > 0 && llen <= 254 && end <= alpn_wire.len else { return false; }
+        guard !core::contains_byte(alpn_wire[start..end], ',') else { return false; }
+        cursor = end;
+    }
+    return cursor == alpn_wire.len;
+}
+
+fn is_unspecified_ip(ip: const core::IpAddr&) -> bool {
+    if ip.family == core::IpFamily.V4 {
+        return ip.bytes[0] == 0 && ip.bytes[1] == 0 && ip.bytes[2] == 0 && ip.bytes[3] == 0;
+    }
+    if ip.family == core::IpFamily.V6 {
+        for i in 16 {
+            if ip.bytes[i] != 0 { return false; }
+        }
+        return true;
+    }
+    return true;
+}
+
+fn is_compatible_target_ip(ep: const Endpoint&, target: const core::IpAddr&) -> bool {
+    guard target.family != core::IpFamily.Unknown && !is_unspecified_ip(target) else { return false; }
+    guard ep.sock_fd > 0 else { return true; }
+    if ep.bind_addr.family == core::IpFamily.V4 {
+        return target.family == core::IpFamily.V4;
+    }
+    if ep.bind_addr.family == core::IpFamily.V6 && !is_unspecified_ip(ep.bind_addr) {
+        return target.family == core::IpFamily.V6;
+    }
+    return true;
+}
 
 // Appends one RFC 7301 length-prefixed ALPN label into `alpn_wire`.
 fn append_alpn_label(alpn_wire: u8[..255]&, label: const u8[:]) -> bool {
@@ -142,7 +182,7 @@ fn open_ep_udp_socket(
 // Binds a local P2P QUIC endpoint configured for mutual Ed25519 RPK authentication.
 fn endpoint_bind(cfg: const EndpointConfig&) -> Endpoint, IrohEndpointError {
     guard cfg.max_conns > 0 && cfg.max_conns <= IROH_EP_MAX_CONNS_CAP
-        && cfg.alpn_wire.len <= 255 && cfg.bind_ip.len > 0 else {
+        && is_valid_alpn_wire(cfg.alpn_wire[..]) && cfg.bind_ip.len > 0 else {
         return Endpoint { .. }, IrohEndpointError.InvalidConfig;
     }
     let parsed_bind, ok_ip = core::parse_ip_addr(cfg.bind_ip[..]);
@@ -199,6 +239,7 @@ fn endpoint_bind(cfg: const EndpointConfig&) -> Endpoint, IrohEndpointError {
         ..
     };
     guard ep.alpn_wire.try_set(cfg.alpn_wire[..]) else {
+        iroh_base::zeroize_secret_key(ep.secret_key);
         if sock_fd > 0 { net::tcp_close(sock_fd); }
         quic::quic_endpoint_close(ep.quic);
         return Endpoint { .. }, IrohEndpointError.EndpointInitFailed;
@@ -226,7 +267,7 @@ fn endpoint_close(ep: Endpoint&) {
 // Returns the local endpoint identity paired with its bound direct UDP socket address.
 fn endpoint_addr(ep: const Endpoint&) -> iroh_base::EndpointAddr {
     var out = iroh_base::EndpointAddr { id: ep.local_id, .. };
-    if ep.local_port > 0 {
+    if ep.local_port > 0 && !is_unspecified_ip(ep.bind_addr) {
         let _ = out.ip_addrs.try_push(iroh_base::IpPortAddr {
             ip:   ep.bind_addr,
             port: ep.local_port,
@@ -237,9 +278,12 @@ fn endpoint_addr(ep: const Endpoint&) -> iroh_base::EndpointAddr {
 
 // ---- Dialing, UDP Loop, and Stream Control ---------------------------------
 
-fn find_first_direct_ip(addr: const iroh_base::EndpointAddr&) -> iroh_base::IpPortAddr, bool {
+fn find_first_direct_ip(
+    ep:   const Endpoint&,
+    addr: const iroh_base::EndpointAddr&,
+) -> iroh_base::IpPortAddr, bool {
     for &item in addr.ip_addrs {
-        if item.port > 0 {
+        if item.port > 0 && is_compatible_target_ip(ep, item.ip) {
             return item, true;
         }
     }
@@ -255,7 +299,7 @@ fn endpoint_dial(
 ) -> u64, IrohEndpointError {
     guard ep.quic.generation != 0 else { return 0, IrohEndpointError.InvalidConfig; }
     guard alpn.len > 0 && alpn.len <= 254 else { return 0, IrohEndpointError.EmptyAlpn; }
-    let direct, has_ip = find_first_direct_ip(addr);
+    let direct, has_ip = find_first_direct_ip(ep, addr);
     guard has_ip else { return 0, IrohEndpointError.NoDirectIpAddress; }
 
     let _, ok_pid = iroh_base::parse_endpoint_id_bytes(addr.id.bytes[..]);
@@ -303,8 +347,11 @@ fn step_ep_udp_rx(ep: Endpoint&, now_ns: u64) {
 
     for _ in IROH_EP_UDP_BATCH_MAX {
         let got = net::udp_recvfrom_dual(ep.sock_fd, rx_buf[..], peer_ip[..], peer_len, peer_port);
-        if got <= 0 || peer_len <= 0 || peer_len > 128 {
+        if got == -2 {
             break;
+        }
+        if got <= 0 || peer_len <= 0 || peer_len > 128 {
+            continue;
         }
         let canon_addr, ok_ip = net::canonicalize_udp_peer_ip(peer_ip[..peer_len]);
         if !ok_ip { continue; }
@@ -324,6 +371,9 @@ fn flush_ep_pending_tx(ep: Endpoint&) -> bool {
     );
     if sent == -2 {
         return false;
+    }
+    if sent < 0 {
+        ep.tx_errors = core::add_sat_u64(ep.tx_errors, 1);
     }
     ep.has_pending_tx = false;
     ep.pending_tx_pkt.clear();
@@ -348,7 +398,16 @@ fn step_ep_udp_tx(ep: Endpoint&, now_ns: u64) {
             }
             return;
         }
+        if sent < 0 {
+            ep.tx_errors = core::add_sat_u64(ep.tx_errors, 1);
+        }
     }
+}
+
+// Returns the earliest monotonic timeout deadline in nanoseconds, or 0 if idle.
+fn endpoint_next_timeout_ns(ep: const Endpoint&) -> u64 {
+    guard ep.quic.generation != 0 else { return 0; }
+    return quic::quic_endpoint_next_timeout_ns(ep.quic);
 }
 
 // Pumps inbound UDP datagrams, QUIC timeouts, and outbound UDP datagrams at `now_ns`.
