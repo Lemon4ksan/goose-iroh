@@ -1,0 +1,7 @@
+# goose-sloc baseline v1 bce_measured=0
+TOTAL 3 124 112 925 40 -1 2
+DIR . 2 10 10 44 6 0
+DIR base 1 114 102 881 34 2
+FILE iroh.goose 5 5 21 3 100 -1 0
+FILE workspace.goose 5 5 23 3 100 -1 0
+FILE base/endpoint_id.goose 114 102 881 34 89 -1 2

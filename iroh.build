@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// goose-iroh package build configuration sidecar.
+c_libs_windows = ["ws2_32", "mswsock"];
+c_libs_linux = ["dl", "pthread", "rt"];
+c_flags_cc_windows = ["-mstackrealign"];
+c_flags_msvc = ["/std:c11"];
+exclude = ["scratch", "vendor", "tools", "bench", "build", "tests", "examples"];

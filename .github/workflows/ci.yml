@@ -1,0 +1,173 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-24.04
+    outputs:
+      goose: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.goose == 'true' }}
+      lit: ${{ github.event_name == 'workflow_dispatch' || steps.filter.outputs.lit == 'true' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Filter file paths
+        if: github.event_name != 'workflow_dispatch'
+        uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            goose:
+              - '**/*.goose'
+              - '*.build'
+              - '.github/workflows/ci.yml'
+            lit:
+              - '**/*.goose'
+              - '*.build'
+              - 'scripts/test_lit.py'
+              - 'scripts/ratchet.py'
+              - '.lit/baseline'
+              - '.lit/sloc-baseline'
+              - '.github/workflows/ci.yml'
+
+  lint-and-invariants:
+    name: Lint, format, and invariants
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install ruff
+        run: pip install ruff
+
+      - name: Check SPDX Apache-2.0 headers
+        run: python tools/licensing.py --check
+
+      - name: Run ruff and static invariant linter
+        run: |
+          ruff check scripts/ tools/
+          python scripts/lint_invariants.py --strict-examples --check-dead-code
+
+      - name: Setup Goose compiler
+        uses: ./.github/actions/setup-goose
+
+      - name: Verify Goose formatting
+        run: goose format --check .
+
+      - name: Install goose-lit and enforce G-CRAP and SLOC ratchets
+        run: |
+          curl -sSL --retry 5 --retry-delay 2 --retry-connrefused https://github.com/Lemon4ksan/goose-lit/releases/download/v0.1.0/goose-lit-v0.1.0-linux-x64.tar.gz | sudo tar -xz -C /usr/local/bin
+          sudo chmod +x /usr/local/bin/goose-lit
+          if [ -f ".lit/baseline" ]; then
+            goose-lit crap . --baseline .lit/baseline --delta 5.0
+          fi
+          if [ -f ".lit/sloc-baseline" ]; then
+            goose-lit sloc . --baseline .lit/sloc-baseline --check-packing --check-smells --sloc-delta 0
+          fi
+
+  cross-platform:
+    name: Cross-platform (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.goose == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+          - os: macos-latest
+          - os: windows-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Goose compiler
+        uses: ./.github/actions/setup-goose
+
+      - name: Typecheck workspace and library entrypoint
+        shell: bash
+        run: |
+          goose check workspace.goose
+          goose check --offline iroh.goose
+
+      - name: External consumer library smoke test
+        shell: bash
+        run: |
+          REPO_DIR="$(pwd)"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            REPO_DIR="$(pwd -W)"
+          fi
+          CC_FLAG="--cc gcc"
+          EXT=""
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            CC_FLAG="--cc clang"
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            EXT=".exe"
+          fi
+          TMP_DIR="${RUNNER_TEMP:-/tmp}/iroh_consumer_smoke"
+          rm -rf "$TMP_DIR"
+          mkdir -p "$TMP_DIR"
+          cat > "$TMP_DIR/use_iroh.goose" <<EOF
+          import std;
+          import crypto from "SorinS/goose-crypto@v0.9.8";
+          import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+          import iroh from "${REPO_DIR}";
+          fn main() {
+              var id = iroh_base::EndpointId { .. };
+              id.bytes[0] = 0xAB;
+              var host: u8[..64] = [];
+              assert(iroh_base::format_dns_domain(id, host));
+              print("IROH_LIB_OK");
+          }
+          EOF
+          goose check --offline "$TMP_DIR/use_iroh.goose"
+          goose build --offline ${CC_FLAG} -O2 -o "$TMP_DIR/use_iroh${EXT}" "$TMP_DIR/use_iroh.goose"
+          "$TMP_DIR/use_iroh${EXT}"
+          rm -rf "$TMP_DIR"
+
+  lit-verification:
+    name: Native Goose LIT verification
+    needs: changes
+    if: needs.changes.outputs.lit == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Goose compiler
+        uses: ./.github/actions/setup-goose
+
+      - name: Install goose-lit
+        run: |
+          curl -sSL --retry 5 --retry-delay 2 --retry-connrefused https://github.com/Lemon4ksan/goose-lit/releases/download/v0.1.0/goose-lit-v0.1.0-linux-x64.tar.gz | sudo tar -xz -C /usr/local/bin
+          sudo chmod +x /usr/local/bin/goose-lit
+
+      - name: Run LIT test suites
+        run: |
+          goose check workspace.goose
+          goose check --offline iroh.goose
+          python scripts/test_lit.py

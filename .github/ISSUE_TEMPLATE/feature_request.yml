@@ -1,0 +1,31 @@
+name: "Feature Request"
+description: "Suggest a new iroh capability, discovery mechanism, or zero-allocation optimization for goose-iroh"
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for suggesting an improvement for goose-iroh.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: Describe the motivation, relevant iroh protocol specs, or performance bottleneck.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the proposed design, including Goose API signatures and buffer ownership models.
+      render: goose
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Describe any alternative designs or existing workarounds considered.
+    validations:
+      required: false

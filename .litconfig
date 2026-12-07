@@ -1,0 +1,23 @@
+# goose-lit configuration
+baseline = .lit/baseline
+ceiling = 25.0
+cov_profile = .lit/cache/cov/merged.info
+delta = 5.0
+bce = true
+include_tests = false
+format = table
+prefix = CHECK
+src_dir = .
+tests_dir = tests
+jobs = auto
+timeout = 300
+exclude = tests/, examples/, vendor/, tools/, scripts/
+cc = gcc
+cc_windows = tools/cc_windows.cmd
+sloc_baseline = .lit/sloc-baseline
+sloc_map = .lit/sloc-map
+sloc_exclude = tests/, tools/, bench/, examples/, vendor/
+sloc_bce_entries = iroh.goose
+sloc_max_packing = 1.35
+sloc_max_delta = 0
+sloc_cycle_noise = 5.0

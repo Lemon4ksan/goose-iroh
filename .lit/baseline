@@ -1,0 +1,9 @@
+# goose-crap baseline v2 mode=static
+base/endpoint_id.goose 41 corewing_core::parse_endpoint_id_bytes 4.00 0 0.00
+base/endpoint_id.goose 51 corewing_core::endpoint_id_from_seed 1.00 0 0.00
+base/endpoint_id.goose 61 corewing_core::set_relay_url 25.00 0 0.00
+base/endpoint_id.goose 71 corewing_core::base32_dnssec_nibble 106.00 0 0.00
+base/endpoint_id.goose 86 corewing_core::format_z32 214.00 0 0.00
+base/endpoint_id.goose 116 corewing_core::parse_z32 259.00 0 0.00
+base/endpoint_id.goose 146 corewing_core::format_dns_domain 9.00 0 0.00
+base/endpoint_id.goose 163 corewing_core::parse_dns_domain 1.00 0 0.00

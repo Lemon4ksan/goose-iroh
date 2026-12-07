@@ -1,0 +1,47 @@
+name: "Bug Report"
+description: "File a bug report, wire discrepancy, or regression in goose-iroh"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue in goose-iroh.
+        Please provide sufficient detail for deterministic reproduction.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A concise description of what the bug is.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal Goose code, Rust iroh interop trace, or testcase that reproduces the issue.
+      render: goose
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen according to iroh wire specs or QUIC/TLS RFCs?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior / Logs
+      description: Paste compiler errors, diagnostic output, or packet captures here.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: "OS, Goose compiler version (`goose version`), and peer Rust iroh version."
+    validations:
+      required: true

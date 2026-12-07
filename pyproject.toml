@@ -1,0 +1,39 @@
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = [
+  "E",   # pycodestyle errors
+  "W",   # pycodestyle warnings
+  "F",   # pyflakes
+  "I",   # isort
+  "B",   # flake8-bugbear
+  "UP",  # pyupgrade
+  "SIM", # flake8-simplify
+  "PIE", # flake8-pie
+  "RUF", # ruff-specific rules
+]
+ignore = [
+  "E402",
+  "E501",
+  "SIM105",
+  "SIM108",
+  "BLE001",
+  "S110",
+]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.basedpyright]
+include = ["scripts", "tools"]
+exclude = ["vendor", "build", "scratch", ".git", ".venv"]
+pythonVersion = "3.12"
+pythonPlatform = "Windows"
+typeCheckingMode = "standard"
+reportMissingTypeStubs = false
