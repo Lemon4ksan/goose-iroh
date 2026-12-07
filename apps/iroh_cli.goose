@@ -268,7 +268,7 @@ fn run_send_serve_loop(
     var srv = iblob::BlobServer { .. };
     var sim_ns: i64 = now_ns as i64;
     defer now_ns = sim_ns as u64;
-    let deadline_ns: i64 = clock_ns() + (opts.timeout_ms * 1000000);
+    let deadline_ns: i64 = clock_ns() + ((opts.timeout_ms as i64) * 1000000);
 
     for _ in opts.max_ticks {
         ie::endpoint_step(router.ep, sim_ns as u64);
@@ -415,7 +415,7 @@ fn run_recv_transfer_loop(
     var started = false;
     var cli = iblob::BlobClientTransfer { .. };
     var sim_ns: i64 = 1000000000;
-    let deadline_ns: i64 = clock_ns() + (opts.timeout_ms * 1000000);
+    let deadline_ns: i64 = clock_ns() + ((opts.timeout_ms as i64) * 1000000);
 
     for _ in opts.max_ticks {
         ie::endpoint_step(ep, sim_ns as u64);
