@@ -22,20 +22,22 @@ compatible with [`n0-computer/iroh`](https://github.com/n0-computer/iroh).
 `goose-iroh` separates application-level P2P orchestration from generic IETF
 protocol primitives:
 
-- `goose-wing` provides QUIC, TLS 1.3 (`PureGoose` and RFC 5705 exporter),
-  WebSocket, HTTP client, DNS wire codecs, and non-blocking event loops.
+- `goose-wing` provides QUIC, TLS 1.3 (`PureGoose` RFC 7250 Raw Public Keys and
+  RFC 5705/8446 key exporter), `BLAKE3`, IETF QAD / `n0` NAT frames, WebSocket,
+  HTTP client, DNS wire codecs, and non-blocking event loops.
 - `goose-iroh` layers Ed25519 `EndpointId` identity, `iroh-relay-v2`/`v3`
-  WebSocket datagram forwarding, `Pkarr`/DNS endpoint discovery, and NAT hole
-  punching over shared bounded buffers without per-packet heap allocations.
+  WebSocket datagram forwarding, `Pkarr`/DNS endpoint discovery, and relay plus
+  direct UDP path upgrading over shared bounded buffers.
 
-## MVP roadmap and module scope
+## Module overview
 
-| Module / Phase | Scope | Status |
+| Module | Scope | Status |
 | :--- | :--- | :--- |
-| `base/` (`iroh_base`) | `EndpointId`, `RelayUrl`, `EndpointAddr`, `.iroh.invalid` labels | Scaffolded |
-| Phase 1: Direct QUIC | RFC 7250 Raw Public Keys in `wing/tls`, direct UDP `dial`/`accept` | Planned |
-| Phase 2: Relay & Lookup | `BLAKE3`, `iroh-relay-v3` WebSocket client, HTTP `Pkarr` and DNS TXT | Planned |
-| Phase 3: NAT Hole Punch | `OBSERVED_ADDRESS` (QAD), Multipath QUIC, `ADD_ADDRESS`/`PUNCH_ME_NOW` | Planned |
+| `base/` (`iroh_base`) | `EndpointId`, `RelayUrl`, `EndpointAddr`, `.iroh.invalid` labels | Implemented |
+| `relay/` (`iroh_relay`) | Postcard frames, `BLAKE3` + TLS EKM auth, WS client & server hub | Implemented |
+| `lookup/` (`iroh_lookup`) | Signed `Pkarr` HTTP relay (`BEP44`), DoH & UDP `_iroh` TXT DNS | Implemented |
+| `endpoint/` (`iroh_endpoint`) | RPK QUIC endpoint, `fd7a::` relay mux, QAD, NAT hole punching | Implemented |
+| `examples/` | Direct RPK echo and Pkarr + relay-to-UDP upgrade demos | Implemented |
 
 ## Prerequisites
 
@@ -43,19 +45,22 @@ protocol primitives:
 - GCC 14+ or Clang 18+
 - `just` 1.50+ and Python 3.10+ for local test and invariant runners
 
-## Build and test
+## Build, examples, and tests
 
 ```bash
 just install-hooks
 just check
-just test
-just fmt-check
+just lit
+goose run --offline examples/echo.goose
+goose build --offline -O2 -o relay_demo examples/relay_discovery_echo.goose
+./relay_demo
+goose format --check .
 ```
 
 ## Documentation
 
 - [Architecture](docs/architecture.md): Layer split between `goose-wing` and
-  `goose-iroh`, planned modules, and buffer ownership model.
+  `goose-iroh`, implemented modules, and buffer ownership model.
 - [Contributing](CONTRIBUTING.md) and [Security policy](SECURITY.md): Coding
   standards, test workflow, and vulnerability reporting.
 

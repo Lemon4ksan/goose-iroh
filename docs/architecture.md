@@ -9,20 +9,23 @@ and QUIC hole punching) in Goose on top of `goose-wing`.
 Generic IETF transport and cryptographic standards live in `goose-wing` so
 non-P2P applications can reuse them:
 
-- TLS 1.3 Raw Public Keys (RFC 7250) and TLS exporter hooks (RFC 5705).
+- TLS 1.3 Raw Public Keys (RFC 7250) and TLS exporter hooks (RFC 5705 / RFC
+  8446).
 - `BLAKE3` hashing and key derivation primitives.
-- QUIC Address Discovery (`OBSERVED_ADDRESS`), Multipath QUIC, and QUIC NAT
-  traversal frames.
+- QUIC Address Discovery (`OBSERVED_ADDRESS`), `noq` NAT traversal frames
+  (`ADD_ADDRESS`, `REACH_OUT`, `REMOVE_ADDRESS`), and path probing.
 
 `goose-iroh` builds the P2P session orchestration on top of `wing`:
 
 - `base/`: `EndpointId` (32-byte Ed25519 key), `RelayUrl`, `EndpointAddr`, and
   lowercase base32hex `.iroh.invalid` DNS labels.
-- `relay/` (planned): WebSocket `iroh-relay-v2`/`v3` client framing and TLS
-  key-material authentication.
-- `lookup/` (planned): `Pkarr` signed DNS packets and DoH resolution.
-- `endpoint/` (planned): UDP plus relay multiplexed QUIC driver and path upgrade
-  state machine.
+- `relay/`: WebSocket `iroh-relay-v2`/`v3` client and server hub with TLS
+  key-material + `BLAKE3` node authentication.
+- `lookup/`: Signed `Pkarr` (`BEP44`) HTTP relay packets and `_iroh` TXT DNS
+  discovery over DoH and UDP.
+- `endpoint/`: Direct UDP plus virtual `fd7a:115c:a1e0::<slot>` relay
+  multiplexed QUIC endpoint, `EndpointId` dialers, and `PATH_CHALLENGE` direct
+  path migration.
 
 ## Memory model
 

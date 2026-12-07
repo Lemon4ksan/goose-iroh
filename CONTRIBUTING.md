@@ -38,6 +38,10 @@ follow four rules:
 goose-iroh/
 ├── base/             # EndpointId, RelayUrl, EndpointAddr, and DNS label codecs
 ├── docs/             # Architecture and protocol notes
+├── endpoint/         # RPK QUIC endpoint, relay mux, QAD, and NAT traversal
+├── examples/         # Runnable direct and relay-upgraded P2P echo demos
+├── lookup/           # Pkarr BEP44 signed packets, DoH, and UDP TXT lookup
+├── relay/            # iroh-relay V2/V3 client, hub, and Postcard wire codecs
 ├── scripts/          # Invariant linter, G-CRAP ratchet, and LIT test runners
 ├── tests/            # Native Goose LIT verification suites
 ├── tools/            # License check script and compiler wrapper helpers
