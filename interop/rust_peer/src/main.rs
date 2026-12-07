@@ -1,0 +1,139 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+mod node_peer;
+mod pkarr_srv;
+mod relay_peer;
+
+use std::{net::IpAddr, path::PathBuf};
+
+use iroh_base::EndpointId;
+use iroh_relay::http::ProtocolVersion;
+use n0_error::{Result, StdResultExt, anyerr};
+
+use crate::{
+    node_peer::{NodeArgs, run_iroh_node_mode},
+    relay_peer::{RelayArgs, run_relay_server_mode},
+};
+
+fn decode_hex32(s: &str) -> Result<[u8; 32]> {
+    let raw = data_encoding::HEXLOWER_PERMISSIVE
+        .decode(s.as_bytes())
+        .anyerr()?;
+    raw.try_into()
+        .map_err(|_| anyerr!("expected 32-byte hex string"))
+}
+
+fn decode_endpoint_id(s: &str) -> Result<EndpointId> {
+    let bytes = decode_hex32(s)?;
+    EndpointId::from_bytes(&bytes).anyerr()
+}
+
+fn take_val(args: &[String], idx: &mut usize) -> Result<String> {
+    *idx += 1;
+    args.get(*idx)
+        .cloned()
+        .ok_or_else(|| anyerr!("missing value after {}", args[*idx - 1]))
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut mode = String::new();
+    let mut role_dial = false;
+    let mut tls = false;
+    let mut min_ver = ProtocolVersion::V2;
+    let mut offer_v3 = true;
+    let mut with_relay = false;
+    let mut with_pkarr = false;
+    let mut pkarr_resolve_mode = false;
+    let mut cert_out: Option<PathBuf> = None;
+    let mut seed_bytes = [0x51u8; 32];
+    let mut peer_id: Option<EndpointId> = None;
+    let mut peer_ip: Option<IpAddr> = None;
+    let mut peer_port: u16 = 0;
+    let mut alpn = b"iroh-interop/1".to_vec();
+    let mut msg = String::from("hello");
+    let mut reply_prefix = String::from("echo:");
+    let mut expect_reply = String::from("echo:hello");
+    let mut reply_msg = String::from("pong");
+    let mut require_qad = false;
+    let mut reject_wait = false;
+    let mut timeout_ms: u64 = 15000;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--mode" => mode = take_val(&args, &mut i)?,
+            "--role" => role_dial = take_val(&args, &mut i)? == "dial",
+            "--tls" => tls = take_val(&args, &mut i)? == "1",
+            "--min-ver" => {
+                min_ver = match take_val(&args, &mut i)?.as_str() {
+                    "v2" => ProtocolVersion::V2,
+                    "v3" => ProtocolVersion::V3,
+                    other => return Err(anyerr!("unsupported min-ver: {other}")),
+                };
+            }
+            "--offer-v3" => offer_v3 = take_val(&args, &mut i)? == "1",
+            "--with-relay" => with_relay = take_val(&args, &mut i)? == "1",
+            "--with-pkarr" => with_pkarr = take_val(&args, &mut i)? == "1",
+            "--pkarr-mode" => pkarr_resolve_mode = take_val(&args, &mut i)? == "resolve",
+            "--cert-out" => cert_out = Some(PathBuf::from(take_val(&args, &mut i)?)),
+            "--seed-hex" => seed_bytes = decode_hex32(&take_val(&args, &mut i)?)?,
+            "--peer-id-hex" | "--expect-peer-hex" => {
+                peer_id = Some(decode_endpoint_id(&take_val(&args, &mut i)?)?);
+            }
+            "--peer-ip" => peer_ip = Some(take_val(&args, &mut i)?.parse().anyerr()?),
+            "--peer-port" => peer_port = take_val(&args, &mut i)?.parse().anyerr()?,
+            "--alpn" => alpn = take_val(&args, &mut i)?.into_bytes(),
+            "--msg" | "--expect-msg" => msg = take_val(&args, &mut i)?,
+            "--reply-prefix" => reply_prefix = take_val(&args, &mut i)?,
+            "--expect-reply" => expect_reply = take_val(&args, &mut i)?,
+            "--reply-msg" => reply_msg = take_val(&args, &mut i)?,
+            "--require-qad" => require_qad = take_val(&args, &mut i)? == "1",
+            "--reject-wait" => reject_wait = take_val(&args, &mut i)? == "1",
+            "--timeout-ms" => timeout_ms = take_val(&args, &mut i)?.parse().anyerr()?,
+            other => return Err(anyerr!("unknown flag: {other}")),
+        }
+        i += 1;
+    }
+
+    match mode.as_str() {
+        "relay-server" => {
+            run_relay_server_mode(RelayArgs {
+                tls,
+                min_ver,
+                offer_v3,
+                cert_out,
+                seed_bytes,
+                expect_peer: peer_id,
+                expect_msg: msg,
+                reply_msg,
+                reject_wait,
+                timeout_ms,
+            })
+            .await
+        }
+        "iroh-node" => {
+            run_iroh_node_mode(NodeArgs {
+                role_dial,
+                with_relay,
+                with_pkarr,
+                pkarr_resolve_mode,
+                cert_out,
+                seed_bytes,
+                peer_id,
+                peer_ip,
+                peer_port,
+                alpn,
+                msg,
+                reply_prefix,
+                expect_reply,
+                require_qad,
+                timeout_ms,
+            })
+            .await
+        }
+        other => Err(anyerr!("unknown --mode: {other}")),
+    }
+}
