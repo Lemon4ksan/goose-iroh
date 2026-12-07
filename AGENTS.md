@@ -48,4 +48,34 @@ Never re-implement primitives already provided by `goose-wing` (`wing_core`,
 - **Anti-hallucination**: No integer suffixes (`1u64`), no `usize`/`isize`, no
   `import ... as ...` (use file-local `namespace core = wing_core;` aliases).
 
+## Local reference repos and specifications (gitignored)
+
+Never guess wire layouts, Goose compiler syntax, or upstream `iroh` behavior
+from memory. Inspect the gitignored ground-truth trees on disk:
+
+- `vendor/` (reference implementations):
+  - `vendor/iroh`: Upstream `n0-computer/iroh` (`iroh`, `iroh-relay`,
+    `iroh-base`, `iroh-dns`, `iroh-dns-server`).
+  - `vendor/noq`: Upstream `n0-computer/noq` (QUIC Multipath, QAD, and
+    `n0_nat_traversal` extensions).
+  - `vendor/net-tools`: `n0-computer/net-tools` (`netwatch`, `portmapper`).
+  - `vendor/blake3`, `vendor/postcard`, `vendor/pkarr`: Cryptographic hash,
+    binary codec, and signed DNS packet upstreams.
+  - `vendor/goose`: Goose compiler, `stdlib/`, and language specs (`docs/`).
+  - `vendor/goose-wing` and `vendor/goose-crypto`: Pinned dependency sources
+    and `wing` protocol modules.
+- `.agents/rfc/`: Normative RFCs (`4648`, `5705`, `6455`, `7250`, `8032`,
+  `8446`, `9000`, `9001`, `9002`, `9221`, `9729`) and IETF Internet-Drafts
+  (`draft-ietf-quic-multipath-21.txt`, `draft-seemann-quic-nat-traversal-02.txt`,
+  `draft-ietf-quic-address-discovery-00.txt`). Run
+  `python scripts/fetch_missing_rfcs.py` when adding new RFC references.
+- `.agents/docs/`:
+  - `.agents/docs/iroh-site`: Official `iroh.computer` documentation and
+    design posts (`content/blog/`, `src/pages/content/docs/`).
+  - `.agents/docs/blake3-specs`: Official `BLAKE3` specification (`blake3.pdf`,
+    `blake3.tex`).
+
+Re-run `python scripts/sync_vendor.py` on a fresh clone to populate `vendor/`
+and `.agents/`.
+
 See [`.agents/AGENTS.md`](file:///.agents/AGENTS.md) for Part 2.

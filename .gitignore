@@ -24,6 +24,7 @@ vendor/
 reports/
 .agents/rfc/
 .agents/rfc_specs/
+.agents/docs/
 .agents/audit_reports/
 .agents/goose_audit/
 .agents/scratch/
