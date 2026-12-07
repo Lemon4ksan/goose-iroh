@@ -1,14 +1,16 @@
 # goose-sloc baseline v1 bce_measured=0
-TOTAL 11 2935 2334 23389 298 -1 5
-DIR . 2 18 18 84 6 0
+TOTAL 13 3307 2538 25957 319 -1 5
+DIR . 2 20 20 94 6 0
 DIR base 1 307 268 2652 76 0
-DIR endpoint 1 513 304 3640 26 4
+DIR endpoint 3 883 506 6198 47 4
 DIR lookup 3 733 654 6445 91 0
 DIR relay 4 1364 1090 10568 99 1
-FILE iroh.goose 13 13 61 3 100 -1 0
+FILE iroh.goose 15 15 71 3 100 -1 0
 FILE workspace.goose 5 5 23 3 100 -1 0
 FILE base/endpoint_id.goose 307 268 2652 76 87 -1 0
-FILE endpoint/endpoint.goose 513 304 3640 26 59 -1 4
+FILE endpoint/endpoint.goose 709 407 4961 27 57 -1 4
+FILE endpoint/multiplexer.goose 119 61 811 13 51 -1 0
+FILE endpoint/relay_route.goose 55 38 426 7 69 -1 0
 FILE lookup/attrs.goose 416 390 3798 57 94 -1 0
 FILE lookup/dns.goose 78 55 636 7 71 -1 0
 FILE lookup/pkarr.goose 239 209 2011 27 87 -1 0

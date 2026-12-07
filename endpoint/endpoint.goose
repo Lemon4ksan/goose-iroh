@@ -6,9 +6,14 @@ namespace iroh_endpoint;
 
 import std;
 import base.endpoint_id;
+import relay.proto;
+import relay.client;
+import .relay_route;
 import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
 
 namespace core = wing_core;
+namespace ib = iroh_base;
+namespace ir = iroh_relay;
 namespace net = wing_net;
 namespace quic = wing_quic;
 namespace tls = wing_tls;
@@ -21,14 +26,22 @@ const IROH_EP_CRYPTO_ERR_BAD_CERT: u64 = 0x012A; // RFC 9000 §20.1 + TLS bad_ce
 
 // Configuration for binding an `iroh_endpoint` node.
 struct EndpointConfig {
-    secret_key:      iroh_base::SecretKey = iroh_base::SecretKey { .. },
-    has_secret_key:  bool                 = false,
-    alpn_wire:       u8[..255]            = [],
-    bind_ip:         u8[..64]             = "::",
-    bind_port:       u16                  = 0,
-    bind_udp:        bool                 = true,
-    max_conns:       i32                  = 64,
-    idle_timeout_ms: u64                  = 30000,
+    secret_key:                iroh_base::SecretKey = iroh_base::SecretKey { .. },
+    has_secret_key:            bool                 = false,
+    alpn_wire:                 u8[..255]            = [],
+    bind_ip:                   u8[..64]             = "::",
+    bind_port:                 u16                  = 0,
+    bind_udp:                  bool                 = true,
+    max_conns:                 i32                  = 64,
+    idle_timeout_ms:           u64                  = 30000,
+    relay_url:                 iroh_base::RelayUrl  = iroh_base::RelayUrl { .. },
+    has_relay_url:             bool                 = false,
+    relay_allow_loopback_ssrf: bool                 = false,
+    relay_allow_insecure_tls:  bool                 = false,
+    relay_custom_ca_der:       u8[..4096]           = [],
+    enable_address_discovery:  bool                 = false,
+    address_discovery_mode:    u64                  = 0,
+    nat_traversal_concurrency: u8                   = 0,
 }
 
 // Errors returned by synchronous endpoint bind, dial, and stream operations.
@@ -53,6 +66,11 @@ enum IrohEndpointEventKind {
     StreamReset,
     ConnectionClosed,
     AuthRejected,
+    ObservedAddress,
+    NatAddAddress,
+    NatReachOut,
+    NatRemoveAddress,
+    PathMigrated,
 }
 
 // Event payload dequeued from an `Endpoint` via `endpoint_poll_event`.
@@ -61,11 +79,13 @@ struct IrohEndpointEvent {
     conn_id:    u64                   = 0,
     remote_id:  iroh_base::EndpointId = iroh_base::EndpointId { .. },
     alpn:       u8[..255]             = [],
+    peer_ip:    u8[..64]              = [],
+    peer_port:  u16                   = 0,
     stream_id:  u64                   = 0,
     error_code: u64                   = 0,
 }
 
-// Direct P2P QUIC endpoint backed by RFC 7250 Ed25519 Raw Public Keys and dual-stack UDP.
+// Direct P2P + relay-multiplexed QUIC endpoint backed by Ed25519 RPK.
 struct Endpoint {
     quic:            quic::QuicEndpoint    = quic::QuicEndpoint { .. },
     sock_fd:         i64                   = -1,
@@ -80,6 +100,12 @@ struct Endpoint {
     pending_tx_ip:   u8[..64]              = [],
     pending_tx_port: u16                   = 0,
     tx_errors:       u64                   = 0,
+    relay_url:       iroh_base::RelayUrl   = iroh_base::RelayUrl { .. },
+    has_relay_url:   bool                  = false,
+    relay_connected: bool                  = false,
+    relay_poll_fd:   i64                   = -1,
+    relay_routes:    RelayPeerRoute[..32]  = [],
+    relay_client:    ir::RelayClient       = ir::RelayClient { .. },
 }
 
 // ---- Configuration & Lifecycle Helpers -------------------------------------
@@ -179,6 +205,56 @@ fn open_ep_udp_socket(
     return true;
 }
 
+fn relay_transport_fd(tr: const net::Transport&) -> i64 {
+    return match tr {
+        Tcp t => t.fd,
+        Tls t => t.fd,
+        TlsBackend t => t.fd,
+        _ => -1,
+    };
+}
+
+fn attach_ep_relay_poller(ep: Endpoint&) {
+    let rfd = relay_transport_fd(ep.relay_client.ws.tr);
+    guard rfd > 0 else { return; }
+    let pfd = net::epoll_create();
+    guard pfd >= 0 else { return; }
+    if net::epoll_add(pfd, rfd, net::EPOLL_READ, 1) {
+        ep.relay_poll_fd = pfd;
+    } else {
+        net::epoll_close(pfd);
+    }
+}
+
+fn relay_rx_ready(ep: const Endpoint&) -> bool {
+    if ep.relay_client.ws.rx_buf.len > 0 { return true; }
+    guard ep.relay_poll_fd >= 0 else { return true; }
+    var fds:   i64[..4] = [];
+    var udata: u64[..4] = [];
+    return net::epoll_wait(ep.relay_poll_fd, fds, udata, 0) > 0;
+}
+
+fn connect_ep_home_relay(cfg: const EndpointConfig&, ep: Endpoint&) -> bool {
+    guard cfg.has_relay_url else { return true; }
+    var rcfg = ir::RelayClientConfig {
+        secret_key:           ep.secret_key,
+        relay_url:            cfg.relay_url,
+        min_protocol_version: ir::RelayProtocolVersion.V2,
+        custom_ca_der:        cfg.relay_custom_ca_der,
+        allow_loopback_ssrf:  cfg.relay_allow_loopback_ssrf,
+        allow_insecure_tls:   cfg.relay_allow_insecure_tls,
+        connect_timeout_ms:   5000,
+        read_timeout_ms:      5000,
+        ..
+    };
+    guard ir::relay_client_connect(rcfg, ep.relay_client) else { return false; }
+    ep.relay_url = cfg.relay_url;
+    ep.has_relay_url = true;
+    ep.relay_connected = true;
+    attach_ep_relay_poller(ep);
+    return true;
+}
+
 // Binds a local P2P QUIC endpoint configured for mutual Ed25519 RPK authentication.
 fn endpoint_bind(cfg: const EndpointConfig&) -> Endpoint, IrohEndpointError {
     guard cfg.max_conns > 0 && cfg.max_conns <= IROH_EP_MAX_CONNS_CAP
@@ -208,10 +284,13 @@ fn endpoint_bind(cfg: const EndpointConfig&) -> Endpoint, IrohEndpointError {
     guard ok_creds else { return Endpoint { .. }, IrohEndpointError.EndpointInitFailed; }
 
     var qcfg = quic::QuicEndpointConfig {
-        accept_incoming: cfg.alpn_wire.len > 0,
-        max_conns:       cfg.max_conns,
-        idle_timeout_ms: cfg.idle_timeout_ms,
-        default_creds:   creds,
+        accept_incoming:           cfg.alpn_wire.len > 0,
+        max_conns:                 cfg.max_conns,
+        idle_timeout_ms:           cfg.idle_timeout_ms,
+        enable_address_discovery:  cfg.enable_address_discovery,
+        address_discovery_mode:    cfg.address_discovery_mode,
+        nat_traversal_concurrency: cfg.nat_traversal_concurrency,
+        default_creds:             creds,
         ..
     };
     guard qcfg.alpn_wire.try_set(cfg.alpn_wire[..]) else {
@@ -238,18 +317,29 @@ fn endpoint_bind(cfg: const EndpointConfig&) -> Endpoint, IrohEndpointError {
         local_port: actual_port,
         ..
     };
-    guard ep.alpn_wire.try_set(cfg.alpn_wire[..]) else {
-        iroh_base::zeroize_secret_key(ep.secret_key);
-        if sock_fd > 0 { net::tcp_close(sock_fd); }
-        quic::quic_endpoint_close(ep.quic);
+    guard ep.alpn_wire.try_set(cfg.alpn_wire[..]) && connect_ep_home_relay(cfg, ep) else {
+        endpoint_close(ep);
         return Endpoint { .. }, IrohEndpointError.EndpointInitFailed;
     }
     committed = true;
     return ep, IrohEndpointError.None;
 }
 
-// Closes `ep`, zeroizing key material and releasing OS UDP + QUIC endpoint handles.
+// Closes the active home relay WebSocket session on `ep`, if connected.
+fn endpoint_close_relay(ep: Endpoint&) {
+    if ep.relay_poll_fd >= 0 {
+        net::epoll_close(ep.relay_poll_fd);
+        ep.relay_poll_fd = -1;
+    }
+    if ep.relay_connected {
+        ir::relay_client_close(ep.relay_client);
+        ep.relay_connected = false;
+    }
+}
+
+// Closes `ep`, zeroizing key material and releasing OS UDP, relay, and QUIC handles.
 fn endpoint_close(ep: Endpoint&) {
+    endpoint_close_relay(ep);
     if ep.sock_fd > 0 {
         net::tcp_close(ep.sock_fd);
         ep.sock_fd = -1;
@@ -264,7 +354,7 @@ fn endpoint_close(ep: Endpoint&) {
     ep.local_port = 0;
 }
 
-// Returns the local endpoint identity paired with its bound direct UDP socket address.
+// Returns the local endpoint identity paired with its bound direct UDP and relay addresses.
 fn endpoint_addr(ep: const Endpoint&) -> iroh_base::EndpointAddr {
     var out = iroh_base::EndpointAddr { id: ep.local_id, .. };
     if ep.local_port > 0 && !is_unspecified_ip(ep.bind_addr) {
@@ -272,6 +362,9 @@ fn endpoint_addr(ep: const Endpoint&) -> iroh_base::EndpointAddr {
             ip:   ep.bind_addr,
             port: ep.local_port,
         });
+    }
+    if ep.has_relay_url {
+        let _ = out.relay_urls.try_push(ep.relay_url);
     }
     return out;
 }
@@ -290,32 +383,26 @@ fn find_first_direct_ip(
     return iroh_base::IpPortAddr { .. }, false;
 }
 
-// Initiates a direct QUIC dial to `addr` authenticated strictly by its Ed25519 `EndpointId`.
-fn endpoint_dial(
-    ep:     Endpoint&,
-    addr:   const iroh_base::EndpointAddr&,
-    alpn:   const u8[:],
-    now_ns: u64,
+fn dial_ep_quic_target(
+    ep:        Endpoint&,
+    peer_id:   const iroh_base::EndpointId&,
+    peer_ip:   const u8[:],
+    peer_port: u16,
+    alpn:      const u8[:],
+    now_ns:    u64,
 ) -> u64, IrohEndpointError {
     guard ep.quic.generation != 0 else { return 0, IrohEndpointError.InvalidConfig; }
     guard alpn.len > 0 && alpn.len <= 254 else { return 0, IrohEndpointError.EmptyAlpn; }
-    let direct, has_ip = find_first_direct_ip(ep, addr);
-    guard has_ip else { return 0, IrohEndpointError.NoDirectIpAddress; }
-
-    let _, ok_pid = iroh_base::parse_endpoint_id_bytes(addr.id.bytes[..]);
+    let _, ok_pid = iroh_base::parse_endpoint_id_bytes(peer_id.bytes[..]);
     guard ok_pid else { return 0, IrohEndpointError.InvalidPeerIdentity; }
 
-    var peer_ip: u8[..64] = [];
-    guard core::format_ip_addr(direct.ip, peer_ip) else {
-        return 0, IrohEndpointError.NoDirectIpAddress;
-    }
     var alpn_wire: u8[..255] = [];
     guard append_alpn_label(alpn_wire, alpn) else {
         return 0, IrohEndpointError.InvalidConfig;
     }
 
     var expected_spki: u8[44] = [0; 44];
-    iroh_base::endpoint_id_to_spki(addr.id, expected_spki);
+    iroh_base::endpoint_id_to_spki(peer_id, expected_spki);
 
     var tls_cfg = tls::ClientHandshakeConfig {
         client_priv_seed: ep.secret_key.seed,
@@ -332,10 +419,37 @@ fn endpoint_dial(
     }
 
     let conn_id, ok_dial = quic::quic_endpoint_dial(
-        ep.quic, peer_ip[..], direct.port, alpn_wire[..], tls_cfg, now_ns,
+        ep.quic, peer_ip, peer_port, alpn_wire[..], tls_cfg, now_ns,
     );
     guard ok_dial && conn_id > 0 else { return 0, IrohEndpointError.DialFailed; }
     return conn_id, IrohEndpointError.None;
+}
+
+// Initiates a direct UDP (or relay-fallback) QUIC dial to `addr` authenticated by `EndpointId`.
+fn endpoint_dial(
+    ep:     Endpoint&,
+    addr:   const iroh_base::EndpointAddr&,
+    alpn:   const u8[:],
+    now_ns: u64,
+) -> u64, IrohEndpointError {
+    guard ep.quic.generation != 0 else { return 0, IrohEndpointError.InvalidConfig; }
+    guard alpn.len > 0 && alpn.len <= 254 else { return 0, IrohEndpointError.EmptyAlpn; }
+    let direct, has_ip = find_first_direct_ip(ep, addr);
+    if has_ip {
+        var peer_ip: u8[..64] = [];
+        guard core::format_ip_addr(direct.ip, peer_ip) else {
+            return 0, IrohEndpointError.NoDirectIpAddress;
+        }
+        return dial_ep_quic_target(ep, addr.id, peer_ip[..], direct.port, alpn, now_ns);
+    }
+    guard addr.relay_urls.len > 0 && ep.relay_connected else {
+        return 0, IrohEndpointError.NoDirectIpAddress;
+    }
+    var vloc_ip: u8[..64] = [];
+    guard alloc_or_get_relay_route(ep.relay_routes, addr.id, vloc_ip) else {
+        return 0, IrohEndpointError.DialFailed;
+    }
+    return dial_ep_quic_target(ep, addr.id, vloc_ip[..], IROH_RELAY_VLOC_PORT, alpn, now_ns);
 }
 
 fn step_ep_udp_rx(ep: Endpoint&, now_ns: u64) {
@@ -364,10 +478,63 @@ fn step_ep_udp_rx(ep: Endpoint&, now_ns: u64) {
     }
 }
 
+fn step_ep_relay_rx_once(
+    ep:      Endpoint&,
+    now_ns:  u64,
+    ev:      ir::RelayToClientMsg&,
+    rx_buf:  u8[>..]&,
+    vloc_ip: u8[..64]&,
+) -> bool {
+    guard relay_rx_ready(ep) else { return false; }
+    let rc = ir::relay_client_recv(ep.relay_client, 5, ev, rx_buf);
+    if rc == -2 { return false; }
+    if rc <= 0 {
+        ep.relay_connected = false;
+        return false;
+    }
+    if ev.kind == ir::RelayToClientKind.Datagrams &&
+        alloc_or_get_relay_route(ep.relay_routes, ev.remote_id, vloc_ip) {
+        let dgram = rx_buf[ev.payload_off..ev.payload_off + ev.payload_len];
+        let _ = quic::quic_endpoint_feed_datagram(
+            ep.quic, dgram, vloc_ip[..], IROH_RELAY_VLOC_PORT, now_ns,
+        );
+    }
+    return true;
+}
+
+fn step_ep_relay_rx(ep: Endpoint&, now_ns: u64) {
+    guard ep.relay_connected else { return; }
+    var ev = ir::RelayToClientMsg { .. };
+    var rx_buf:  u8[>..]  = [];
+    var vloc_ip: u8[..64] = [];
+    for _ in 16 {
+        if !step_ep_relay_rx_once(ep, now_ns, ev, rx_buf, vloc_ip) { break; }
+    }
+}
+
+fn send_ep_outbound_dgram(
+    ep:       Endpoint&,
+    dst_ip:   const u8[:],
+    dst_port: u16,
+    pkt:      const u8[:],
+) -> i32 {
+    var peer_id = iroh_base::EndpointId { .. };
+    if resolve_relay_route_peer(ep.relay_routes, dst_ip, dst_port, peer_id) {
+        guard ep.relay_connected else { return -1; }
+        return if ir::relay_client_send_datagram(ep.relay_client, peer_id, pkt) {
+            pkt.len as i32
+        } else {
+            -1
+        };
+    }
+    guard ep.sock_fd > 0 else { return -1; }
+    return net::udp_sendto_dual(ep.sock_fd, pkt, dst_ip, dst_port);
+}
+
 fn flush_ep_pending_tx(ep: Endpoint&) -> bool {
     guard ep.has_pending_tx else { return true; }
-    let sent = net::udp_sendto_dual(
-        ep.sock_fd, ep.pending_tx_pkt[..], ep.pending_tx_ip[..], ep.pending_tx_port,
+    let sent = send_ep_outbound_dgram(
+        ep, ep.pending_tx_ip[..], ep.pending_tx_port, ep.pending_tx_pkt[..],
     );
     if sent == -2 {
         return false;
@@ -390,7 +557,7 @@ fn step_ep_udp_tx(ep: Endpoint&, now_ns: u64) {
         if !quic::quic_endpoint_poll_transmit(ep.quic, now_ns, pkt, dst_ip, dst_port) {
             break;
         }
-        let sent = net::udp_sendto_dual(ep.sock_fd, pkt[..], dst_ip[..], dst_port);
+        let sent = send_ep_outbound_dgram(ep, dst_ip[..], dst_port, pkt[..]);
         if sent == -2 {
             if ep.pending_tx_pkt.try_set(pkt[..]) && ep.pending_tx_ip.try_set(dst_ip[..]) {
                 ep.pending_tx_port = dst_port;
@@ -410,17 +577,22 @@ fn endpoint_next_timeout_ns(ep: const Endpoint&) -> u64 {
     return quic::quic_endpoint_next_timeout_ns(ep.quic);
 }
 
-// Pumps inbound UDP datagrams, QUIC timeouts, and outbound UDP datagrams at `now_ns`.
-fn endpoint_step(ep: Endpoint&, now_ns: u64) {
-    guard ep.quic.generation != 0 else { return; }
+fn step_ep_all_rx(ep: Endpoint&, now_ns: u64) {
     if ep.sock_fd > 0 {
         step_ep_udp_rx(ep, now_ns);
     }
+    step_ep_relay_rx(ep, now_ns);
+}
+
+// Pumps inbound UDP + relay datagrams, QUIC timeouts, and outbound TX at `now_ns`.
+fn endpoint_step(ep: Endpoint&, now_ns: u64) {
+    guard ep.quic.generation != 0 else { return; }
+    step_ep_all_rx(ep, now_ns);
     let dl = quic::quic_endpoint_next_timeout_ns(ep.quic);
     if dl > 0 && now_ns >= dl {
         quic::quic_endpoint_on_timeout(ep.quic, now_ns);
     }
-    if ep.sock_fd > 0 {
+    if ep.sock_fd > 0 || ep.relay_connected {
         step_ep_udp_tx(ep, now_ns);
     }
 }
@@ -482,6 +654,21 @@ fn translate_ep_handshake_event(
     };
 }
 
+fn translate_ep_addr_event(
+    kind:   IrohEndpointEventKind,
+    qev:    const quic::QuicEndpointEvent&,
+    out_ev: IrohEndpointEvent&,
+) {
+    out_ev = IrohEndpointEvent {
+        kind:      kind,
+        conn_id:   qev.conn_id,
+        peer_port: qev.peer_port,
+        stream_id: qev.stream_id,
+        ..
+    };
+    let _ = out_ev.peer_ip.try_set(qev.peer_ip[..]);
+}
+
 fn map_ep_quic_event(
     ep:     Endpoint&,
     qev:    const quic::QuicEndpointEvent&,
@@ -523,6 +710,26 @@ fn map_ep_quic_event(
                 error_code: qev.error_code,
                 ..
             };
+            return true;
+        },
+        ObservedAddress => {
+            translate_ep_addr_event(IrohEndpointEventKind.ObservedAddress, qev, out_ev);
+            return true;
+        },
+        NatAddAddress => {
+            translate_ep_addr_event(IrohEndpointEventKind.NatAddAddress, qev, out_ev);
+            return true;
+        },
+        NatReachOut => {
+            translate_ep_addr_event(IrohEndpointEventKind.NatReachOut, qev, out_ev);
+            return true;
+        },
+        NatRemoveAddress => {
+            translate_ep_addr_event(IrohEndpointEventKind.NatRemoveAddress, qev, out_ev);
+            return true;
+        },
+        PathMigrated => {
+            translate_ep_addr_event(IrohEndpointEventKind.PathMigrated, qev, out_ev);
             return true;
         },
         NeedCredentials => { return false; },
