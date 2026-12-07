@@ -1,10 +1,10 @@
 # goose-sloc baseline v1 bce_measured=0
-TOTAL 21 7171 5359 55404 536 -1 7
+TOTAL 22 8316 6077 64142 560 -1 7
 DIR . 2 20 20 94 6 0
 DIR apps 2 1213 897 8997 26 2
 DIR base 1 307 268 2652 76 0
 DIR blobs 2 1020 804 8046 75 0
-DIR endpoint 3 883 506 6198 47 4
+DIR endpoint 4 2028 1224 14936 71 4
 DIR lookup 4 872 754 7449 105 0
 DIR net_report 2 1218 839 9448 85 0
 DIR protocol 1 274 181 1952 17 0
@@ -17,6 +17,7 @@ FILE base/endpoint_id.goose 307 268 2652 76 87 -1 0
 FILE blobs/bao_stream.goose 713 483 5282 34 68 -1 0
 FILE blobs/ticket.goose 307 321 2764 41 105 -1 0
 FILE endpoint/endpoint.goose 709 407 4961 27 57 -1 4
+FILE endpoint/magicsock.goose 1145 718 8738 24 63 -1 0
 FILE endpoint/multiplexer.goose 119 61 811 13 51 -1 0
 FILE endpoint/relay_route.goose 55 38 426 7 69 -1 0
 FILE lookup/attrs.goose 416 390 3798 57 94 -1 0
