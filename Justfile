@@ -8,12 +8,15 @@ ext := if os_family() == "windows" { ".exe" } else { "" }
 default:
     @just --list
 
-# Typecheck workspace, umbrella package, examples, and LIT test suites
+# Typecheck workspace, umbrella package, apps, examples, interop, and LIT test suites
 check:
     goose check --offline workspace.goose
     goose check --offline iroh.goose
+    goose check --offline apps/iroh_relayd.goose
+    goose check --offline apps/iroh_cli.goose
     goose check --offline examples/echo.goose
     goose check --offline examples/relay_discovery_echo.goose
+    goose check --offline interop/goose_peer.goose
     python scripts/test_lit.py --check-only
 
 # Run native Goose LIT test suites via goose-lit

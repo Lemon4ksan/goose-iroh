@@ -21,11 +21,17 @@ non-P2P applications can reuse them:
   lowercase base32hex `.iroh.invalid` DNS labels.
 - `relay/`: WebSocket `iroh-relay-v2`/`v3` client and server hub with TLS
   key-material + `BLAKE3` node authentication.
-- `lookup/`: Signed `Pkarr` (`BEP44`) HTTP relay packets and `_iroh` TXT DNS
-  discovery over DoH and UDP.
+- `lookup/`: Signed `Pkarr` (`BEP44`) HTTP relay packets, `_iroh` TXT DNS
+  discovery over DoH and UDP, and static `MemoryLookup` directory.
+- `net_report/`: HTTP/HTTPS `/generate_204` relay prober, NAT-PMP/PCP/UPnP
+  portmapper probes, UDP hairpin checks, and `NetReport` relay selection.
 - `endpoint/`: Direct UDP plus virtual `fd7a:115c:a1e0::<slot>` relay
-  multiplexed QUIC endpoint, `EndpointId` dialers, and `PATH_CHALLENGE` direct
-  path migration.
+  multiplexed QUIC endpoint, `EndpointId` dialers, `PATH_CHALLENGE` migration,
+  and autonomous `MagicSockState` NAT path coordination.
+- `protocol/` and `blobs/`: ALPN accept/dispatch `Router`, `BlobTicket` /
+  `EndpointTicket` codecs, and BLAKE3/Bao verified chunk streaming.
+- `apps/` and `interop/`: Standalone `iroh_relayd`, `iroh_cli` (`send`, `recv`,
+  `doctor`), and cross-implementation wire tests against Rust `vendor/iroh`.
 
 ## Memory model
 

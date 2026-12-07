@@ -12,10 +12,11 @@ arm64](https://img.shields.io/badge/platform-macOS%20arm64-blue.svg?style=flat-s
 [![Platform: Windows
 x64](https://img.shields.io/badge/platform-Windows%20x64-blue.svg?style=flat-square)](https://github.com/Lemon4ksan/goose-iroh/releases)
 
-Peer-to-peer QUIC transport, relay fallback, and key-based endpoint discovery
-for the [Goose programming language](https://github.com/aardappel/goose), built
-on top of [`goose-wing`](https://github.com/Lemon4ksan/goose-wing) and wire
-compatible with [`n0-computer/iroh`](https://github.com/n0-computer/iroh).
+Peer-to-peer QUIC transport, relay fallback, NAT hole punching, and key-based
+endpoint discovery for the [Goose programming
+language](https://github.com/aardappel/goose), built on top of
+[`goose-wing`](https://github.com/Lemon4ksan/goose-wing) and wire compatible
+with [`n0-computer/iroh`](https://github.com/n0-computer/iroh).
 
 ## Architecture
 
@@ -26,8 +27,10 @@ protocol primitives:
   RFC 5705/8446 key exporter), `BLAKE3`, IETF QAD / `n0` NAT frames, WebSocket,
   HTTP client, DNS wire codecs, and non-blocking event loops.
 - `goose-iroh` layers Ed25519 `EndpointId` identity, `iroh-relay-v2`/`v3`
-  WebSocket datagram forwarding, `Pkarr`/DNS endpoint discovery, and relay plus
-  direct UDP path upgrading over shared bounded buffers.
+  WebSocket datagram forwarding, `Pkarr`/DNS/memory endpoint discovery, relay
+  and portmapper probing, autonomous `MagicSockState` path upgrading, ALPN
+  protocol routing, and BLAKE3/Bao verified blob transfer over shared bounded
+  buffers.
 
 ## Module overview
 
@@ -35,8 +38,13 @@ protocol primitives:
 | :--- | :--- | :--- |
 | `base/` (`iroh_base`) | `EndpointId`, `RelayUrl`, `EndpointAddr`, `.iroh.invalid` labels | Implemented |
 | `relay/` (`iroh_relay`) | Postcard frames, `BLAKE3` + TLS EKM auth, WS client & server hub | Implemented |
-| `lookup/` (`iroh_lookup`) | Signed `Pkarr` HTTP relay (`BEP44`), DoH & UDP `_iroh` TXT DNS | Implemented |
-| `endpoint/` (`iroh_endpoint`) | RPK QUIC endpoint, `fd7a::` relay mux, QAD, NAT hole punching | Implemented |
+| `lookup/` (`iroh_lookup`) | Signed `Pkarr` (`BEP44`), DoH/UDP `_iroh` TXT, `MemoryLookup` | Implemented |
+| `net_report/` (`iroh_net_report`) | `/generate_204` probes, NAT-PMP/PCP/UPnP portmapper, `NetReport` | Implemented |
+| `endpoint/` (`iroh_endpoint`) | RPK QUIC endpoint, `fd7a::` relay mux, QAD, `MagicSockState` | Implemented |
+| `protocol/` (`iroh_protocol`) | ALPN `Router` accept/dispatch loop | Implemented |
+| `blobs/` (`iroh_blobs`) | `BlobTicket` (`iroh-tickets`) and BLAKE3/Bao verified streaming | Implemented |
+| `apps/` | Standalone `iroh_relayd` server and `iroh_cli` (`send`, `recv`, `doctor`) | Implemented |
+| `interop/` | Cross-implementation wire tests against Rust `vendor/iroh` | Implemented |
 | `examples/` | Direct RPK echo and Pkarr + relay-to-UDP upgrade demos | Implemented |
 
 ## Prerequisites
@@ -44,6 +52,7 @@ protocol primitives:
 - Goose compiler `v2026.5+` on `PATH`
 - GCC 14+ or Clang 18+
 - `just` 1.50+ and Python 3.10+ for local test and invariant runners
+- Rust / Cargo toolchain when running `interop/run_rust_interop.py`
 
 ## Build, examples, and tests
 
@@ -54,6 +63,9 @@ just lit
 goose run --offline examples/echo.goose
 goose build --offline -O2 -o relay_demo examples/relay_discovery_echo.goose
 ./relay_demo
+goose build --offline -O2 -o iroh_relayd apps/iroh_relayd.goose
+goose build --offline -O2 -o iroh_cli apps/iroh_cli.goose
+python interop/run_rust_interop.py --offline
 goose format --check .
 ```
 
