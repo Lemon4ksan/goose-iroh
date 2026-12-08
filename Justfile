@@ -15,6 +15,7 @@ check:
     goose check --offline apps/iroh_relayd.goose
     goose check --offline apps/iroh_cli.goose
     goose check --offline apps/iroh_agentd.goose
+    goose check --offline apps/iroh_dnsd.goose
     goose check --offline examples/echo.goose
     goose check --offline examples/relay_discovery_echo.goose
     goose check --offline examples/ai_agent_demo.goose

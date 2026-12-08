@@ -326,6 +326,8 @@ fn trim_store_trailing_slash(dir: u8[..256]&) {
     }
 }
 
+// Scan newline-delimited `.pkarr` directory names and load valid records into `store`.
+// Example: scan_pkarr_dir_entries("abcd.pkarr\n", store) loads `abcd.pkarr` when valid.
 fn scan_pkarr_dir_entries(listing: const u8[:], store: PkarrStore&) {
     var raw: u8[>..] = [];
     var tok = core::make_byte_tokenizer(listing, '\n');
