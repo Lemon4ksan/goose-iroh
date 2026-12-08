@@ -13,6 +13,8 @@
 // METRICS: iroh_relay_sessions_active 0
 // METRICS: iroh_relay_sessions_disconnected_total 1
 // METRICS: iroh_relay_auth_failures_total 1
+// METRICS: TLS_SMOKE_OK
+// METRICS: PKARR_PERSIST_OK
 
 import std;
 import os;
@@ -20,10 +22,16 @@ import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@main";
 import iroh from "../..";
 
+namespace client = wing_client;
 namespace core = wing_core;
+namespace http = wing_http;
 namespace net = wing_net;
+namespace realtime = wing_realtime;
+namespace rfc = wing_rfc;
 namespace tls = wing_tls;
 namespace ib = iroh_base;
+namespace il = iroh_lookup;
+namespace inr = iroh_net_report;
 namespace ir = iroh_relay;
 
 fn assert_bytes_hex(actual: const u8[:], expected_hex: const u8[:]) {
@@ -437,6 +445,94 @@ fn test_relay_ws_challenge_and_wss_ekm() {
     net::tcp_close(lfd3);
 }
 
+fn test_relay_hub_accept_outcomes() {
+    var hub = ir::RelayServerHub { .. };
+    var scfg = ir::RelayServerConfig { .. };
+    let _ = scfg.auth_token.try_set("tok-secret");
+    var scfg_open = ir::RelayServerConfig { .. };
+
+    // 1. UpgradeRequired on missing Upgrade/Sec-WebSocket headers (not AuthFailed).
+    var sa, ca, oka = net::open_virtual_pipe_pair();
+    assert(oka);
+    let bad_upg = "GET /relay HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\n\r\n";
+    assert(ca.send(bad_upg) == bad_upg.len as i32);
+    assert(ir::relay_hub_accept_transport(hub, sa, scfg_open, true, 50) ==
+        ir::RelayAcceptOutcome.UpgradeRequired);
+    ca.close();
+
+    // 2. AuthFailed on Bearer token mismatch.
+    var sb, cb, okb = net::open_virtual_pipe_pair();
+    assert(okb);
+    let bad_tok = "GET /relay HTTP/1.1\r\nHost: h\r\nAuthorization: Bearer bad\r\n\r\n";
+    assert(cb.send(bad_tok) == bad_tok.len as i32);
+    assert(ir::relay_hub_accept_transport(hub, sb, scfg, true, 50) ==
+        ir::RelayAcceptOutcome.AuthFailed);
+    cb.close();
+
+    // 3. AuthFailed on bogus EKM header over non-TLS transport.
+    var sc, cc, okc = net::open_virtual_pipe_pair();
+    assert(okc);
+    var ekm_req: u8[..512] = [];
+    assert(ekm_req.try_append("GET /relay HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\n"));
+    assert(ekm_req.try_append("Connection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"));
+    assert(ekm_req.try_append("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"));
+    assert(ekm_req.try_append("Sec-WebSocket-Protocol: iroh-relay-v2\r\n"));
+    assert(ekm_req.try_append("x-iroh-relay-client-auth-v1: invalid\r\n\r\n"));
+    assert(cc.send(ekm_req[..]) == ekm_req.len as i32);
+    assert(ir::relay_hub_accept_transport(hub, sc, scfg_open, true, 50) ==
+        ir::RelayAcceptOutcome.AuthFailed);
+    cc.close();
+
+    // 4. ReadTimeout on incomplete head, IoClosed on closed peer.
+    var sd, cd, okd = net::open_virtual_pipe_pair();
+    assert(okd);
+    assert(cd.send("GET /relay ") == 11);
+    assert(ir::relay_hub_accept_transport(hub, sd, scfg_open, true, 50) ==
+        ir::RelayAcceptOutcome.ReadTimeout);
+    cd.close();
+
+    var se, ce, oke = net::open_virtual_pipe_pair();
+    assert(oke);
+    ce.close();
+    assert(ir::relay_hub_accept_transport(hub, se, scfg_open, true, 50) ==
+        ir::RelayAcceptOutcome.IoClosed);
+}
+
+fn append_pem_block(label: const u8[:], der: const u8[:], out: u8[..4096]&) {
+    assert(out.try_append("-----BEGIN ") && out.try_append(label) && out.try_append("-----\n"));
+    var b64: u8[..4096] = [];
+    core::base64_encode(der, b64);
+    var pos: i64 = 0;
+    while pos < b64.len {
+        let end = min(pos + 64, b64.len);
+        assert(out.try_append(b64[pos..end]) && out.try_push('\n'));
+        pos = end;
+    }
+    assert(out.try_append("-----END ") && out.try_append(label) && out.try_append("-----\n"));
+}
+
+fn write_test_pem_files(cert_path: const u8[:], key_path: const u8[:]) {
+    let seed: u8[32] = [0x35; 32];
+    var cert_der: u8[..2048] = [];
+    assert(tls::build_test_ed25519_cert_der(
+        seed, "127.0.0.1", "localhost", "127.0.0.1", cert_der,
+    ));
+    var cert_pem: u8[..4096] = [];
+    append_pem_block("CERTIFICATE", cert_der[..], cert_pem);
+    let pkcs8_hdr: u8[16] = [
+        0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+        0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+    ];
+    var pkcs8_der: u8[..64] = [];
+    defer core::secure_zeroize_slice(pkcs8_der[..]);
+    assert(pkcs8_der.try_append(pkcs8_hdr[..]) && pkcs8_der.try_append(seed[..]));
+    var key_pem: u8[..4096] = [];
+    defer core::secure_zeroize_slice(key_pem[..]);
+    append_pem_block("PRIVATE KEY", pkcs8_der[..], key_pem);
+    assert(write_file_atomic(cert_path, cert_pem[..]));
+    assert(write_file_atomic(key_path, key_pem[..]));
+}
+
 fn send_tcp_all(fd: i64, data: const u8[:]) {
     var off: i64 = 0;
     while off < data.len {
@@ -481,6 +577,44 @@ fn send_bad_relay_ws_upgrade(port: u16) {
     assert(core::starts_with(resp[..], "HTTP/1.1 426 "));
 }
 
+fn send_partial_timeout_req(port: u16) {
+    let fd = net::tcp_connect("127.0.0.1", port, 3000);
+    assert(fd > 0);
+    send_tcp_all(fd, "GET /relay HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+    var resp: u8[..4096] = [];
+    recv_tcp_until_close(fd, resp);
+    assert(resp.len == 0);
+}
+
+fn send_bad_auth_ws_client(port: u16, sk: const ib::SecretKey&) {
+    var ws_url: u8[..128] = [];
+    format(ws_url, "ws://127.0.0.1:", port, "/relay");
+    var sess = client::new_session();
+    defer sess.close();
+    sess.set_allow_loopback_ssrf(true);
+    var parsed_u = core::Url { .. };
+    var target: u8[..1024] = [];
+    let tr, ok_tr = client::dial_ws_transport(sess, ws_url[..], parsed_u, target);
+    assert(ok_tr);
+    var ws = realtime::WsConn { .. };
+    assert(client::complete_ws_upgrade_on_transport(
+        tr, parsed_u.host(), target[..], 3000, ws, "", "iroh-relay-v2", "",
+    ));
+    var op:    u8      = 0;
+    var frame: u8[>..] = [];
+    assert(realtime::ws_recv_frame(ws, op, frame, 3000) == 1 && op == rfc::WS_OPCODE_BINARY);
+    var ch: u8[16] = [0; 16];
+    assert(ir::decode_server_challenge_frame(frame[..], ch));
+    var bad_auth: u8[>..] = [];
+    assert(ir::sign_client_auth_frame(sk, ch, "", bad_auth));
+    bad_auth[bad_auth.len - 1] ^= 0xFF;
+    assert(realtime::ws_send_binary(ws, bad_auth[..]));
+    assert(realtime::ws_recv_frame(ws, op, frame, 3000) == 1 && op == rfc::WS_OPCODE_BINARY);
+    var reason: u8[..512] = [];
+    assert(ir::decode_server_denies_auth_frame(frame[..], reason));
+    realtime::ws_close(ws);
+}
+
 fn run_relayd_metrics_smoke(port: u16) {
     var url = ib::RelayUrl { .. };
     build_local_relay_url(port, false, url);
@@ -504,11 +638,21 @@ fn run_relayd_metrics_smoke(port: u16) {
     assert(core::contains(resp1[..], "iroh_relay_sessions_active 1\n"));
     assert(core::contains(resp1[..], "iroh_relay_sessions_accepted_total 1\n"));
     assert(core::contains(resp1[..], "iroh_relay_sessions_disconnected_total 0\n"));
+    assert(core::contains(resp1[..], "iroh_relay_auth_failures_total 0\n"));
 
     ir::relay_client_close(cli);
     sleep_ms(100);
     send_bad_relay_ws_upgrade(port);
+    var resp_426: u8[..4096] = [];
+    http_get_relayd_metrics(port, resp_426);
+    assert(core::contains(resp_426[..], "iroh_relay_auth_failures_total 0\n"));
 
+    send_partial_timeout_req(port);
+    var resp_to: u8[..4096] = [];
+    http_get_relayd_metrics(port, resp_to);
+    assert(core::contains(resp_to[..], "iroh_relay_auth_failures_total 0\n"));
+
+    send_bad_auth_ws_client(port, sk);
     var resp2: u8[..4096] = [];
     http_get_relayd_metrics(port, resp2);
     assert(core::contains(resp2[..], "iroh_relay_sessions_active 0\n"));
@@ -519,12 +663,151 @@ fn run_relayd_metrics_smoke(port: u16) {
     flush_stdout();
 }
 
+fn build_smoke_cert_der(out_der: u8[..4096]&) {
+    let seed: u8[32] = [0x35; 32];
+    var der2k: u8[..2048] = [];
+    assert(tls::build_test_ed25519_cert_der(
+        seed, "127.0.0.1", "localhost", "127.0.0.1", der2k,
+    ));
+    assert(out_der.try_set(der2k[..]));
+}
+
+fn verify_https_get_contains(
+    cert_der: const u8[:],
+    url_str:  const u8[:],
+    needle:   const u8[:],
+) {
+    var sess = client::new_session();
+    defer sess.close();
+    sess.tls_backend = tls::TlsBackendKind.PureGoose;
+    sess.set_allow_loopback_ssrf(true);
+    sess.set_tls_use_system_roots(false);
+    assert(tls::add_trust_anchor_cert_der(sess.trust_store, cert_der));
+    let resp, err = sess.get(url_str);
+    assert(http::ok(err) && resp.status_code == 200);
+    assert(core::contains(resp.body[..], needle));
+}
+
+fn run_relayd_tls_smoke(port: u16) {
+    var cert_der: u8[..4096] = [];
+    build_smoke_cert_der(cert_der);
+    var url = ib::RelayUrl { .. };
+    build_local_relay_url(port, true, url);
+
+    var pcfg = inr::HttpProbeConfig {
+        timeout_ms:          3000,
+        allow_loopback_ssrf: true,
+        ..
+    };
+    assert(pcfg.custom_ca_der.try_set(cert_der[..]));
+    let probe = inr::probe_relay_http_204(url, pcfg);
+    assert(probe.status == inr::HttpProbeStatus.Ok);
+    assert(probe.http_status == 204 && probe.challenge_matched);
+
+    var hurl: u8[..128] = [];
+    format(hurl, "https://127.0.0.1:", port, "/healthz");
+    verify_https_get_contains(cert_der[..], hurl[..], "\"iroh-relayd\"");
+
+    let seed_a: u8[32] = [0x11; 32];
+    let seed_b: u8[32] = [0x22; 32];
+    let sk_a, _ = ib::secret_key_from_bytes(seed_a[..]);
+    let sk_b, _ = ib::secret_key_from_bytes(seed_b[..]);
+    let id_a = ib::secret_key_public(sk_a);
+    let id_b = ib::secret_key_public(sk_b);
+
+    var cfg_a = ir::RelayClientConfig {
+        secret_key:           sk_a,
+        relay_url:            url,
+        min_protocol_version: ir::RelayProtocolVersion.V3,
+        allow_loopback_ssrf:  true,
+        connect_timeout_ms:   3000,
+        read_timeout_ms:      2000,
+        ..
+    };
+    assert(cfg_a.custom_ca_der.try_set(cert_der[..]));
+    var cfg_b = cfg_a;
+    cfg_b.secret_key = sk_b;
+
+    var cli_a = ir::RelayClient { .. };
+    var cli_b = ir::RelayClient { .. };
+    assert(ir::relay_client_connect(cfg_a, cli_a));
+    assert(cli_a.protocol_version == ir::RelayProtocolVersion.V3);
+    assert(cli_a.auth_mechanism == ir::RelayAuthMechanism.SignedKeyMaterial);
+    assert(ir::relay_client_connect(cfg_b, cli_b));
+    assert(cli_b.protocol_version == ir::RelayProtocolVersion.V3);
+    assert(cli_b.auth_mechanism == ir::RelayAuthMechanism.SignedKeyMaterial);
+
+    assert(ir::relay_client_send_datagram(cli_a, id_b, "hello-tls-relayd"));
+    var ev_b = ir::RelayToClientMsg { .. };
+    var buf_b: u8[>..] = [];
+    assert(ir::relay_client_recv(cli_b, 3000, ev_b, buf_b) == 1);
+    assert(ev_b.kind == ir::RelayToClientKind.Datagrams);
+    assert(core::ct_eq_bytes(ev_b.remote_id.bytes[..], id_a.bytes[..]));
+    assert(buf_b[ev_b.payload_off..ev_b.payload_off + ev_b.payload_len] == "hello-tls-relayd");
+
+    var murl: u8[..128] = [];
+    format(murl, "https://127.0.0.1:", port, "/metrics");
+    verify_https_get_contains(cert_der[..], murl[..], "iroh_relay_sessions_active 2\n");
+    ir::relay_client_close(cli_a);
+    ir::relay_client_close(cli_b);
+
+    var info = il::EndpointInfo { endpoint_id: id_a, .. };
+    assert(info.relay_urls.try_push(url));
+    var pkt = il::PkarrSignedPacket { .. };
+    assert(il::pkarr_sign_endpoint_info(sk_a, info, 60, 1700000000000000, pkt));
+    var pk_cfg = il::PkarrRelayConfig { allow_loopback_ssrf: true, timeout_ms: 3000, .. };
+    assert(pk_cfg.custom_ca_der.try_set(cert_der[..]));
+    var pk_url: u8[..128] = [];
+    format(pk_url, "https://127.0.0.1:", port, "/pkarr");
+    assert(pk_cfg.relay_url.try_set(pk_url[..]));
+    var status: i32 = 0;
+    assert(il::pkarr_relay_publish(pk_cfg, pkt, status) && status == 204);
+    print("TLS_SMOKE_OK\n");
+}
+
+fn run_relayd_pkarr_get(port: u16) {
+    var cert_der: u8[..4096] = [];
+    build_smoke_cert_der(cert_der);
+    let seed_a: u8[32] = [0x11; 32];
+    let sk_a, _ = ib::secret_key_from_bytes(seed_a[..]);
+    let id_a = ib::secret_key_public(sk_a);
+    var pk_cfg = il::PkarrRelayConfig { allow_loopback_ssrf: true, timeout_ms: 3000, .. };
+    assert(pk_cfg.custom_ca_der.try_set(cert_der[..]));
+    var pk_url: u8[..128] = [];
+    format(pk_url, "https://127.0.0.1:", port, "/pkarr");
+    assert(pk_cfg.relay_url.try_set(pk_url[..]));
+    var res_pkt = il::PkarrSignedPacket { .. };
+    var status: i32 = 0;
+    assert(il::pkarr_relay_resolve(pk_cfg, id_a, res_pkt, status) && status == 200);
+    var info = il::EndpointInfo { .. };
+    assert(il::pkarr_extract_endpoint_info(res_pkt, info));
+    assert(info.relay_urls.len == 1);
+    assert(core::starts_with(info.relay_urls[0].raw[..], "https://127.0.0.1:"));
+    print("PKARR_PERSIST_OK\n");
+}
+
+fn parse_cli_port(raw: const u8[:]) -> u16 {
+    let port, ok_p = core::parse_u32_dec(raw);
+    assert(ok_p && port > 0 && port <= 65535);
+    return port as u16;
+}
+
 fn main() {
     let argv = args();
+    if argv.len == 4 && argv[1] == "--write-test-pem" {
+        write_test_pem_files(argv[2], argv[3]);
+        return;
+    }
     if argv.len == 3 && argv[1] == "--relayd-metrics-smoke" {
-        let port, ok_p = core::parse_u32_dec(argv[2]);
-        assert(ok_p && port > 0 && port <= 65535);
-        run_relayd_metrics_smoke(port as u16);
+        run_relayd_metrics_smoke(parse_cli_port(argv[2]));
+        return;
+    }
+    if argv.len == 3 && argv[1] == "--relayd-tls-smoke" {
+        run_relayd_tls_smoke(parse_cli_port(argv[2]));
+        return;
+    }
+    if argv.len == 3 && argv[1] == "--relayd-pkarr-get" {
+        run_relayd_pkarr_get(parse_cli_port(argv[2]));
         return;
     }
     test_relay_url_and_versions();
@@ -532,5 +815,6 @@ fn main() {
     test_relay_decode_and_negative_bounds();
     test_relay_handshake_codecs_and_auth();
     test_relay_ws_challenge_and_wss_ekm();
+    test_relay_hub_accept_outcomes();
     print("IROH_RELAY_OK\n");
 }

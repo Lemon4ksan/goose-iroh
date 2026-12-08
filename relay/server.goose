@@ -19,6 +19,23 @@ namespace rfc = wing_rfc;
 
 const MAX_RELAY_HUB_SESSIONS: i64 = 64;
 const MAX_RELAY_SRV_RX_BYTES: i64 = 73728;
+// Bounded HTTP/1.1 upgrade header read on accept (RFC 9112 Section 3).
+const RELAY_MAX_HTTP_HEAD_BYTES: i64 = 8192;
+
+// Exact accept outcome for a server-side relay WebSocket upgrade & handshake.
+enum RelayAcceptOutcome {
+    Accepted,
+    AuthFailed,
+    UpgradeRequired,
+    ReadTimeout,
+    IoClosed,
+}
+
+enum EkmPrecheckResult {
+    NotPresent,
+    Authed,
+    Failed,
+}
 
 struct RelayServerConfig {
     min_protocol_version:    RelayProtocolVersion = RelayProtocolVersion.V2,
@@ -52,12 +69,16 @@ fn check_server_bearer_auth(head: const u8[:], cfg: const RelayServerConfig&) ->
     return core::ct_eq_bytes(tok, cfg.auth_token[..]);
 }
 
-fn pick_server_relay_version(head: const u8[:], cfg: const RelayServerConfig&) -> RelayProtocolVersion, bool {
+fn pick_server_relay_version(
+    head: const u8[:],
+    cfg:  const RelayServerConfig&,
+) -> RelayProtocolVersion, bool {
     let offered, cnt = realtime::find_http1_header_counted(head, "Sec-WebSocket-Protocol");
     guard cnt >= 1 else { return RelayProtocolVersion.V2, false; }
     let min_rank = relay_version_rank(cfg.min_protocol_version);
 
-    if cfg.relay_canonical_url.len > 0 && realtime::has_subprotocol_token(offered, RELAY_PROTO_V3_STR) {
+    let has_v3 = realtime::has_subprotocol_token(offered, RELAY_PROTO_V3_STR);
+    if cfg.relay_canonical_url.len > 0 && has_v3 {
         return RelayProtocolVersion.V3, true;
     }
     if min_rank <= 2 && realtime::has_subprotocol_token(offered, RELAY_PROTO_V2_STR) {
@@ -69,53 +90,147 @@ fn pick_server_relay_version(head: const u8[:], cfg: const RelayServerConfig&) -
     return RelayProtocolVersion.V2, false;
 }
 
-fn try_server_ekm_auth(
+fn try_server_ekm_precheck(
     tr:     const net::Transport&,
     head:   const u8[:],
     cfg:    const RelayServerConfig&,
     out_id: ib::EndpointId&,
-) -> bool {
-    guard cfg.allow_tls_exporter_auth else { return false; }
+) -> EkmPrecheckResult {
+    let hdr_val, cnt = realtime::find_http1_header_counted(head, RELAY_CLIENT_AUTH_HEADER);
+    guard cnt > 0 else { return EkmPrecheckResult.NotPresent; }
+    guard cfg.allow_tls_exporter_auth else { return EkmPrecheckResult.NotPresent; }
+    guard cnt == 1 else { return EkmPrecheckResult.Failed; }
     let slot: u16 = match tr {
         Tls t => t.cipher_slot,
         _ => 0xFFFF,
     };
-    guard slot != 0xFFFF else { return false; }
-    let hdr_val, cnt = realtime::find_http1_header_counted(head, RELAY_CLIENT_AUTH_HEADER);
-    guard cnt == 1 else { return false; }
-    return verify_key_material_auth_header_value(hdr_val, slot, out_id);
+    guard slot != 0xFFFF else { return EkmPrecheckResult.Failed; }
+    if verify_key_material_auth_header_value(hdr_val, slot, out_id) {
+        return EkmPrecheckResult.Authed;
+    }
+    return EkmPrecheckResult.Failed;
 }
 
-fn run_server_challenge_auth(
+fn is_valid_ws_upgrade_req_line(head: const u8[:]) -> bool {
+    let first_line, _, has_nl = head.split_once("\r\n");
+    guard has_nl else { return false; }
+    let rest, is_get = first_line.strip_prefix("GET ");
+    guard is_get else { return false; }
+    let target, proto, ok_sp = rest.split_once_byte(' ');
+    return ok_sp && target.len > 0 && target[0] == '/' && proto == "HTTP/1.1";
+}
+
+fn check_ws_upgrade_preflight(head: const u8[:]) -> bool {
+    guard is_valid_ws_upgrade_req_line(head) else { return false; }
+    let host_val, host_cnt = realtime::find_http1_header_counted(head, "Host");
+    let ver, ver_cnt = realtime::find_http1_header_counted(head, "Sec-WebSocket-Version");
+    let key, key_cnt = realtime::find_http1_header_counted(head, "Sec-WebSocket-Key");
+    guard host_cnt == 1 && host_val.len > 0 else { return false; }
+    guard ver_cnt == 1 && ver == rfc::WS_RFC6455_VERSION else { return false; }
+    guard realtime::http1_head_has_token(head, "Upgrade", "websocket") else { return false; }
+    guard realtime::http1_head_has_token(head, "Connection", "upgrade") else { return false; }
+    return key_cnt == 1 && realtime::is_valid_websocket_key(key);
+}
+
+fn send_http_reject_and_close(t: net::Transport&, resp: const u8[:]) {
+    let _ = realtime::send_all_transport(t, resp);
+    t.close();
+}
+
+fn calc_head_read_rem_ms(dl: const core::Deadline&, timeout_ms: u32) -> u32, bool {
+    if timeout_ms == 0 { return 0, true; }
+    if core::is_expired(dl) { return 0, false; }
+    let rem = core::as_millis(core::remaining(dl));
+    let capped = min(max(1, rem), timeout_ms);
+    return capped as u32, true;
+}
+
+fn split_relay_http_head_and_trail(
+    raw:       const u8[:],
+    end_idx:   i64,
+    out_head:  u8[..8192]&,
+    out_trail: u8[>..]&,
+) -> RelayAcceptOutcome {
+    guard end_idx <= RELAY_MAX_HTTP_HEAD_BYTES && out_head.try_set(raw[..end_idx]) else {
+        return RelayAcceptOutcome.UpgradeRequired;
+    }
+    let trail_off = core::add_sat_i64(end_idx, 4);
+    if trail_off < raw.len {
+        guard out_trail.try_append(raw[trail_off..]) else {
+            return RelayAcceptOutcome.IoClosed;
+        }
+    }
+    return RelayAcceptOutcome.Accepted;
+}
+
+// Reads a bounded HTTP/1.1 head block up to `\r\n\r\n` from TCP or TLS `tr`.
+fn read_relay_http_head(
+    tr:         net::Transport&,
+    out_head:   u8[..8192]&,
+    out_trail:  u8[>..]&,
+    timeout_ms: u32 = 5000,
+) -> RelayAcceptOutcome {
+    out_head.clear();
+    out_trail.clear();
+    var committed = false;
+    defer if !committed {
+        out_head.clear();
+        out_trail.clear();
+    };
+    var raw:   u8[..9216] = [];
+    var chunk: u8[1024]   = [0; 1024];
+    let dl = core::deadline_after(core::millis(timeout_ms));
+
+    while raw.len < RELAY_MAX_HTTP_HEAD_BYTES {
+        let rem_ms, ok_rem = calc_head_read_rem_ms(dl, timeout_ms);
+        guard ok_rem else { return RelayAcceptOutcome.ReadTimeout; }
+        let n = tr.recv_slice(chunk[..], rem_ms);
+        if n == -2 { return RelayAcceptOutcome.ReadTimeout; }
+        if n <= 0 { return RelayAcceptOutcome.IoClosed; }
+        guard raw.try_append(chunk[..n]) else { return RelayAcceptOutcome.IoClosed; }
+        let end_idx = core::fast_find_crlfcrlf(raw[..]);
+        if end_idx >= 0 {
+            let split_out = split_relay_http_head_and_trail(
+                raw[..], end_idx, out_head, out_trail,
+            );
+            committed = split_out == RelayAcceptOutcome.Accepted;
+            return split_out;
+        }
+    }
+    return RelayAcceptOutcome.UpgradeRequired;
+}
+
+fn run_server_challenge_auth_outcome(
     ws:      realtime::WsConn&,
     ver:     RelayProtocolVersion,
     cfg:     const RelayServerConfig&,
     out_id:  ib::EndpointId&,
     timeout: u32,
-) -> bool {
+) -> RelayAcceptOutcome {
     var ch: u8[16] = [0; 16];
     defer core::secure_zeroize_16(ch);
-    guard core::csprng_fill(ch[..]) else { return false; }
+    guard core::csprng_fill(ch[..]) else { return RelayAcceptOutcome.IoClosed; }
 
     var wire: u8[>..] = [];
-    guard encode_server_challenge_frame(ch, wire) && realtime::ws_send_binary(ws, wire[..]) else {
-        return false;
-    }
+    let ok_tx = encode_server_challenge_frame(ch, wire) &&
+        realtime::ws_send_binary(ws, wire[..]);
+    guard ok_tx else { return RelayAcceptOutcome.IoClosed; }
 
     var op: u8      = 0;
     var rx: u8[>..] = [];
-    guard realtime::ws_recv_frame(ws, op, rx, timeout) == 1 && op == rfc::WS_OPCODE_BINARY else {
-        return false;
+    let rc = realtime::ws_recv_frame(ws, op, rx, timeout);
+    if rc == -2 { return RelayAcceptOutcome.ReadTimeout; }
+    if rc <= 0 { return RelayAcceptOutcome.IoClosed; }
+    if op != rfc::WS_OPCODE_BINARY {
+        deny_and_close_server_ws(ws, "expected binary auth");
+        return RelayAcceptOutcome.AuthFailed;
     }
     let url_bind = if ver == RelayProtocolVersion.V3 { cfg.relay_canonical_url[..] } else { "" };
     if verify_client_auth_frame(rx[..], ch, url_bind, out_id) {
-        return true;
+        return RelayAcceptOutcome.Accepted;
     }
-    var deny: u8[>..] = [];
-    if encode_server_denies_auth_frame("signature invalid", deny) {
-        let _ = realtime::ws_send_binary(ws, deny[..]);
-    }
-    return false;
+    deny_and_close_server_ws(ws, "signature invalid");
+    return RelayAcceptOutcome.AuthFailed;
 }
 
 fn deny_and_close_server_ws(ws: realtime::WsConn&, reason: const u8[:]) {
@@ -124,6 +239,91 @@ fn deny_and_close_server_ws(ws: realtime::WsConn&, reason: const u8[:]) {
         let _ = realtime::ws_send_binary(ws, deny[..]);
     }
     realtime::ws_close(ws);
+}
+
+fn finish_accepted_ws_session(
+    ws:           realtime::WsConn&,
+    ver:          RelayProtocolVersion,
+    peer_id:      const ib::EndpointId&,
+    mech:         RelayAuthMechanism,
+    allow_access: bool,
+    out_sess:     RelayServerSession&,
+) -> RelayAcceptOutcome {
+    guard allow_access else {
+        deny_and_close_server_ws(ws, "not authorized");
+        return RelayAcceptOutcome.AuthFailed;
+    }
+    var ok_wire: u8[>..] = [];
+    let ok_confirm = encode_server_confirms_auth_frame(ok_wire) &&
+        realtime::ws_send_binary(ws, ok_wire[..]);
+    guard ok_confirm else {
+        realtime::ws_close(ws);
+        return RelayAcceptOutcome.IoClosed;
+    }
+    guard ws.rx_buf.len <= MAX_RELAY_SRV_RX_BYTES else {
+        realtime::ws_close(ws);
+        return RelayAcceptOutcome.IoClosed;
+    }
+    out_sess = RelayServerSession {
+        tr:               ws.tr,
+        ws_sess:          ws.ws,
+        peer_id:          peer_id,
+        protocol_version: ver,
+        auth_mechanism:   mech,
+        active:           true,
+        open:             true,
+        ..
+    };
+    let _ = out_sess.rx_buf.try_set(ws.rx_buf[..]);
+    ws.open = false;
+    ws.tr = net::Transport.Disconnected;
+    return RelayAcceptOutcome.Accepted;
+}
+
+fn accept_relay_session_from_head(
+    tr:           net::Transport,
+    head:         const u8[:],
+    trail:        const u8[:],
+    cfg:          const RelayServerConfig&,
+    allow_access: bool,
+    out_sess:     RelayServerSession&,
+    timeout_ms:   u32,
+) -> RelayAcceptOutcome {
+    var t = tr;
+    if !check_server_bearer_auth(head, cfg) {
+        let unauth = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        send_http_reject_and_close(t, unauth);
+        return RelayAcceptOutcome.AuthFailed;
+    }
+    let ver, ok_ver = pick_server_relay_version(head, cfg);
+    if !ok_ver || !check_ws_upgrade_preflight(head) {
+        let upg = "HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        send_http_reject_and_close(t, upg);
+        return RelayAcceptOutcome.UpgradeRequired;
+    }
+    var peer_id = ib::EndpointId { .. };
+    let ekm_res = try_server_ekm_precheck(t, head, cfg, peer_id);
+    if ekm_res == EkmPrecheckResult.Failed {
+        let unauth = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        send_http_reject_and_close(t, unauth);
+        return RelayAcceptOutcome.AuthFailed;
+    }
+    var ws = realtime::WsConn { .. };
+    let ws_ok = realtime::ws_accept_transport(ws, t, head, trail, relay_protocol_version_str(ver));
+    if !ws_ok {
+        t.close();
+        return RelayAcceptOutcome.IoClosed;
+    }
+    var mech = RelayAuthMechanism.SignedKeyMaterial;
+    if ekm_res != EkmPrecheckResult.Authed {
+        let ch_out = run_server_challenge_auth_outcome(ws, ver, cfg, peer_id, timeout_ms);
+        if ch_out != RelayAcceptOutcome.Accepted {
+            realtime::ws_close(ws);
+            return ch_out;
+        }
+        mech = RelayAuthMechanism.SignedChallenge;
+    }
+    return finish_accepted_ws_session(ws, ver, peer_id, mech, allow_access, out_sess);
 }
 
 // Accepts and authenticates an `iroh-relay` WebSocket client on `tr` (`Tcp`, `Tls`, or `Virtual`).
@@ -138,67 +338,14 @@ fn relay_server_accept_transport(
     var t = tr;
     var head:  u8[..8192] = [];
     var trail: u8[>..]    = [];
-    guard realtime::read_http1_head(t, head, trail, timeout_ms) else {
+    if read_relay_http_head(t, head, trail, timeout_ms) != RelayAcceptOutcome.Accepted {
         t.close();
         return false;
     }
-    guard check_server_bearer_auth(head[..], cfg) else {
-        let _ = realtime::send_all_transport(t, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        t.close();
-        return false;
-    }
-    let ver, ok_ver = pick_server_relay_version(head[..], cfg);
-    guard ok_ver else {
-        let _ = realtime::send_all_transport(t, "HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        t.close();
-        return false;
-    }
-
-    var ws = realtime::WsConn { .. };
-    guard realtime::ws_accept_transport(ws, t, head[..], trail[..], relay_protocol_version_str(ver)) else {
-        t.close();
-        return false;
-    }
-
-    var peer_id = ib::EndpointId { .. };
-    var mech = RelayAuthMechanism.None;
-    if try_server_ekm_auth(ws.tr, head[..], cfg, peer_id) {
-        mech = RelayAuthMechanism.SignedKeyMaterial;
-    } else if run_server_challenge_auth(ws, ver, cfg, peer_id, timeout_ms) {
-        mech = RelayAuthMechanism.SignedChallenge;
-    } else {
-        realtime::ws_close(ws);
-        return false;
-    }
-
-    guard allow_access else {
-        deny_and_close_server_ws(ws, "not authorized");
-        return false;
-    }
-    var ok_wire: u8[>..] = [];
-    guard encode_server_confirms_auth_frame(ok_wire) && realtime::ws_send_binary(ws, ok_wire[..]) else {
-        realtime::ws_close(ws);
-        return false;
-    }
-    guard ws.rx_buf.len <= MAX_RELAY_SRV_RX_BYTES else {
-        realtime::ws_close(ws);
-        return false;
-    }
-
-    out_sess = RelayServerSession {
-        tr:               ws.tr,
-        ws_sess:          ws.ws,
-        peer_id:          peer_id,
-        protocol_version: ver,
-        auth_mechanism:   mech,
-        active:           true,
-        open:             true,
-        ..
-    };
-    let _ = out_sess.rx_buf.try_set(ws.rx_buf[..]);
-    ws.open = false;
-    ws.tr = net::Transport.Disconnected;
-    return true;
+    let outcome = accept_relay_session_from_head(
+        t, head[..], trail[..], cfg, allow_access, out_sess, timeout_ms,
+    );
+    return outcome == RelayAcceptOutcome.Accepted;
 }
 
 fn srv_ws_send_binary(s: RelayServerSession&, data: const u8[:], scratch_wire: u8[>..]&) -> bool {
@@ -317,6 +464,49 @@ fn relay_hub_add_session(hub: RelayServerHub&, sess: RelayServerSession&) -> boo
     }
     hub.sessions.push(sess);
     return true;
+}
+
+// Authenticates an already-read HTTP/1.1 upgrade head into `hub`, returning `RelayAcceptOutcome`.
+fn relay_hub_accept_http_head(
+    hub:          RelayServerHub&,
+    tr:           net::Transport,
+    head:         const u8[:],
+    trail:        const u8[:],
+    cfg:          const RelayServerConfig&,
+    allow_access: bool,
+    timeout_ms:   u32 = 5000,
+) -> RelayAcceptOutcome {
+    var sess = RelayServerSession { .. };
+    let outcome = accept_relay_session_from_head(
+        tr, head, trail, cfg, allow_access, sess, timeout_ms,
+    );
+    if outcome != RelayAcceptOutcome.Accepted { return outcome; }
+    if relay_hub_add_session(hub, sess) {
+        return RelayAcceptOutcome.Accepted;
+    }
+    srv_ws_close_sess(sess);
+    return RelayAcceptOutcome.IoClosed;
+}
+
+// Reads HTTP upgrade head, authenticates the relay client, and registers it in `hub`.
+fn relay_hub_accept_transport(
+    hub:          RelayServerHub&,
+    tr:           net::Transport,
+    cfg:          const RelayServerConfig&,
+    allow_access: bool,
+    timeout_ms:   u32 = 5000,
+) -> RelayAcceptOutcome {
+    var t = tr;
+    var head:  u8[..8192] = [];
+    var trail: u8[>..]    = [];
+    let head_out = read_relay_http_head(t, head, trail, timeout_ms);
+    if head_out != RelayAcceptOutcome.Accepted {
+        t.close();
+        return head_out;
+    }
+    return relay_hub_accept_http_head(
+        hub, t, head[..], trail[..], cfg, allow_access, timeout_ms,
+    );
 }
 
 fn notify_hub_endpoint_gone(hub: RelayServerHub&, src_idx: i64, gone_wire: u8[>..]&) {
