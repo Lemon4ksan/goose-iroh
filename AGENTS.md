@@ -13,16 +13,40 @@ form the two-part rulebook for `goose-iroh`.
 
 - [`iroh.goose`](file:///iroh.goose) (`namespace iroh;`): Umbrella library
   package importing `crypto from "SorinS/goose-crypto@v0.9.8"` and
-  `wing from "github.com/Lemon4ksan/goose-wing@v0.3.0"`.
+  `wing from "github.com/Lemon4ksan/goose-wing@main"`.
 - [`workspace.goose`](file:///workspace.goose): Workspace umbrella entry for
   `goose lsp` and offline repo-wide `goose check`.
 - Modules:
   - `base/` (`namespace iroh_base;`): `EndpointId`, `RelayUrl`, `EndpointAddr`,
     and base32 DNSSEC label codecs (`<z32>.iroh.invalid`).
-  - Planned MVP modules: `relay/` (`iroh-relay-v2`/`v3` over
-    `wing_realtime`/WebSocket + TLS exporter), `lookup/` (`Pkarr`/DNS TXT via
-    `wing_dns` and `wing_client`), and `endpoint/` (UDP + relay multiplexer,
-    NAT hole punching).
+  - `relay/` (`namespace iroh_relay;`): `iroh-relay-v2`/`v3` frames, handshake,
+    client, and server hub over `wing_realtime`/WebSocket + TLS exporter.
+    [`relay/pool.goose`](file:///relay/pool.goose) adds the `RelayPool`
+    failover pool ranked by `NetReport` RTT/health and `RelayMetricsSnapshot`
+    Prometheus text formatting (`format_relay_prometheus_metrics`).
+  - `lookup/` (`namespace iroh_lookup;`): `Pkarr`, `_iroh` DNS TXT,
+    `MemoryLookup`, and `ServiceDirectory`.
+    [`lookup/mdns.goose`](file:///lookup/mdns.goose) adds RFC 6762 / DNS-SD
+    `_iroh._udp.local.` discovery (`MdnsDiscovery`) and the
+    `PkarrAutoPublisher` backoff state machine.
+  - `net_report/` (`namespace iroh_net_report;`): Relay probes, portmapper
+    probes, and `NetReport`.
+  - `endpoint/` (`namespace iroh_endpoint;`): RPK QUIC endpoint, UDP + relay
+    multiplexer, `MagicSockState` NAT hole punching, and `peer_filter`.
+    [`endpoint/quic_multipath.goose`](file:///endpoint/quic_multipath.goose)
+    adds QUIC Multipath (`draft-ietf-quic-multipath-21`) path coordination
+    across direct UDP and relay locators plus RFC 9221 `AppDatagram` channels.
+  - `protocol/` (`namespace iroh_protocol;`): ALPN `Router` and
+    `/iroh-agent/1` RPC.
+    [`protocol/gossip.goose`](file:///protocol/gossip.goose) adds HyParView +
+    Plumtree topic gossip (`GossipNode`, `/iroh-gossip/1`).
+  - `blobs/` (`namespace iroh_blobs;`): `BlobTicket`, Bao streaming, and
+    `DiskBlobStore`.
+    [`blobs/disk_transfer.goose`](file:///blobs/disk_transfer.goose) adds
+    disk-to-disk Bao chunk-proof streaming (`DiskBlobServer`,
+    `DiskBlobTransfer`) and `DiskCollectionDownload`.
+  - `apps/`: `iroh_relayd` (serves `/generate_204`, `/ping`, `/healthz`,
+    `/metrics`, and `/pkarr`), `iroh_cli`, and `iroh_agentd`.
 
 ## Canonical dependencies (`goose-wing` reuse rule)
 

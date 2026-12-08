@@ -27,10 +27,15 @@ protocol primitives:
   RFC 5705/8446 key exporter), `BLAKE3`, IETF QAD / `n0` NAT frames, WebSocket,
   HTTP client, DNS wire codecs, and non-blocking event loops.
 - `goose-iroh` layers Ed25519 `EndpointId` identity, `iroh-relay-v2`/`v3`
-  WebSocket datagram forwarding, `Pkarr`/DNS/memory endpoint discovery, relay
-  and portmapper probing, autonomous `MagicSockState` path upgrading, peer ACL
-  and capability tokens, AI `ServiceDirectory` selection, ALPN `Router` +
-  `/iroh-agent/1` streaming RPC, and disk-backed BLAKE3/Bao blob streaming.
+  WebSocket datagram forwarding with `RelayPool` failover,
+  `Pkarr`/DNS/mDNS/memory endpoint discovery, relay and portmapper probing,
+  autonomous `MagicSockState` path upgrading, QUIC Multipath, peer ACL and
+  capability tokens, AI `ServiceDirectory` selection, ALPN `Router` +
+  `/iroh-agent/1` streaming RPC, HyParView + Plumtree gossip, and disk-to-disk
+  BLAKE3/Bao blob transfer.
+
+`goose-iroh` tracks `wing from "github.com/Lemon4ksan/goose-wing@main"` and
+`crypto from "SorinS/goose-crypto@v0.9.8"`.
 
 ## Module overview
 
@@ -38,12 +43,17 @@ protocol primitives:
 | :--- | :--- | :--- |
 | `base/` (`iroh_base`) | `EndpointId`, `RelayUrl`, `EndpointAddr`, `.iroh.invalid` labels | Implemented |
 | `relay/` (`iroh_relay`) | Postcard frames, `BLAKE3` + TLS EKM auth, WS client & server hub | Implemented |
+| `relay/pool.goose` | `RelayPool` RTT/health failover, `RelayMetricsSnapshot` Prometheus text | Implemented |
 | `lookup/` (`iroh_lookup`) | `Pkarr` (`BEP44`), `_iroh` TXT DNS, `MemoryLookup`, AI `ServiceDirectory` | Implemented |
+| `lookup/mdns.goose` | `_iroh._udp.local.` mDNS discovery, `PkarrAutoPublisher` backoff | Implemented |
 | `net_report/` (`iroh_net_report`) | `/generate_204` probes, NAT-PMP/PCP/UPnP portmapper, `NetReport` | Implemented |
 | `endpoint/` (`iroh_endpoint`) | RPK QUIC endpoint, `fd7a::` mux, QAD, `MagicSockState`, `peer_filter` | Implemented |
+| `endpoint/quic_multipath.goose` | QUIC Multipath UDP + relay paths, RFC 9221 `AppDatagram` channels | Implemented |
 | `protocol/` (`iroh_protocol`) | ALPN `Router` accept/dispatch loop and `/iroh-agent/1` streaming RPC | Implemented |
+| `protocol/gossip.goose` | HyParView + Plumtree topic gossip (`/iroh-gossip/1`) | Implemented |
 | `blobs/` (`iroh_blobs`) | `BlobTicket`, in-memory Bao, `DiskBlobStore` & `BlobCollection` | Implemented |
-| `apps/` | `iroh_relayd`, `iroh_cli`, and AI host `iroh_agentd` (`serve`/`call`) | Implemented |
+| `blobs/disk_transfer.goose` | Disk-to-disk Bao chunk proofs and `BlobCollection` transfer | Implemented |
+| `apps/` | `iroh_relayd` (with `/metrics`), `iroh_cli`, and AI host `iroh_agentd` | Implemented |
 | `interop/` | Cross-implementation wire tests against Rust `vendor/iroh` | Implemented |
 | `examples/` | Direct RPK echo, relay-to-UDP upgrade, and `ai_agent_demo` | Implemented |
 
@@ -64,6 +74,8 @@ goose run --offline examples/echo.goose
 goose build --offline -O2 -o relay_demo examples/relay_discovery_echo.goose
 ./relay_demo
 goose build --offline -O2 -o iroh_relayd apps/iroh_relayd.goose
+./iroh_relayd --port 3340 &
+curl http://127.0.0.1:3340/metrics
 goose build --offline -O2 -o iroh_cli apps/iroh_cli.goose
 goose build --offline -O2 -o iroh_agentd apps/iroh_agentd.goose
 goose build --offline -O2 -o ai_agent_demo examples/ai_agent_demo.goose

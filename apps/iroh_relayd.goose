@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Standalone `iroh-relay` v2/v3 server binary with `/generate_204`, `/ping`, `/healthz`, and `/pkarr`.
+// Standalone `iroh-relay` v2/v3 server binary with `/generate_204`, `/ping`, `/healthz`,
+// `/metrics`, and `/pkarr`.
 import std;
 import os;
 import crypto from "SorinS/goose-crypto@v0.9.8";
@@ -419,30 +420,56 @@ fn handle_pkarr_route(
     send_simple_http_resp(fd, "405 Method Not Allowed", "text/plain", "", "method not allowed\n");
 }
 
-fn dispatch_plain_http(
-    fd:     i64,
-    method: const u8[:],
-    path:   const u8[:],
-    head:   const u8[:],
-    body:   const u8[:],
-    store:  PkarrStore&,
-) {
-    if method == "GET" && path == "/generate_204" {
-        handle_generate_204_req(fd, head);
-        return;
-    }
-    if method == "GET" && path == "/ping" {
+fn handle_metrics_req(fd: i64, metrics: const ir::RelayMetricsSnapshot&) {
+    var body: u8[..3072] = [];
+    guard ir::format_relay_prometheus_metrics(metrics, body) else {
         send_simple_http_resp(
-            fd, "200 OK", "", "Access-Control-Allow-Origin: *\r\n", "",
+            fd, "500 Internal Server Error", "text/plain", "", "metrics encode error\n",
         );
         return;
     }
-    if method == "GET" && path == "/healthz" {
-        send_simple_http_resp(fd, "200 OK", "application/json", "", RELAYD_HEALTHZ_JSON);
-        return;
+    send_simple_http_resp(fd, "200 OK", "text/plain; version=0.0.4", "", body[..]);
+}
+
+fn dispatch_get_static(
+    fd:      i64,
+    path:    const u8[:],
+    head:    const u8[:],
+    metrics: const ir::RelayMetricsSnapshot&,
+) -> bool {
+    if path == "/generate_204" {
+        handle_generate_204_req(fd, head);
+        return true;
     }
-    if method == "GET" && (path == "/" || path == "/index.html") {
+    if path == "/ping" {
+        send_simple_http_resp(fd, "200 OK", "", "Access-Control-Allow-Origin: *\r\n", "");
+        return true;
+    }
+    if path == "/healthz" {
+        send_simple_http_resp(fd, "200 OK", "application/json", "", RELAYD_HEALTHZ_JSON);
+        return true;
+    }
+    if path == "/metrics" {
+        handle_metrics_req(fd, metrics);
+        return true;
+    }
+    if path == "/" || path == "/index.html" {
         send_simple_http_resp(fd, "200 OK", "text/plain", "", "iroh-relayd\n");
+        return true;
+    }
+    return false;
+}
+
+fn dispatch_plain_http(
+    fd:      i64,
+    method:  const u8[:],
+    path:    const u8[:],
+    head:    const u8[:],
+    body:    const u8[:],
+    store:   PkarrStore&,
+    metrics: const ir::RelayMetricsSnapshot&,
+) {
+    if method == "GET" && dispatch_get_static(fd, path, head, metrics) {
         return;
     }
     let z32, ok_pk = path.strip_prefix("/pkarr/");
@@ -453,11 +480,49 @@ fn dispatch_plain_http(
     send_simple_http_resp(fd, "404 Not Found", "text/plain", "", "not found\n");
 }
 
+fn sync_relayd_hub_metrics(
+    hub:     const ir::RelayServerHub&,
+    metrics: ir::RelayMetricsSnapshot&,
+) {
+    var open_cnt:   i64 = 0;
+    var closed_cnt: i64 = 0;
+    for i in hub.sessions.len {
+        if hub.sessions[i].open {
+            open_cnt += 1;
+        } else {
+            closed_cnt += 1;
+        }
+    }
+    metrics.active_sessions = open_cnt as u64;
+    metrics.sessions_disconnected = closed_cnt as u64;
+}
+
+fn accept_relay_ws_conn(
+    fd:         i64,
+    scfg:       const ir::RelayServerConfig&,
+    hub:        ir::RelayServerHub&,
+    metrics:    ir::RelayMetricsSnapshot&,
+    timeout_ms: u32,
+) {
+    let tr: net::Transport = net::Transport.Tcp { fd: fd };
+    var sess = ir::RelayServerSession { .. };
+    guard ir::relay_server_accept_transport(tr, scfg, true, sess, timeout_ms) else {
+        metrics.auth_failures = core::add_sat_u64(metrics.auth_failures, 1);
+        return;
+    }
+    if ir::relay_hub_add_session(hub, sess) {
+        metrics.sessions_accepted = core::add_sat_u64(metrics.sessions_accepted, 1);
+    } else {
+        sess.tr.close();
+    }
+}
+
 fn handle_accepted_conn(
     fd:          i64,
     scfg:        const ir::RelayServerConfig&,
     hub:         ir::RelayServerHub&,
     pkarr_store: PkarrStore&,
+    metrics:     ir::RelayMetricsSnapshot&,
     timeout_ms:  u32,
 ) {
     var peek_head: u8[..4096] = [];
@@ -473,19 +538,15 @@ fn handle_accepted_conn(
         return;
     }
     if method == "GET" && is_relay_ws_upgrade(peek_head[..], path[..]) {
-        let tr: net::Transport = net::Transport.Tcp { fd: fd };
-        var sess = ir::RelayServerSession { .. };
-        if ir::relay_server_accept_transport(tr, scfg, true, sess, timeout_ms) {
-            if !ir::relay_hub_add_session(hub, sess) {
-                sess.tr.close();
-            }
-        }
+        accept_relay_ws_conn(fd, scfg, hub, metrics, timeout_ms);
         return;
     }
     var head: u8[..4096] = [];
     var body: u8[..2048] = [];
     if read_bounded_http_request(fd, head, body, timeout_ms) {
-        dispatch_plain_http(fd, method[..], path[..], head[..], body[..], pkarr_store);
+        dispatch_plain_http(
+            fd, method[..], path[..], head[..], body[..], pkarr_store, metrics,
+        );
     }
     net::tcp_close(fd);
 }
@@ -536,16 +597,18 @@ fn relayd_step_once(
     http_timeout_ms: u32,
     hub:             ir::RelayServerHub&,
     pkarr_store:     PkarrStore&,
+    metrics:         ir::RelayMetricsSnapshot&,
     req_cnt:         i64&,
     last_act_ns:     u64&,
 ) -> i64 {
     let fd = net::tcp_accept(listen_fd, 5);
     if fd > 0 {
-        handle_accepted_conn(fd, scfg, hub, pkarr_store, http_timeout_ms);
+        handle_accepted_conn(fd, scfg, hub, pkarr_store, metrics, http_timeout_ms);
         req_cnt += 1;
         last_act_ns = clock_ns() as u64;
     }
     let active = ir::relay_hub_step(hub, 5);
+    sync_relayd_hub_metrics(hub, metrics);
     if active > 0 { last_act_ns = clock_ns() as u64; }
     return active;
 }
@@ -557,6 +620,7 @@ fn run_relayd_loop(
 ) {
     var hub = ir::RelayServerHub { .. };
     var pkarr_store = PkarrStore { .. };
+    var metrics = ir::RelayMetricsSnapshot { .. };
     var step:    i64 = 0;
     var req_cnt: i64 = 0;
     var last_act_ns = clock_ns() as u64;
@@ -568,6 +632,7 @@ fn run_relayd_loop(
             cfg.http_timeout_ms,
             hub,
             pkarr_store,
+            metrics,
             req_cnt,
             last_act_ns,
         );

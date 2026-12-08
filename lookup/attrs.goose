@@ -274,23 +274,27 @@ fn append_rfc8552_label<B>(lbl: const u8[:], out: B&) -> bool {
     return out.try_push(lbl.len as u8) && out.try_append(lbl);
 }
 
-// Encodes an RFC 1035/RFC 8552 domain name (allowing `_`-prefixed attribute labels such as `_iroh`).
+// Encodes an RFC 1035/8552 domain name (allowing `_`-prefixed attribute labels such as `_iroh`).
+//
+// Example:
+//   encode_iroh_dns_name("_iroh.example.com", out) -> true
 fn encode_iroh_dns_name<B>(domain: const u8[:], out: B&) -> bool {
-    var rest = if domain.len > 0 && domain[domain.len - 1] == '.' {
-        domain[..domain.len - 1]
+    let end_pos = if domain.len > 0 && domain[domain.len - 1] == '.' {
+        domain.len - 1
     } else {
-        domain
+        domain.len
     };
-    guard rest.len > 0 && rest.len <= 253 else { return false; }
+    guard end_pos > 0 && end_pos <= 253 else { return false; }
     let saved_len = out.len;
     var committed = false;
     defer if !committed { out.resize(saved_len); };
-    while rest.len > 0 {
-        let lbl, next_rest, has_dot = core::split_once_byte(rest, '.');
+    var pos: i64 = 0;
+    while pos < end_pos {
+        let lbl, next_rest, has_dot = core::split_once_byte(domain[pos..end_pos], '.');
         guard append_rfc8552_label(lbl, out) else { return false; }
         if !has_dot { break; }
         guard next_rest.len > 0 else { return false; }
-        rest = next_rest;
+        pos = end_pos - next_rest.len;
     }
     guard out.try_push(0) else { return false; }
     committed = true;

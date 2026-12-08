@@ -4,9 +4,18 @@
 // Verification of iroh-relay v1/v2/v3 wire codecs, handshake, and live WebSocket relaying.
 // RUN: goose build --offline -O2 -o %t.exe %s
 // RUN: %t.exe | %FileCheck %s
+// RUN: goose build --offline -O2 -o %t.relayd.exe %S/../../apps/iroh_relayd.goose
+// RUN: python %S/relayd_metrics_smoke.py %t.relayd.exe %t.exe | %FileCheck %s --prefix METRICS
 // CHECK: IROH_RELAY_OK
+// METRICS: Content-Type: text/plain; version=0.0.4
+// METRICS: # HELP iroh_relay_sessions_active
+// METRICS: # TYPE iroh_relay_sessions_active gauge
+// METRICS: iroh_relay_sessions_active 0
+// METRICS: iroh_relay_sessions_disconnected_total 1
+// METRICS: iroh_relay_auth_failures_total 1
 
 import std;
+import os;
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@main";
 import iroh from "../..";
@@ -428,7 +437,96 @@ fn test_relay_ws_challenge_and_wss_ekm() {
     net::tcp_close(lfd3);
 }
 
+fn send_tcp_all(fd: i64, data: const u8[:]) {
+    var off: i64 = 0;
+    while off < data.len {
+        let sent = net::tcp_send(fd, data[off..]);
+        assert(sent > 0);
+        off += sent;
+    }
+}
+
+fn recv_tcp_until_close(fd: i64, out_resp: u8[..4096]&) {
+    out_resp.clear();
+    var chunk: u8[1024] = [0; 1024];
+    for _ in 64 {
+        let n = net::tcp_recv_slice(fd, chunk[..], 1000);
+        if n == 0 || n == -1 { break; }
+        if n == -2 { continue; }
+        assert(out_resp.try_append(chunk[..n]));
+    }
+    net::tcp_close(fd);
+}
+
+fn http_get_relayd_metrics(port: u16, out_resp: u8[..4096]&) {
+    let fd = net::tcp_connect("127.0.0.1", port, 3000);
+    assert(fd > 0);
+    send_tcp_all(fd, "GET /metrics HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    recv_tcp_until_close(fd, out_resp);
+    assert(core::starts_with(out_resp[..], "HTTP/1.1 200 OK\r\n"));
+    assert(core::contains(out_resp[..], "Content-Type: text/plain; version=0.0.4\r\n"));
+    assert(core::contains(out_resp[..], "# HELP iroh_relay_sessions_active "));
+    assert(core::contains(out_resp[..], "# TYPE iroh_relay_sessions_active gauge\n"));
+}
+
+fn send_bad_relay_ws_upgrade(port: u16) {
+    let fd = net::tcp_connect("127.0.0.1", port, 3000);
+    assert(fd > 0);
+    var req: u8[..256] = [];
+    assert(req.try_append("GET /relay HTTP/1.1\r\nHost: 127.0.0.1\r\n"));
+    assert(req.try_append("Upgrade: websocket\r\nConnection: Upgrade\r\n\r\n"));
+    send_tcp_all(fd, req[..]);
+    var resp: u8[..4096] = [];
+    recv_tcp_until_close(fd, resp);
+    assert(core::starts_with(resp[..], "HTTP/1.1 426 "));
+}
+
+fn run_relayd_metrics_smoke(port: u16) {
+    var url = ib::RelayUrl { .. };
+    build_local_relay_url(port, false, url);
+    let seed: u8[32] = [0x44; 32];
+    let sk, ok_sk = ib::secret_key_from_bytes(seed[..]);
+    assert(ok_sk);
+
+    let cfg = ir::RelayClientConfig {
+        secret_key:          sk,
+        relay_url:           url,
+        allow_loopback_ssrf: true,
+        connect_timeout_ms:  3000,
+        read_timeout_ms:     1500,
+        ..
+    };
+    var cli = ir::RelayClient { .. };
+    assert(ir::relay_client_connect(cfg, cli));
+
+    var resp1: u8[..4096] = [];
+    http_get_relayd_metrics(port, resp1);
+    assert(core::contains(resp1[..], "iroh_relay_sessions_active 1\n"));
+    assert(core::contains(resp1[..], "iroh_relay_sessions_accepted_total 1\n"));
+    assert(core::contains(resp1[..], "iroh_relay_sessions_disconnected_total 0\n"));
+
+    ir::relay_client_close(cli);
+    sleep_ms(100);
+    send_bad_relay_ws_upgrade(port);
+
+    var resp2: u8[..4096] = [];
+    http_get_relayd_metrics(port, resp2);
+    assert(core::contains(resp2[..], "iroh_relay_sessions_active 0\n"));
+    assert(core::contains(resp2[..], "iroh_relay_sessions_accepted_total 1\n"));
+    assert(core::contains(resp2[..], "iroh_relay_sessions_disconnected_total 1\n"));
+    assert(core::contains(resp2[..], "iroh_relay_auth_failures_total 1\n"));
+    write_stdout(resp2[..]);
+    flush_stdout();
+}
+
 fn main() {
+    let argv = args();
+    if argv.len == 3 && argv[1] == "--relayd-metrics-smoke" {
+        let port, ok_p = core::parse_u32_dec(argv[2]);
+        assert(ok_p && port > 0 && port <= 65535);
+        run_relayd_metrics_smoke(port as u16);
+        return;
+    }
     test_relay_url_and_versions();
     test_relay_frame_snapshots();
     test_relay_decode_and_negative_bounds();
