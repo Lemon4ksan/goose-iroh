@@ -14,8 +14,10 @@ check:
     goose check --offline iroh.goose
     goose check --offline apps/iroh_relayd.goose
     goose check --offline apps/iroh_cli.goose
+    goose check --offline apps/iroh_agentd.goose
     goose check --offline examples/echo.goose
     goose check --offline examples/relay_discovery_echo.goose
+    goose check --offline examples/ai_agent_demo.goose
     goose check --offline interop/goose_peer.goose
     python scripts/test_lit.py --check-only
 

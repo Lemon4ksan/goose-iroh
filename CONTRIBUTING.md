@@ -36,16 +36,16 @@ follow four rules:
 
 ```text
 goose-iroh/
-├── apps/             # Standalone iroh_relayd server and iroh_cli binary
+├── apps/             # Standalone iroh_relayd, iroh_cli, and iroh_agentd
 ├── base/             # EndpointId, RelayUrl, EndpointAddr, and DNS label codecs
-├── blobs/            # BlobTicket codecs and BLAKE3/Bao verified chunk streaming
+├── blobs/            # BlobTicket, Bao streaming, DiskBlobStore & collections
 ├── docs/             # Architecture and protocol notes
-├── endpoint/         # RPK QUIC endpoint, relay mux, QAD, and MagicSockState
-├── examples/         # Runnable direct and relay-upgraded P2P echo demos
+├── endpoint/         # RPK QUIC endpoint, MagicSockState, and PeerPolicy
+├── examples/         # Direct echo, relay-to-UDP, and ai_agent_demo examples
 ├── interop/          # Cross-implementation Rust vendor/iroh wire interop harness
-├── lookup/           # Pkarr BEP44, DoH/UDP TXT DNS, and MemoryLookup directory
+├── lookup/           # Pkarr, DNS TXT, MemoryLookup, and AI ServiceDirectory
 ├── net_report/       # /generate_204 probes, portmapper codecs, and NetReport
-├── protocol/         # ALPN connection Router accept and dispatch loop
+├── protocol/         # ALPN Router and /iroh-agent/1 AgentRpcPeer codecs
 ├── relay/            # iroh-relay V2/V3 client, hub, and Postcard wire codecs
 ├── scripts/          # Invariant linter, G-CRAP ratchet, and LIT test runners
 ├── tests/            # Native Goose LIT verification suites

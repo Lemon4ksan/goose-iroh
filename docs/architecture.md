@@ -22,16 +22,20 @@ non-P2P applications can reuse them:
 - `relay/`: WebSocket `iroh-relay-v2`/`v3` client and server hub with TLS
   key-material + `BLAKE3` node authentication.
 - `lookup/`: Signed `Pkarr` (`BEP44`) HTTP relay packets, `_iroh` TXT DNS
-  discovery over DoH and UDP, and static `MemoryLookup` directory.
+  discovery over DoH and UDP, `MemoryLookup`, and AI `ServiceDirectory` peer
+  discovery and latency-aware selection.
 - `net_report/`: HTTP/HTTPS `/generate_204` relay prober, NAT-PMP/PCP/UPnP
   portmapper probes, UDP hairpin checks, and `NetReport` relay selection.
 - `endpoint/`: Direct UDP plus virtual `fd7a:115c:a1e0::<slot>` relay
   multiplexed QUIC endpoint, `EndpointId` dialers, `PATH_CHALLENGE` migration,
-  and autonomous `MagicSockState` NAT path coordination.
-- `protocol/` and `blobs/`: ALPN accept/dispatch `Router`, `BlobTicket` /
-  `EndpointTicket` codecs, and BLAKE3/Bao verified chunk streaming.
-- `apps/` and `interop/`: Standalone `iroh_relayd`, `iroh_cli` (`send`, `recv`,
-  `doctor`), and cross-implementation wire tests against Rust `vendor/iroh`.
+  autonomous `MagicSockState` NAT coordination, and `PeerPolicy` /
+  `PeerCapToken` access control.
+- `protocol/` and `blobs/`: ALPN `Router`, `/iroh-agent/1` streaming RPC
+  (`AgentRpcPeer`), `BlobTicket` / `EndpointTicket` codecs, and both in-memory
+  and streaming disk-backed BLAKE3/Bao (`DiskBlobStore`, `BlobCollection`).
+- `apps/` and `interop/`: `iroh_relayd`, `iroh_cli`, AI host `iroh_agentd`
+  (`doctor`, `serve`, `call`), `examples/ai_agent_demo.goose`, and Rust
+  `vendor/iroh` wire interop tests.
 
 ## Memory model
 

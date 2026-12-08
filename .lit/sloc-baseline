@@ -1,7 +1,7 @@
 # goose-sloc baseline v1 bce_measured=0
-TOTAL 26 11404 8465 88373 801 -1 9
+TOTAL 27 12550 9361 97740 836 -1 14
 DIR . 2 31 31 149 6 0
-DIR apps 2 1213 897 8997 26 2
+DIR apps 3 2359 1793 18364 61 7
 DIR base 1 307 268 2652 76 0
 DIR blobs 3 1928 1610 15969 135 1
 DIR endpoint 5 2611 1628 19277 132 4
@@ -11,6 +11,7 @@ DIR protocol 2 1194 844 8836 85 0
 DIR relay 4 1364 1090 10568 99 1
 FILE iroh.goose 26 26 126 3 100 -1 0
 FILE workspace.goose 5 5 23 3 100 -1 0
+FILE apps/iroh_agentd.goose 1146 896 9367 35 78 -1 5
 FILE apps/iroh_cli.goose 650 509 5066 7 78 -1 2
 FILE apps/iroh_relayd.goose 563 388 3931 19 69 -1 0
 FILE base/endpoint_id.goose 307 268 2652 76 87 -1 0

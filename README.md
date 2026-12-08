@@ -28,9 +28,9 @@ protocol primitives:
   HTTP client, DNS wire codecs, and non-blocking event loops.
 - `goose-iroh` layers Ed25519 `EndpointId` identity, `iroh-relay-v2`/`v3`
   WebSocket datagram forwarding, `Pkarr`/DNS/memory endpoint discovery, relay
-  and portmapper probing, autonomous `MagicSockState` path upgrading, ALPN
-  protocol routing, and BLAKE3/Bao verified blob transfer over shared bounded
-  buffers.
+  and portmapper probing, autonomous `MagicSockState` path upgrading, peer ACL
+  and capability tokens, AI `ServiceDirectory` selection, ALPN `Router` +
+  `/iroh-agent/1` streaming RPC, and disk-backed BLAKE3/Bao blob streaming.
 
 ## Module overview
 
@@ -38,14 +38,14 @@ protocol primitives:
 | :--- | :--- | :--- |
 | `base/` (`iroh_base`) | `EndpointId`, `RelayUrl`, `EndpointAddr`, `.iroh.invalid` labels | Implemented |
 | `relay/` (`iroh_relay`) | Postcard frames, `BLAKE3` + TLS EKM auth, WS client & server hub | Implemented |
-| `lookup/` (`iroh_lookup`) | Signed `Pkarr` (`BEP44`), DoH/UDP `_iroh` TXT, `MemoryLookup` | Implemented |
+| `lookup/` (`iroh_lookup`) | `Pkarr` (`BEP44`), `_iroh` TXT DNS, `MemoryLookup`, AI `ServiceDirectory` | Implemented |
 | `net_report/` (`iroh_net_report`) | `/generate_204` probes, NAT-PMP/PCP/UPnP portmapper, `NetReport` | Implemented |
-| `endpoint/` (`iroh_endpoint`) | RPK QUIC endpoint, `fd7a::` relay mux, QAD, `MagicSockState` | Implemented |
-| `protocol/` (`iroh_protocol`) | ALPN `Router` accept/dispatch loop | Implemented |
-| `blobs/` (`iroh_blobs`) | `BlobTicket` (`iroh-tickets`) and BLAKE3/Bao verified streaming | Implemented |
-| `apps/` | Standalone `iroh_relayd` server and `iroh_cli` (`send`, `recv`, `doctor`) | Implemented |
+| `endpoint/` (`iroh_endpoint`) | RPK QUIC endpoint, `fd7a::` mux, QAD, `MagicSockState`, `peer_filter` | Implemented |
+| `protocol/` (`iroh_protocol`) | ALPN `Router` accept/dispatch loop and `/iroh-agent/1` streaming RPC | Implemented |
+| `blobs/` (`iroh_blobs`) | `BlobTicket`, in-memory Bao, `DiskBlobStore` & `BlobCollection` | Implemented |
+| `apps/` | `iroh_relayd`, `iroh_cli`, and AI host `iroh_agentd` (`serve`/`call`) | Implemented |
 | `interop/` | Cross-implementation wire tests against Rust `vendor/iroh` | Implemented |
-| `examples/` | Direct RPK echo and Pkarr + relay-to-UDP upgrade demos | Implemented |
+| `examples/` | Direct RPK echo, relay-to-UDP upgrade, and `ai_agent_demo` | Implemented |
 
 ## Prerequisites
 
@@ -65,6 +65,8 @@ goose build --offline -O2 -o relay_demo examples/relay_discovery_echo.goose
 ./relay_demo
 goose build --offline -O2 -o iroh_relayd apps/iroh_relayd.goose
 goose build --offline -O2 -o iroh_cli apps/iroh_cli.goose
+goose build --offline -O2 -o iroh_agentd apps/iroh_agentd.goose
+goose build --offline -O2 -o ai_agent_demo examples/ai_agent_demo.goose
 python interop/run_rust_interop.py --offline
 goose format --check .
 ```
