@@ -9,13 +9,14 @@ import base.endpoint_id;
 import relay.proto;
 import relay.client;
 import .relay_route;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 
 namespace core = wing_core;
 namespace ib = iroh_base;
 namespace ir = iroh_relay;
 namespace net = wing_net;
 namespace quic = wing_quic;
+namespace rfc = wing_rfc;
 namespace tls = wing_tls;
 
 // ---- Constants & Error/Event Types -----------------------------------------
@@ -23,6 +24,7 @@ namespace tls = wing_tls;
 const IROH_EP_UDP_BATCH_MAX:       i64 = 64;     // Bounded UDP packets drained per step
 const IROH_EP_MAX_CONNS_CAP:       i32 = 1024;   // Endpoint active connection limit ceiling
 const IROH_EP_CRYPTO_ERR_BAD_CERT: u64 = 0x012A; // RFC 9000 §20.1 + TLS bad_certificate (42)
+const IROH_EP_DGRAM_MAX_PAYLOAD:   i64 = 1500;   // Max RFC 9221 datagram bytes per event
 
 // Configuration for binding an `iroh_endpoint` node.
 struct EndpointConfig {
@@ -34,6 +36,9 @@ struct EndpointConfig {
     bind_udp:                  bool                 = true,
     max_conns:                 i32                  = 64,
     idle_timeout_ms:           u64                  = 30000,
+    max_datagram_frame_size:   u64                  = 0,
+    enable_multipath:          bool                 = false,
+    initial_max_path_id:       u64                  = 0,
     relay_url:                 iroh_base::RelayUrl  = iroh_base::RelayUrl { .. },
     has_relay_url:             bool                 = false,
     relay_allow_loopback_ssrf: bool                 = false,
@@ -71,18 +76,25 @@ enum IrohEndpointEventKind {
     NatReachOut,
     NatRemoveAddress,
     PathMigrated,
+    DatagramReceived,
+    PathOpened,
+    PathStatusChanged,
+    PathAbandoned,
 }
 
 // Event payload dequeued from an `Endpoint` via `endpoint_poll_event`.
 struct IrohEndpointEvent {
-    kind:       IrohEndpointEventKind = IrohEndpointEventKind.None,
-    conn_id:    u64                   = 0,
-    remote_id:  iroh_base::EndpointId = iroh_base::EndpointId { .. },
-    alpn:       u8[..255]             = [],
-    peer_ip:    u8[..64]              = [],
-    peer_port:  u16                   = 0,
-    stream_id:  u64                   = 0,
-    error_code: u64                   = 0,
+    kind:                  IrohEndpointEventKind = IrohEndpointEventKind.None,
+    conn_id:               u64                   = 0,
+    remote_id:             iroh_base::EndpointId = iroh_base::EndpointId { .. },
+    alpn:                  u8[..255]             = [],
+    peer_ip:               u8[..64]              = [],
+    peer_port:             u16                   = 0,
+    stream_id:             u64                   = 0,
+    path_id:               u64                   = 0,
+    path_status_available: bool                  = false,
+    error_code:            u64                   = 0,
+    data:                  u8[..1500]            = [],
 }
 
 // Direct P2P + relay-multiplexed QUIC endpoint backed by Ed25519 RPK.
@@ -255,10 +267,20 @@ fn connect_ep_home_relay(cfg: const EndpointConfig&, ep: Endpoint&) -> bool {
     return true;
 }
 
+fn is_valid_mp_dgram_config(cfg: const EndpointConfig&) -> bool {
+    return cfg.max_datagram_frame_size <= rfc::QUIC_VARINT_MAX
+        && (!cfg.enable_multipath || cfg.initial_max_path_id <= rfc::QUIC_MAX_PATH_ID);
+}
+
+fn is_valid_endpoint_config(cfg: const EndpointConfig&) -> bool {
+    return cfg.max_conns > 0 && cfg.max_conns <= IROH_EP_MAX_CONNS_CAP
+        && is_valid_alpn_wire(cfg.alpn_wire[..]) && cfg.bind_ip.len > 0
+        && is_valid_mp_dgram_config(cfg);
+}
+
 // Binds a local P2P QUIC endpoint configured for mutual Ed25519 RPK authentication.
 fn endpoint_bind(cfg: const EndpointConfig&) -> Endpoint, IrohEndpointError {
-    guard cfg.max_conns > 0 && cfg.max_conns <= IROH_EP_MAX_CONNS_CAP
-        && is_valid_alpn_wire(cfg.alpn_wire[..]) && cfg.bind_ip.len > 0 else {
+    guard is_valid_endpoint_config(cfg) else {
         return Endpoint { .. }, IrohEndpointError.InvalidConfig;
     }
     let parsed_bind, ok_ip = core::parse_ip_addr(cfg.bind_ip[..]);
@@ -287,6 +309,9 @@ fn endpoint_bind(cfg: const EndpointConfig&) -> Endpoint, IrohEndpointError {
         accept_incoming:           cfg.alpn_wire.len > 0,
         max_conns:                 cfg.max_conns,
         idle_timeout_ms:           cfg.idle_timeout_ms,
+        max_datagram_frame_size:   cfg.max_datagram_frame_size,
+        enable_multipath:          cfg.enable_multipath,
+        initial_max_path_id:       cfg.initial_max_path_id,
         enable_address_discovery:  cfg.enable_address_discovery,
         address_discovery_mode:    cfg.address_discovery_mode,
         nat_traversal_concurrency: cfg.nat_traversal_concurrency,
@@ -669,6 +694,59 @@ fn translate_ep_addr_event(
     let _ = out_ev.peer_ip.try_set(qev.peer_ip[..]);
 }
 
+fn translate_ep_mp_event(
+    kind:   IrohEndpointEventKind,
+    qev:    const quic::QuicEndpointEvent&,
+    out_ev: IrohEndpointEvent&,
+) {
+    out_ev = IrohEndpointEvent {
+        kind:                  kind,
+        conn_id:               qev.conn_id,
+        path_id:               qev.path_id,
+        path_status_available: qev.path_status == quic::QuicPathStatus.Available,
+        peer_port:             qev.peer_port,
+        error_code:            qev.error_code,
+        ..
+    };
+    if qev.peer_ip.len > 0 {
+        let _ = out_ev.peer_ip.try_set(qev.peer_ip[..]);
+    }
+}
+
+fn map_ep_mp_quic_event(
+    qev:    const quic::QuicEndpointEvent&,
+    out_ev: IrohEndpointEvent&,
+) -> bool {
+    match qev.kind {
+        DatagramReceived => {
+            out_ev = IrohEndpointEvent {
+                kind:    IrohEndpointEventKind.DatagramReceived,
+                conn_id: qev.conn_id,
+                path_id: qev.path_id,
+                ..
+            };
+            guard out_ev.data.try_set(qev.data[..]) else {
+                out_ev = IrohEndpointEvent { .. };
+                return false;
+            }
+            return true;
+        },
+        PathOpened => {
+            translate_ep_mp_event(IrohEndpointEventKind.PathOpened, qev, out_ev);
+            return true;
+        },
+        PathStatusChanged => {
+            translate_ep_mp_event(IrohEndpointEventKind.PathStatusChanged, qev, out_ev);
+            return true;
+        },
+        PathAbandoned => {
+            translate_ep_mp_event(IrohEndpointEventKind.PathAbandoned, qev, out_ev);
+            return true;
+        },
+        _ => { return false; },
+    }
+}
+
 fn map_ep_quic_event(
     ep:     Endpoint&,
     qev:    const quic::QuicEndpointEvent&,
@@ -734,6 +812,7 @@ fn map_ep_quic_event(
         },
         NeedCredentials => { return false; },
         None => { return false; },
+        _ => { return map_ep_mp_quic_event(qev, out_ev); },
     }
 }
 
@@ -795,4 +874,18 @@ fn endpoint_close_conn(
 ) {
     guard ep.quic.generation != 0 else { return; }
     quic::quic_endpoint_close_conn(ep.quic, conn_id, error_code, reason);
+}
+
+// Queues an RFC 9221 `DATAGRAM` frame on `conn_id` (optionally pinned to `path_id >= 0`).
+fn endpoint_send_datagram(
+    ep:      Endpoint&,
+    conn_id: u64,
+    payload: const u8[:],
+    path_id: i64 = -1,
+) -> bool {
+    guard ep.quic.generation != 0 && conn_id > 0 && path_id >= -1
+        && payload.len <= IROH_EP_DGRAM_MAX_PAYLOAD else {
+        return false;
+    }
+    return quic::quic_endpoint_send_datagram(ep.quic, conn_id, payload, path_id);
 }

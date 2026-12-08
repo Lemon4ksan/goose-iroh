@@ -6,7 +6,7 @@ namespace iroh_net_report;
 
 import std;
 import base.endpoint_id;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 
 namespace client = wing_client;
 namespace core = wing_core;

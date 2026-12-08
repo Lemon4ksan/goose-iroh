@@ -6,7 +6,7 @@ namespace iroh_base;
 
 import std;
 import crypto.bignum.ed25519;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 
 namespace core = wing_core;
 

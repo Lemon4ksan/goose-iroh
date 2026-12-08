@@ -12,7 +12,7 @@ import lookup.pkarr;
 import .relay_route;
 import .endpoint;
 import .multiplexer;
-import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+import wing from "github.com/Lemon4ksan/goose-wing@main";
 
 namespace core = wing_core;
 namespace ib = iroh_base;
