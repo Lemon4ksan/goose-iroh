@@ -2,10 +2,38 @@
 // Copyright (c) 2026 Lemon4ksan
 
 // Verification of DiskBlobStore path safety, >16 MiB chunked streaming, Bao outboard,
-// resumable range fetches, mid-stream corruption rejection, and BlobCollection HashSeq.
+// resumable range fetches, corruption rejection, HashSeq collections, tag pinning, and GC.
 // RUN: goose build --offline -O2 -o %t.exe %s
-// RUN: %t.exe %t.dir | %FileCheck %s
+// RUN: goose build --offline -O0 -o %t.cli.exe %S/../../apps/iroh_cli.goose
+// RUN: %t.exe %t.dir prep | %FileCheck %s
+// RUN: %t.cli.exe --store .lit/cache/vdb_cli_store pin af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262 raw_tag | %FileCheck %s --prefix CLIPIN
+// RUN: %t.cli.exe --store .lit/cache/vdb_cli_store pin 1032c1508e6f4eb3b94096c1fe8efbea0ff1512b6384c6de9c400457af05970c col_tag --collection | %FileCheck %s --prefix CLICOL
+// RUN: %t.cli.exe --store .lit/cache/vdb_cli_store tags | %FileCheck %s --prefix CLITAGS1
+// RUN: %t.cli.exe --store .lit/cache/vdb_cli_store gc --dry-run | %FileCheck %s --prefix CLIDRY
+// RUN: %t.cli.exe --store .lit/cache/vdb_cli_store gc | %FileCheck %s --prefix CLIGC1
+// RUN: %t.cli.exe --store .lit/cache/vdb_cli_store gc | %FileCheck %s --prefix CLIGC2
+// RUN: %t.cli.exe --store .lit/cache/vdb_cli_store unpin raw_tag | %FileCheck %s --prefix CLIUNPIN
+// RUN: %t.cli.exe --store .lit/cache/vdb_cli_store tags | %FileCheck %s --prefix CLITAGS2
+// RUN: %t.cli.exe --store .lit/cache/vdb_cli_store gc | %FileCheck %s --prefix CLIGC3
+// RUN: %not %t.cli.exe --store .lit/cache/vdb_cli_store pin af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262 ../bad
+// RUN: %not %t.cli.exe --store .lit/cache/vdb_cli_store pin af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262 raw_tag
+// RUN: %not %t.cli.exe --store .lit/cache/vdb_cli_store unpin missing_tag
+// RUN: %not %t.cli.exe --store ../escape tags
+// RUN: %t.exe %t.dir verify | %FileCheck %s --prefix CLIPOST
 // CHECK: IROH_DISK_BLOBS_OK
+// CLIPIN: PIN_OK: tag=raw_tag format=raw hash=af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262
+// CLICOL: PIN_OK: tag=col_tag format=hashseq hash=1032c1508e6f4eb3b94096c1fe8efbea0ff1512b6384c6de9c400457af05970c
+// CLITAGS1: TAG: col_tag hashseq 1032c1508e6f4eb3b94096c1fe8efbea0ff1512b6384c6de9c400457af05970c
+// CLITAGS1-NEXT: TAG: raw_tag raw af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262
+// CLITAGS1-NEXT: TAGS_COUNT: 2
+// CLIDRY: GC_OK: dry_run=true removed_blobs=1 removed_parts=2 reclaimed_bytes=42 retained_pinned=3
+// CLIGC1: GC_OK: dry_run=false removed_blobs=1 removed_parts=2 reclaimed_bytes=42 retained_pinned=3
+// CLIGC2: GC_OK: dry_run=false removed_blobs=0 removed_parts=0 reclaimed_bytes=0 retained_pinned=3
+// CLIUNPIN: UNPIN_OK: tag=raw_tag
+// CLITAGS2: TAG: col_tag hashseq 1032c1508e6f4eb3b94096c1fe8efbea0ff1512b6384c6de9c400457af05970c
+// CLITAGS2-NEXT: TAGS_COUNT: 1
+// CLIGC3: GC_OK: dry_run=false removed_blobs=1 removed_parts=0 reclaimed_bytes=8 retained_pinned=2
+// CLIPOST: CLI_POST_OK
 
 import std;
 import os;
@@ -400,6 +428,238 @@ fn test_blob_collection_roundtrip(base_dir: const u8[:]) {
     assert(core::ct_eq_bytes(loaded.entries[1].hash.bytes[..], h2.bytes[..]));
 }
 
+fn test_tag_name_validation() {
+    assert(!iblob::validate_tag_name(""));
+    assert(!iblob::validate_tag_name("."));
+    assert(!iblob::validate_tag_name(".."));
+    assert(!iblob::validate_tag_name("../evil"));
+    assert(!iblob::validate_tag_name("a/b"));
+    assert(!iblob::validate_tag_name("a\\b"));
+    assert(!iblob::validate_tag_name("a:b"));
+    assert(!iblob::validate_tag_name("a b"));
+    assert(!iblob::validate_tag_name("a*b"));
+    assert(!iblob::validate_tag_name("a\0b"));
+    var long_tag: u8[>..] = [];
+    for _ in 64 { long_tag.push('a'); }
+    assert(iblob::validate_tag_name(long_tag[..]));
+    long_tag.push('b');
+    assert(!iblob::validate_tag_name(long_tag[..]));
+    assert(iblob::validate_tag_name("model-v1.0_ckpt"));
+}
+
+fn test_persistent_tags_and_reopen(base_dir: const u8[:]) {
+    var store_dir: u8[>..] = [];
+    join_path(base_dir, "tags_store", store_dir);
+    var store, ok_init = iblob::disk_store_init(store_dir[..]);
+    assert(ok_init);
+
+    let h1, ok1 = iblob::disk_store_put_bytes(store, "pinned-raw-blob-1");
+    let h2, ok2 = iblob::disk_store_put_bytes(store, "pinned-raw-blob-2");
+    assert(ok1 && ok2);
+
+    var zero_h = iblob::BlobHash { .. };
+    assert(!iblob::disk_store_pin_tag(store, "missing", zero_h, iblob::BlobFormat.Raw));
+    assert(!iblob::disk_store_pin_tag(store, "../bad", h1, iblob::BlobFormat.Raw));
+    assert(!iblob::disk_store_pin_tag(store, "bad_col", h1, iblob::BlobFormat.HashSeq));
+
+    assert(iblob::disk_store_pin_tag(store, "raw_1", h1, iblob::BlobFormat.Raw));
+    assert(iblob::disk_store_pin_tag(store, "alpha.2", h2, iblob::BlobFormat.Raw));
+
+    var pin_file: u8[>..] = [];
+    join_path(store_dir[..], "tags/raw_1.pin", pin_file);
+    assert(file_exists(pin_file[..]));
+
+    // Reopen store cleanly from disk and verify tags survived.
+    let reopened, ok_re = iblob::disk_store_init(store_dir[..]);
+    assert(ok_re);
+
+    let t1, ok_g1 = iblob::disk_store_get_tag(reopened, "raw_1");
+    assert(ok_g1 && t1.format == iblob::BlobFormat.Raw);
+    assert(core::ct_eq_bytes(t1.hash.bytes[..], h1.bytes[..]));
+
+    var listed: iblob::DiskBlobTag[>..] = [];
+    assert(iblob::disk_store_list_tags(reopened, listed));
+    assert(listed.len == 2);
+    assert(listed[0].name[..] == "alpha.2" && listed[1].name[..] == "raw_1");
+
+    // Atomic overwrite + unpin + missing unpin rejection.
+    assert(iblob::disk_store_pin_tag(reopened, "raw_1", h2, iblob::BlobFormat.Raw));
+    let t1b, ok_g1b = iblob::disk_store_get_tag(reopened, "raw_1");
+    assert(ok_g1b && core::ct_eq_bytes(t1b.hash.bytes[..], h2.bytes[..]));
+    assert(iblob::disk_store_unpin_tag(reopened, "raw_1"));
+    assert(!file_exists(pin_file[..]));
+    assert(!iblob::disk_store_unpin_tag(reopened, "raw_1"));
+
+    // Corrupt .pin fails closed without deleting pinned blobs.
+    var bad_pin: u8[>..] = [];
+    join_path(store_dir[..], "tags/corrupt.pin", bad_pin);
+    assert(write_file(bad_pin[..], "bad-pin-bytes"));
+    let _, ok_bad = iblob::disk_store_get_tag(reopened, "corrupt");
+    assert(!ok_bad);
+    var fail_stats = iblob::DiskGcStats { .. };
+    assert(!iblob::disk_store_gc_sweep(reopened, false, fail_stats));
+    assert(iblob::disk_store_has_blob(reopened, h2));
+    assert(delete_file(bad_pin[..]));
+}
+
+fn test_collection_gc_and_parts(base_dir: const u8[:]) {
+    var store_dir: u8[>..] = [];
+    join_path(base_dir, "gc_store", store_dir);
+    var store, ok_init = iblob::disk_store_init(store_dir[..]);
+    assert(ok_init);
+
+    let h_cfg, ok_cfg = iblob::disk_store_put_bytes(store, "gc-config-json-bytes");
+    let h_w0, ok_w0 = iblob::disk_store_put_bytes(store, "gc-weights-shard-0");
+    let h_shared, ok_sh = iblob::disk_store_put_bytes(store, "gc-shared-entry-bytes");
+    let h_orp1, ok_o1 = iblob::disk_store_put_bytes(store, "gc-orphan-one-bytes");
+    let h_orp2, ok_o2 = iblob::disk_store_put_bytes(store, "gc-orphan-two-bytes");
+    assert(ok_cfg && ok_w0 && ok_sh && ok_o1 && ok_o2);
+
+    var col = iblob::BlobCollection { .. };
+    assert(iblob::collection_add_entry(col, "config.json", h_cfg, 20));
+    assert(iblob::collection_add_entry(col, "weights.bin", h_w0, 18));
+    assert(iblob::collection_add_entry(col, "shared.bin", h_shared, 21));
+
+    var seed: u8[32] = [0x55; 32];
+    let sk, _ = ib::secret_key_from_bytes(seed[..]);
+    let addr = ib::EndpointAddr { id: ib::secret_key_public(sk), .. };
+    var tkt_str: u8[>..] = [];
+    let tkt, ok_tk = iblob::collection_create_ticket(store, col, addr, tkt_str);
+    assert(ok_tk);
+    assert(iblob::disk_store_pin_tag(store, "model-col", tkt.hash, iblob::BlobFormat.HashSeq));
+    assert(iblob::disk_store_pin_tag(store, "shared-raw", h_shared, iblob::BlobFormat.Raw));
+
+    // Create stale root .part files via unfinalized staging + one shard-level .part file.
+    let stg, ok_stg = iblob::disk_stage_open(store, h_orp1, 1024);
+    assert(ok_stg);
+    assert(write_file(stg.blob_part[..], "stale-stage-part"));
+    var shard_dir: u8[..384] = [];
+    assert(iblob::disk_store_shard_dir(store, h_orp2, shard_dir));
+    var shard_part: u8[>..] = [];
+    join_path(shard_dir[..], "leftover.blob.part", shard_part);
+    assert(write_file(shard_part[..], "stale-shard-part"));
+
+    let reopened, ok_re = iblob::disk_store_init(store_dir[..]);
+    assert(ok_re);
+
+    var dry_stats = iblob::DiskGcStats { .. };
+    assert(iblob::disk_store_gc_sweep(reopened, true, dry_stats));
+    assert(dry_stats.removed_blobs == 2);
+    assert(dry_stats.removed_part_files == 3);
+    assert(dry_stats.retained_pinned_count == 4);
+    assert(dry_stats.reclaimed_bytes > 0);
+    assert(iblob::disk_store_has_blob(reopened, h_orp1));
+    assert(iblob::disk_store_has_blob(reopened, h_orp2));
+    assert(file_exists(stg.blob_part[..]));
+    assert(file_exists(shard_part[..]));
+
+    var real_stats = iblob::DiskGcStats { .. };
+    assert(iblob::disk_store_gc_sweep(reopened, false, real_stats));
+    assert(real_stats.removed_blobs == dry_stats.removed_blobs);
+    assert(real_stats.removed_part_files == dry_stats.removed_part_files);
+    assert(real_stats.reclaimed_bytes == dry_stats.reclaimed_bytes);
+    assert(real_stats.retained_pinned_count == dry_stats.retained_pinned_count);
+    assert(!iblob::disk_store_has_blob(reopened, h_orp1));
+    assert(!iblob::disk_store_has_blob(reopened, h_orp2));
+    assert(!file_exists(stg.blob_part[..]));
+    assert(!file_exists(shard_part[..]));
+
+    // Pinned collection manifest and all entry blobs remain intact and Bao-verified.
+    assert(iblob::disk_store_has_blob(reopened, tkt.hash));
+    assert(iblob::disk_store_has_blob(reopened, h_cfg));
+    assert(iblob::disk_store_has_blob(reopened, h_w0));
+    assert(iblob::disk_store_has_blob(reopened, h_shared));
+    let loaded, ok_ld = iblob::collection_store_load(reopened, tkt.hash);
+    assert(ok_ld && loaded.entries.len == 3);
+
+    // Unpinning collection allows manifest + exclusive entries to be reclaimed while shared stays.
+    assert(iblob::disk_store_unpin_tag(reopened, "model-col"));
+    var post_stats = iblob::DiskGcStats { .. };
+    assert(iblob::disk_store_gc_sweep(reopened, false, post_stats));
+    assert(post_stats.removed_blobs == 3);
+    assert(post_stats.retained_pinned_count == 1);
+    assert(!iblob::disk_store_has_blob(reopened, tkt.hash));
+    assert(!iblob::disk_store_has_blob(reopened, h_cfg));
+    assert(!iblob::disk_store_has_blob(reopened, h_w0));
+    assert(iblob::disk_store_has_blob(reopened, h_shared));
+}
+
+fn prep_cli_store(cli_root: const u8[:]) {
+    let _ = make_dir(".lit");
+    let _ = make_dir(".lit/cache");
+    cleanup_tree(cli_root);
+    var store, ok_init = iblob::disk_store_init(cli_root);
+    assert(ok_init);
+
+    let h_raw, ok_raw = iblob::disk_store_put_bytes(store, "");
+    let h_entry, ok_ent = iblob::disk_store_put_bytes(store, "cli-collection-entry-payload");
+    let h_orphan, ok_orp = iblob::disk_store_put_bytes(store, "cli-orphan-blob-data");
+    assert(ok_raw && ok_ent && ok_orp);
+
+    var raw_hex: u8[..64] = [];
+    assert(iblob::format_blob_hash_hex(h_raw, raw_hex));
+    assert(raw_hex[..] == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262");
+
+    var col = iblob::BlobCollection { .. };
+    assert(iblob::collection_add_entry(col, "entry.bin", h_entry, 28));
+    var seed: u8[32] = [0x21; 32];
+    let sk, _ = ib::secret_key_from_bytes(seed[..]);
+    let addr = ib::EndpointAddr { id: ib::secret_key_public(sk), .. };
+    var tkt_str: u8[>..] = [];
+    let tkt, ok_tk = iblob::collection_create_ticket(store, col, addr, tkt_str);
+    assert(ok_tk);
+
+    var col_hex: u8[..64] = [];
+    assert(iblob::format_blob_hash_hex(tkt.hash, col_hex));
+    assert(col_hex[..] == "1032c1508e6f4eb3b94096c1fe8efbea0ff1512b6384c6de9c400457af05970c");
+
+    let stg, ok_stg = iblob::disk_stage_open(store, h_orphan, 512);
+    assert(ok_stg);
+    assert(write_file(stg.blob_part[..], "cli-stale-part"));
+}
+
+fn verify_cli_store(cli_root: const u8[:]) {
+    var store, ok_init = iblob::disk_store_init(cli_root);
+    assert(ok_init);
+
+    let h_raw, ok_hr = iblob::parse_blob_hash_hex(
+        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+    );
+    assert(ok_hr);
+    let h_entry = iblob::BlobHash {
+        bytes: iblob::bao_hash_chunk(0, "cli-collection-entry-payload", true),
+    };
+    let h_orphan = iblob::BlobHash {
+        bytes: iblob::bao_hash_chunk(0, "cli-orphan-blob-data", true),
+    };
+
+    let col_tag, ok_ct = iblob::disk_store_get_tag(store, "col_tag");
+    assert(ok_ct && col_tag.format == iblob::BlobFormat.HashSeq);
+    let _, ok_rt = iblob::disk_store_get_tag(store, "raw_tag");
+    assert(!ok_rt);
+
+    assert(iblob::disk_store_has_blob(store, col_tag.hash));
+    assert(iblob::disk_store_has_blob(store, h_entry));
+    assert(!iblob::disk_store_has_blob(store, h_raw));
+    assert(!iblob::disk_store_has_blob(store, h_orphan));
+
+    let loaded, ok_ld = iblob::collection_store_load(store, col_tag.hash);
+    assert(ok_ld && loaded.entries.len == 1);
+    assert(core::ct_eq_bytes(loaded.entries[0].hash.bytes[..], h_entry.bytes[..]));
+
+    var listing: u8[>..] = [];
+    assert(list_dir(cli_root, listing));
+    var tok = core::make_byte_tokenizer(listing[..], '\n');
+    while true {
+        let name, ok_tok = core::token_next(tok);
+        if !ok_tok { break; }
+        assert(!core::ends_with(name, ".part"));
+    }
+
+    cleanup_tree(cli_root);
+    print("CLI_POST_OK");
+}
+
 fn pick_test_root(raw_arg: const u8[:], out: u8[>..]&) {
     out.clear();
     if raw_arg.len > 0 && raw_arg.len <= 110 && iblob::validate_disk_root(raw_arg) {
@@ -443,6 +703,21 @@ fn main() {
     test_large_17mib_and_range(base_dir[..]);
     test_on_disk_corruption(base_dir[..]);
     test_blob_collection_roundtrip(base_dir[..]);
+    test_tag_name_validation();
+    test_persistent_tags_and_reopen(base_dir[..]);
+    test_collection_gc_and_parts(base_dir[..]);
+
+    if arg_count() >= 3 {
+        var mode: u8[>..] = [];
+        arg(2, mode);
+        if mode[..] == "prep" {
+            prep_cli_store(".lit/cache/vdb_cli_store");
+        } else if mode[..] == "verify" {
+            verify_cli_store(".lit/cache/vdb_cli_store");
+            cleanup_tree(base_dir[..]);
+            return;
+        }
+    }
 
     cleanup_tree(base_dir[..]);
     print("IROH_DISK_BLOBS_OK\n");

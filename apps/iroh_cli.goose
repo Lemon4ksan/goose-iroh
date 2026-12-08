@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Standalone `iroh` CLI demo supporting `send`, `recv`, and `doctor`.
+// Standalone `iroh` CLI supporting `send`, `recv`, `doctor`, `pin`, `unpin`, `tags`, and `gc`.
 import std;
 import os;
 import crypto from "SorinS/goose-crypto@v0.9.8";
@@ -11,6 +11,7 @@ import iroh.lookup.memory;
 import iroh.protocol.router;
 import iroh.blobs.ticket;
 import iroh.blobs.bao_stream;
+import iroh.blobs.disk_store;
 
 namespace client = wing_client;
 namespace core = wing_core;
@@ -22,7 +23,8 @@ namespace il = iroh_lookup;
 namespace ip = iroh_protocol;
 namespace ir = iroh_relay;
 
-const IROH_CLI_VERSION: const u8[:] = "iroh-cli 0.1.0\n";
+const IROH_CLI_VERSION:       const u8[:] = "iroh-cli 0.1.0\n";
+const IROH_CLI_DEFAULT_STORE: const u8[:] = ".iroh-blobs";
 
 enum CliCmd {
     Help,
@@ -30,12 +32,19 @@ enum CliCmd {
     Send,
     Recv,
     Doctor,
+    Pin,
+    Unpin,
+    Tags,
+    Gc,
 }
 
 struct CliOptions {
     cmd:                CliCmd     = CliCmd.Help,
     file_path:          u8[..512]  = [],
     ticket_str:         u8[..2048] = [],
+    store_dir:          u8[..256]  = [],
+    hash_hex:           u8[..64]   = [],
+    tag_name:           u8[..64]   = [],
     bind_ip:            u8[..64]   = "127.0.0.1",
     bind_port:          u16        = 0,
     relay_url:          u8[..256]  = [],
@@ -45,6 +54,8 @@ struct CliOptions {
     allow_loopback:     bool       = false,
     allow_insecure_tls: bool       = false,
     self_test:          bool       = false,
+    is_collection:      bool       = false,
+    dry_run:            bool       = false,
     timeout_ms:         u32        = 5000,
     max_ticks:          i64        = 1000,
     max_serves:         i64        = 0,
@@ -69,12 +80,23 @@ fn apply_cli_bool_flag(arg: const u8[:], opts: CliOptions&) -> bool {
         opts.self_test = true;
         return true;
     }
+    if arg == "--collection" {
+        opts.is_collection = true;
+        return true;
+    }
+    if arg == "--dry-run" {
+        opts.dry_run = true;
+        return true;
+    }
     return false;
 }
 
 fn apply_cli_str_flag(flag: const u8[:], val: const u8[:], opts: CliOptions&) -> bool {
     if flag == "--bind-ip" {
         return val.len > 0 && opts.bind_ip.try_set(val);
+    }
+    if flag == "--store" {
+        return val.len > 0 && iblob::validate_disk_root(val) && opts.store_dir.try_set(val);
     }
     if flag == "--relay" {
         return opts.relay_url.try_set(val);
@@ -113,28 +135,57 @@ fn apply_cli_num_flag(flag: const u8[:], val: const u8[:], opts: CliOptions&) ->
     return false;
 }
 
+fn assign_store_subcommand(arg: const u8[:], opts: CliOptions&) -> bool {
+    if arg == "pin" { opts.cmd = CliCmd.Pin; return true; }
+    if arg == "unpin" { opts.cmd = CliCmd.Unpin; return true; }
+    if arg == "tags" { opts.cmd = CliCmd.Tags; return true; }
+    if arg == "gc" { opts.cmd = CliCmd.Gc; return true; }
+    return false;
+}
+
 fn assign_cli_subcommand(arg: const u8[:], opts: CliOptions&) -> bool {
     if arg == "send" { opts.cmd = CliCmd.Send; return true; }
     if arg == "recv" || arg == "receive" { opts.cmd = CliCmd.Recv; return true; }
     if arg == "doctor" { opts.cmd = CliCmd.Doctor; return true; }
     if arg == "help" { opts.cmd = CliCmd.Help; return true; }
-    return cli_fail(opts, "unknown subcommand (expected send, recv, doctor)");
+    if assign_store_subcommand(arg, opts) { return true; }
+    return cli_fail(opts, "unknown subcommand (expected send, recv, doctor, pin, unpin, tags, gc)");
+}
+
+fn assign_xfer_positional(arg: const u8[:], idx: i64, opts: CliOptions&) -> bool {
+    if opts.cmd == CliCmd.Send && idx == 1 {
+        return opts.file_path.try_set(arg) || cli_fail(opts, "file path too long");
+    }
+    if opts.cmd == CliCmd.Recv && idx == 1 {
+        return opts.ticket_str.try_set(arg) || cli_fail(opts, "ticket too long");
+    }
+    if opts.cmd == CliCmd.Recv && idx == 2 {
+        return opts.file_path.try_set(arg) || cli_fail(opts, "output path too long");
+    }
+    return cli_fail(opts, "unexpected positional argument");
+}
+
+fn assign_tag_positional(arg: const u8[:], idx: i64, opts: CliOptions&) -> bool {
+    if opts.cmd == CliCmd.Pin && idx == 1 {
+        return opts.hash_hex.try_set(arg) || cli_fail(opts, "invalid blob hash");
+    }
+    if opts.cmd == CliCmd.Pin && idx == 2 {
+        return opts.tag_name.try_set(arg) || cli_fail(opts, "invalid tag name");
+    }
+    if opts.cmd == CliCmd.Unpin && idx == 1 {
+        return opts.tag_name.try_set(arg) || cli_fail(opts, "invalid tag name");
+    }
+    return cli_fail(opts, "unexpected positional argument");
 }
 
 fn assign_cli_positional(arg: const u8[:], pos_idx: i64&, opts: CliOptions&) -> bool {
     let idx = pos_idx;
     pos_idx += 1;
     if idx == 0 { return assign_cli_subcommand(arg, opts); }
-    if idx == 1 && opts.cmd == CliCmd.Send {
-        return opts.file_path.try_set(arg) || cli_fail(opts, "file path too long");
+    if opts.cmd == CliCmd.Pin || opts.cmd == CliCmd.Unpin {
+        return assign_tag_positional(arg, idx, opts);
     }
-    if idx == 1 && opts.cmd == CliCmd.Recv {
-        return opts.ticket_str.try_set(arg) || cli_fail(opts, "ticket too long");
-    }
-    if idx == 2 && opts.cmd == CliCmd.Recv {
-        return opts.file_path.try_set(arg) || cli_fail(opts, "output path too long");
-    }
-    return cli_fail(opts, "unexpected positional argument");
+    return assign_xfer_positional(arg, idx, opts);
 }
 
 fn apply_cli_kv_flag<S>(argv: const S[:], i: i64&, opts: CliOptions&) -> bool {
@@ -147,7 +198,44 @@ fn apply_cli_kv_flag<S>(argv: const S[:], i: i64&, opts: CliOptions&) -> bool {
     return true;
 }
 
+fn validate_pin_cli_options(opts: CliOptions&) -> bool {
+    let _, ok_h = iblob::parse_blob_hash_hex(opts.hash_hex[..]);
+    guard ok_h else { return cli_fail(opts, "pin requires valid 64-hex <hash> <tag>"); }
+    guard iblob::validate_tag_name(opts.tag_name[..]) else {
+        return cli_fail(opts, "pin requires valid <tag>");
+    }
+    guard !opts.dry_run else { return cli_fail(opts, "--dry-run only applies to gc"); }
+    return true;
+}
+
+fn validate_store_cli_options(opts: CliOptions&) -> bool {
+    if opts.cmd == CliCmd.Pin { return validate_pin_cli_options(opts); }
+    if opts.cmd == CliCmd.Unpin {
+        guard iblob::validate_tag_name(opts.tag_name[..]) else {
+            return cli_fail(opts, "unpin requires valid <tag>");
+        }
+        guard !opts.is_collection && !opts.dry_run else {
+            return cli_fail(opts, "invalid option for unpin");
+        }
+        return true;
+    }
+    if opts.cmd == CliCmd.Tags && (opts.is_collection || opts.dry_run) {
+        return cli_fail(opts, "invalid option for tags");
+    }
+    if opts.cmd == CliCmd.Gc && opts.is_collection {
+        return cli_fail(opts, "--collection only applies to pin");
+    }
+    return true;
+}
+
 fn validate_cli_options(opts: CliOptions&) -> bool {
+    if opts.cmd == CliCmd.Pin || opts.cmd == CliCmd.Unpin ||
+        opts.cmd == CliCmd.Tags || opts.cmd == CliCmd.Gc {
+        return validate_store_cli_options(opts);
+    }
+    if opts.is_collection || opts.dry_run {
+        return cli_fail(opts, "--collection/--dry-run only apply to pin/gc");
+    }
     if opts.cmd == CliCmd.Send && opts.file_path.len == 0 {
         return cli_fail(opts, "send requires <file>");
     }
@@ -186,7 +274,14 @@ fn print_cli_help() {
     write_stdout("  send <file>             Hash file with BLAKE3 Bao and serve over QUIC\n");
     write_stdout("  recv <ticket> <out>     Fetch and verify blob from a BlobTicket\n");
     write_stdout("  doctor                  Diagnose relay, Pkarr, DNS, and loopback P2P\n");
+    write_stdout("  pin <hash> <tag>        Pin raw blob or HashSeq (--collection) tag\n");
+    write_stdout("  unpin <tag>             Remove persistent pin tag\n");
+    write_stdout("  tags                    List persistent pin tags in store\n");
+    write_stdout("  gc [--dry-run]          Sweep unpinned blobs and stale .part files\n");
     write_stdout("Options:\n");
+    write_stdout("  --store <dir>           Disk blob store directory (default .iroh-blobs)\n");
+    write_stdout("  --collection            Pin <hash> as HashSeq collection manifest\n");
+    write_stdout("  --dry-run               Report gc reclaim stats without deleting\n");
     write_stdout("  --bind-ip <ip>          Local UDP bind IP (default 127.0.0.1)\n");
     write_stdout("  --port <port>           Local UDP bind port (default 0)\n");
     write_stdout("  --relay <url>           Home relay HTTP/HTTPS URL\n");
@@ -309,7 +404,7 @@ fn execute_send_cmd(opts: const CliOptions&) -> i64 {
         write_stderr("iroh_cli send: failed to bind endpoint\n");
         return 1;
     }
-    var now_ns: u64 = 1000000000;
+    var now_ns = 1000000000 as u64;
     defer ip::router_shutdown(router, now_ns);
 
     let _ = publish_pkarr_if_configured(opts, router.ep);
@@ -536,7 +631,7 @@ fn doctor_run_self_test() -> bool {
     var srv_cfg = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_port: 0, .. };
     var router, err_s = ip::router_spawn(b, srv_cfg);
     guard err_s == ie::IrohEndpointError.None else { return false; }
-    var now_ns: u64 = 1000000000;
+    var now_ns = 1000000000 as u64;
     defer ip::router_shutdown(router, now_ns);
 
     let ticket = iblob::BlobTicket {
@@ -684,6 +779,106 @@ fn execute_doctor_cmd(opts: const CliOptions&) -> i64 {
     return 0;
 }
 
+fn open_cli_store(opts: const CliOptions&) -> iblob::DiskBlobStore, bool {
+    let root = if opts.store_dir.len > 0 {
+        opts.store_dir[..]
+    } else {
+        IROH_CLI_DEFAULT_STORE
+    };
+    return iblob::disk_store_init(root);
+}
+
+fn execute_pin_cmd(opts: const CliOptions&) -> i64 {
+    let store, ok_st = open_cli_store(opts);
+    guard ok_st else {
+        write_stderr("iroh_cli pin: failed to open blob store\n");
+        return 1;
+    }
+    let hash, ok_h = iblob::parse_blob_hash_hex(opts.hash_hex[..]);
+    guard ok_h else {
+        write_stderr("iroh_cli pin: invalid blob hash\n");
+        return 1;
+    }
+    let fmt = if opts.is_collection { iblob::BlobFormat.HashSeq } else { iblob::BlobFormat.Raw };
+    guard iblob::disk_store_pin_tag(store, opts.tag_name[..], hash, fmt) else {
+        write_stderr("iroh_cli pin: blob missing or invalid collection/tag\n");
+        return 1;
+    }
+    let fmt_str = if opts.is_collection { "hashseq" } else { "raw" };
+    print(
+        "PIN_OK: tag=",
+        opts.tag_name[..],
+        " format=",
+        fmt_str,
+        " hash=",
+        opts.hash_hex[..],
+    );
+    return 0;
+}
+
+fn execute_unpin_cmd(opts: const CliOptions&) -> i64 {
+    let store, ok_st = open_cli_store(opts);
+    guard ok_st else {
+        write_stderr("iroh_cli unpin: failed to open blob store\n");
+        return 1;
+    }
+    guard iblob::disk_store_unpin_tag(store, opts.tag_name[..]) else {
+        write_stderr("iroh_cli unpin: tag not found or cannot remove\n");
+        return 1;
+    }
+    print("UNPIN_OK: tag=", opts.tag_name[..]);
+    return 0;
+}
+
+fn execute_tags_cmd(opts: const CliOptions&) -> i64 {
+    let store, ok_st = open_cli_store(opts);
+    guard ok_st else {
+        write_stderr("iroh_cli tags: failed to open blob store\n");
+        return 1;
+    }
+    var tags: iblob::DiskBlobTag[>..] = [];
+    guard iblob::disk_store_list_tags(store, tags) else {
+        write_stderr("iroh_cli tags: failed to list tags\n");
+        return 1;
+    }
+    var hex: u8[..64] = [];
+    for &tag in tags {
+        hex.clear();
+        let _ = iblob::format_blob_hash_hex(tag.hash, hex);
+        let fmt_str = if tag.format == iblob::BlobFormat.HashSeq { "hashseq" } else { "raw" };
+        print("TAG: ", tag.name[..], " ", fmt_str, " ", hex[..]);
+    }
+    print("TAGS_COUNT: ", tags.len);
+    return 0;
+}
+
+fn execute_gc_cmd(opts: const CliOptions&) -> i64 {
+    let store, ok_st = open_cli_store(opts);
+    guard ok_st else {
+        write_stderr("iroh_cli gc: failed to open blob store\n");
+        return 1;
+    }
+    var stats = iblob::DiskGcStats { .. };
+    guard iblob::disk_store_gc_sweep(store, opts.dry_run, stats) else {
+        write_stderr("iroh_cli gc: sweep failed\n");
+        return 1;
+    }
+    let dry_str = if opts.dry_run { "true" } else { "false" };
+    print(
+        "GC_OK: dry_run=",
+        dry_str,
+        " removed_blobs=",
+        stats.removed_blobs,
+        " removed_parts=",
+        stats.removed_part_files,
+        " reclaimed_bytes=",
+        stats.reclaimed_bytes,
+        " retained_pinned=",
+        stats.retained_pinned_count,
+    );
+    return 0;
+}
+
 fn main() {
     let argv = args();
     var opts = CliOptions { .. };
@@ -705,6 +900,10 @@ fn main() {
         Send => execute_send_cmd(opts),
         Recv => execute_recv_cmd(opts),
         Doctor => execute_doctor_cmd(opts),
+        Pin => execute_pin_cmd(opts),
+        Unpin => execute_unpin_cmd(opts),
+        Tags => execute_tags_cmd(opts),
+        Gc => execute_gc_cmd(opts),
     };
     if code != 0 {
         exit(code);

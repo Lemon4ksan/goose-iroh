@@ -24,6 +24,12 @@ const MAX_COLLECTION_NAME_LEN:   i64 = 256;
 const MAX_COLLECTION_WIRE_BYTES: i64 = 32768;   // Bounded HashSeq manifest wire cap
 const COLLECTION_WIRE_MAGIC:     u32 = 0x49434F4C;
 const COLLECTION_WIRE_VERSION:   u8  = 1;
+const MAX_DISK_TAG_NAME:         i64 = 64;
+const MAX_DISK_TAGS_LIST:        i64 = 1024;
+const MAX_GC_PINNED_HASHES:      i64 = 8192;
+const TAG_PIN_WIRE_MAGIC:        u32 = 0x4950494E;
+const TAG_PIN_WIRE_VERSION:      u8  = 1;
+const TAG_PIN_WIRE_LEN:          i64 = 38;
 
 // Path-validated filesystem blob repository storing `<root>/<2hex>/<64hex>.blob` and `.obao`.
 struct DiskBlobStore {
@@ -88,6 +94,21 @@ struct BlobCollectionEntry {
 // Bounded ordered collection of named blobs persisted as `BlobFormat.HashSeq`.
 struct BlobCollection {
     entries: BlobCollectionEntry[..64] = [],
+}
+
+// Persistent named tag binding a validated tag name to a `BlobHash` and `BlobFormat`.
+struct DiskBlobTag {
+    name:   u8[..64]   = [],
+    hash:   BlobHash   = BlobHash { .. },
+    format: BlobFormat = BlobFormat.Raw,
+}
+
+// Bounded summary statistics from a `disk_store_gc_sweep` pass.
+struct DiskGcStats {
+    removed_blobs:         u64 = 0,
+    removed_part_files:    u64 = 0,
+    reclaimed_bytes:       u64 = 0,
+    retained_pinned_count: u64 = 0,
 }
 
 fn is_ascii_drive_letter(b: u8) -> bool {
@@ -181,24 +202,37 @@ fn disk_store_init(root: const u8[:]) -> DiskBlobStore, bool {
     return store, true;
 }
 
+fn is_lower_hex_str(s: const u8[:]) -> bool {
+    guard s.len > 0 else { return false; }
+    for ch in s {
+        let ok = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+        guard ok else { return false; }
+    }
+    return true;
+}
+
+fn disk_store_join_child(base: const u8[:], child: const u8[:], out: u8[..384]&) -> bool {
+    let mark = out.len;
+    var committed = false;
+    defer if !committed { out.resize(mark); };
+    guard base.len > 0 && out.try_append(base) else { return false; }
+    if out[out.len - 1] != '/' {
+        guard out.try_push('/') else { return false; }
+    }
+    guard out.try_append(child) else { return false; }
+    committed = true;
+    return true;
+}
+
 fn disk_store_shard_dir(
     store: const DiskBlobStore&,
     hash:  const BlobHash&,
     out:   u8[..384]&,
 ) -> bool {
     guard store.root.len > 0 && store.root.len <= MAX_DISK_ROOT else { return false; }
-    let mark = out.len;
-    var committed = false;
-    defer if !committed { out.resize(mark); };
-    guard out.try_append(store.root[..]) else { return false; }
-    if out[out.len - 1] != '/' {
-        guard out.try_push('/') else { return false; }
-    }
     var shard_hex: u8[..4] = [];
     core::format_u8_hex(hash.bytes[0], shard_hex, false);
-    guard out.try_append(shard_hex[..]) else { return false; }
-    committed = true;
-    return true;
+    return disk_store_join_child(store.root[..], shard_hex[..], out);
 }
 
 fn disk_store_entry_path(
@@ -228,13 +262,7 @@ fn disk_store_blob_path_from_hex(
     hex_str: const u8[:],
     out:     u8[..384]&,
 ) -> bool {
-    guard hex_str.len == BLOB_HASH_LEN * 2 else { return false; }
-    for i in hex_str.len {
-        let ch = hex_str[i];
-        let is_digit = ch >= '0' && ch <= '9';
-        let is_lower_hex = ch >= 'a' && ch <= 'f';
-        guard is_digit || is_lower_hex else { return false; }
-    }
+    guard hex_str.len == BLOB_HASH_LEN * 2 && is_lower_hex_str(hex_str) else { return false; }
     let hash, ok = parse_blob_hash_hex(hex_str);
     guard ok else { return false; }
     return disk_store_entry_path(store, hash, ".blob", out);
@@ -383,10 +411,10 @@ fn disk_stream_pass1_to_parts(
     src_path:       const u8[:],
     blob_part:      const u8[:],
     obao_body_part: const u8[:],
-    out_hash:       BlobHash&,
-    out_bytes:      u64&,
-) -> bool {
-    guard write_file(blob_part, "") && write_file(obao_body_part, "") else { return false; }
+) -> BlobHash, u64, bool {
+    guard write_file(blob_part, "") && write_file(obao_body_part, "") else {
+        return BlobHash { .. }, 0, false;
+    }
     var buf:       u8[>..] = [];
     var pairs_buf: u8[>..] = [];
     var b = BaoStreamBuilder { .. };
@@ -396,20 +424,24 @@ fn disk_stream_pass1_to_parts(
         buf.clear();
         pairs_buf.clear();
         let n = read_file(src_path, offset, DISK_STREAM_BUF_BYTES, buf);
-        guard n >= 0 else { return false; }
+        guard n >= 0 else { return BlobHash { .. }, 0, false; }
         if n == 0 { break; }
-        guard append_file(blob_part, buf[..]) else { return false; }
-        guard bao_feed_stream_slice(b, buf[..], carry, pairs_buf) else { return false; }
-        guard append_pairs_if_nonempty(obao_body_part, pairs_buf[..]) else { return false; }
+        guard append_file(blob_part, buf[..]) else { return BlobHash { .. }, 0, false; }
+        guard bao_feed_stream_slice(b, buf[..], carry, pairs_buf) else {
+            return BlobHash { .. }, 0, false;
+        }
+        guard append_pairs_if_nonempty(obao_body_part, pairs_buf[..]) else {
+            return BlobHash { .. }, 0, false;
+        }
         offset = offset + n;
     }
     pairs_buf.clear();
-    guard bao_flush_tail(b, carry, pairs_buf) else { return false; }
+    guard bao_flush_tail(b, carry, pairs_buf) else { return BlobHash { .. }, 0, false; }
     let root_hash, ok_fin = bao_builder_finish(b, pairs_buf);
-    guard ok_fin && append_pairs_if_nonempty(obao_body_part, pairs_buf[..]) else { return false; }
-    out_hash = root_hash;
-    out_bytes = b.total_bytes;
-    return true;
+    guard ok_fin && append_pairs_if_nonempty(obao_body_part, pairs_buf[..]) else {
+        return BlobHash { .. }, 0, false;
+    }
+    return root_hash, b.total_bytes, true;
 }
 
 // Reads and validates the 8-byte little-endian byte length header from an `.obao` file.
@@ -564,11 +596,10 @@ fn disk_store_put_from_file(
     defer if !committed {
         disk_cleanup_stage_files(blob_part[..], obao_body_part[..], obao_part[..]);
     };
-    var hash = BlobHash { .. };
-    var total_bytes: u64 = 0;
-    guard disk_stream_pass1_to_parts(
-        src_path, blob_part[..], obao_body_part[..], hash, total_bytes,
-    ) else {
+    let hash, total_bytes, ok_p1 = disk_stream_pass1_to_parts(
+        src_path, blob_part[..], obao_body_part[..],
+    );
+    guard ok_p1 else {
         return BlobHash { .. }, 0, false;
     }
     guard disk_build_obao_with_header(obao_body_part[..], total_bytes, obao_part[..]) else {
@@ -1022,4 +1053,413 @@ fn collection_store_load(
         return BlobCollection { .. }, false;
     }
     return collection_parse_bytes(wire[..]);
+}
+
+// Validates a persistent pin tag name against `[A-Za-z0-9_.-]{1..64}`, rejecting `.` and `..`.
+//
+// Example:
+//   validate_tag_name("weights-v1.0_a") -> true
+//   validate_tag_name("../escape") -> false
+fn validate_tag_name(tag: const u8[:]) -> bool {
+    guard tag.len > 0 && tag.len <= MAX_DISK_TAG_NAME else { return false; }
+    if tag == "." || tag == ".." { return false; }
+    for ch in tag {
+        let is_alpha = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+        let is_num = ch >= '0' && ch <= '9';
+        let is_punct = ch == '_' || ch == '.' || ch == '-';
+        guard is_alpha || is_num || is_punct else { return false; }
+    }
+    return true;
+}
+
+fn disk_store_tags_dir(store: const DiskBlobStore&, out: u8[..384]&) -> bool {
+    guard validate_disk_root(store.root[..]) else { return false; }
+    return disk_store_join_child(store.root[..], "tags", out);
+}
+
+fn disk_store_tag_path(
+    store: const DiskBlobStore&,
+    tag:   const u8[:],
+    out:   u8[..384]&,
+) -> bool {
+    guard validate_tag_name(tag) else { return false; }
+    let mark = out.len;
+    var committed = false;
+    defer if !committed { out.resize(mark); };
+    guard disk_store_tags_dir(store, out) else { return false; }
+    guard out.try_push('/') else { return false; }
+    guard out.try_append(tag) && out.try_append(".pin") else { return false; }
+    committed = true;
+    return true;
+}
+
+fn encode_disk_pin_bytes(
+    hash:   const BlobHash&,
+    format: BlobFormat,
+    out:    u8[..64]&,
+) -> bool {
+    let mark = out.len;
+    var committed = false;
+    defer if !committed { out.resize(mark); };
+    var b = core::builder_init();
+    core::put_u32(b, TAG_PIN_WIRE_MAGIC);
+    core::put_u8(b, TAG_PIN_WIRE_VERSION);
+    let fmt_byte: u8 = if format == BlobFormat.HashSeq { 1 } else { 0 };
+    core::put_u8(b, fmt_byte);
+    core::put_bytes(b, hash.bytes[..]);
+    guard b.buf.len == TAG_PIN_WIRE_LEN && out.try_append(b.buf[..]) else { return false; }
+    committed = true;
+    return true;
+}
+
+// Parses a persisted `<tag>.pin` payload into a `DiskBlobTag`.
+//
+// Example:
+//   parse_disk_pin_bytes(wire_38b, "model-v1") -> DiskBlobTag { .. }, true
+fn parse_disk_pin_bytes(wire: const u8[:], tag: const u8[:]) -> DiskBlobTag, bool {
+    guard validate_tag_name(tag) && wire.len == TAG_PIN_WIRE_LEN else {
+        return DiskBlobTag { .. }, false;
+    }
+    var c = core::cursor_from(wire);
+    let magic, ok_m = core::read_u32(c);
+    let ver, ok_v = core::read_u8(c);
+    let fmt_b, ok_f = core::read_u8(c);
+    let hbytes, ok_h = core::read_bytes(c, BLOB_HASH_LEN);
+    guard ok_m && ok_v && ok_f && ok_h else { return DiskBlobTag { .. }, false; }
+    guard magic == TAG_PIN_WIRE_MAGIC && ver == TAG_PIN_WIRE_VERSION else {
+        return DiskBlobTag { .. }, false;
+    }
+    var fmt = BlobFormat.Raw;
+    if fmt_b == 1 {
+        fmt = BlobFormat.HashSeq;
+    } else if fmt_b != 0 {
+        return DiskBlobTag { .. }, false;
+    }
+    guard core::cursor_len(c) == 0 else { return DiskBlobTag { .. }, false; }
+    var out = DiskBlobTag { format: fmt, .. };
+    guard out.name.try_set(tag) else { return DiskBlobTag { .. }, false; }
+    copy_32_bytes(hbytes, out.hash.bytes);
+    return out, true;
+}
+
+// Persists a named pin tag `<root>/tags/<tag>.pin` referencing a raw blob or `HashSeq` collection.
+fn disk_store_pin_tag(
+    store:  const DiskBlobStore&,
+    tag:    const u8[:],
+    hash:   const BlobHash&,
+    format: BlobFormat,
+) -> bool {
+    guard validate_disk_root(store.root[..]) && validate_tag_name(tag) else { return false; }
+    guard disk_store_has_blob(store, hash) else { return false; }
+    if format == BlobFormat.HashSeq {
+        let _, ok_col = collection_store_load(store, hash);
+        guard ok_col else { return false; }
+    }
+    var tags_dir: u8[..384] = [];
+    guard disk_store_tags_dir(store, tags_dir) && make_dir(tags_dir[..]) else {
+        return false;
+    }
+    var pin_path: u8[..384] = [];
+    guard disk_store_tag_path(store, tag, pin_path) else { return false; }
+    var wire: u8[..64] = [];
+    guard encode_disk_pin_bytes(hash, format, wire) else { return false; }
+    return write_file_atomic(pin_path[..], wire[..]);
+}
+
+// Removes a persistent tag `<root>/tags/<tag>.pin`, returning `false` if invalid or absent.
+fn disk_store_unpin_tag(store: const DiskBlobStore&, tag: const u8[:]) -> bool {
+    var pin_path: u8[..384] = [];
+    guard disk_store_tag_path(store, tag, pin_path) else { return false; }
+    guard file_exists(pin_path[..]) else { return false; }
+    return delete_file(pin_path[..]);
+}
+
+// Reads and validates a persistent named tag `<root>/tags/<tag>.pin`.
+fn disk_store_get_tag(store: const DiskBlobStore&, tag: const u8[:]) -> DiskBlobTag, bool {
+    var pin_path: u8[..384] = [];
+    guard disk_store_tag_path(store, tag, pin_path) else { return DiskBlobTag { .. }, false; }
+    guard file_exists(pin_path[..]) else { return DiskBlobTag { .. }, false; }
+    var wire: u8[>..] = [];
+    let n = read_file(pin_path[..], 0, TAG_PIN_WIRE_LEN + 1, wire);
+    guard n == TAG_PIN_WIRE_LEN && wire.len == TAG_PIN_WIRE_LEN else {
+        return DiskBlobTag { .. }, false;
+    }
+    return parse_disk_pin_bytes(wire[..], tag);
+}
+
+fn list_tags_append_entry(
+    store:    const DiskBlobStore&,
+    name:     const u8[:],
+    out_tags: DiskBlobTag[>..]&,
+) -> bool {
+    if name.len == 0 { return true; }
+    let stem, is_pin = core::strip_suffix(name, ".pin");
+    if !is_pin { return true; }
+    let info, ok_tag = disk_store_get_tag(store, stem);
+    guard ok_tag && out_tags.len < MAX_DISK_TAGS_LIST else { return false; }
+    out_tags.push(info);
+    return true;
+}
+
+// Lists all persistent tags stored under `<root>/tags/*.pin` in bytewise sorted order.
+fn disk_store_list_tags(
+    store:    const DiskBlobStore&,
+    out_tags: DiskBlobTag[>..]&,
+) -> bool {
+    var tags_dir: u8[..384] = [];
+    guard disk_store_tags_dir(store, tags_dir) else { return false; }
+    let mark = out_tags.len;
+    var committed = false;
+    defer if !committed { out_tags.resize(mark); };
+    if !is_dir(tags_dir[..]) {
+        committed = true;
+        return true;
+    }
+    var listing: u8[>..] = [];
+    guard list_dir(tags_dir[..], listing) else { return false; }
+    var tok = core::make_byte_tokenizer(listing[..], '\n');
+    while true {
+        let name, ok_tok = core::token_next(tok);
+        if !ok_tok { break; }
+        guard list_tags_append_entry(store, name, out_tags) else { return false; }
+    }
+    committed = true;
+    return true;
+}
+
+fn disk_file_size(path: const u8[:]) -> u64, bool {
+    var mf, ok_map = core::mmap_file_open(path);
+    if ok_map {
+        let sz = mf.size;
+        core::mmap_file_close(mf);
+        return sz, true;
+    }
+    guard file_exists(path) else { return 0, false; }
+    var buf: u8[>..] = [];
+    var off: i64     = 0;
+    while true {
+        buf.clear();
+        let n = read_file(path, off, DISK_STREAM_BUF_BYTES, buf);
+        guard n >= 0 else { return 0, false; }
+        if n == 0 { break; }
+        off = off + n;
+    }
+    return off as u64, true;
+}
+
+fn gc_live_has_hash(live: const BlobHash[:], hash: const BlobHash&) -> bool {
+    for &item in live {
+        if core::ct_eq_bytes(item.bytes[..], hash.bytes[..]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn gc_live_add_hash(live: BlobHash[>..]&, hash: const BlobHash&) -> bool {
+    if gc_live_has_hash(live[..], hash) { return true; }
+    guard live.len < MAX_GC_PINNED_HASHES else { return false; }
+    live.push(hash);
+    return true;
+}
+
+fn gc_collect_live_hashes(store: const DiskBlobStore&, live: BlobHash[>..]&) -> bool {
+    var tags: DiskBlobTag[>..] = [];
+    guard disk_store_list_tags(store, tags) else { return false; }
+    for &tag in tags {
+        guard gc_live_add_hash(live, tag.hash) else { return false; }
+        if tag.format != BlobFormat.HashSeq { continue; }
+        let col, ok_col = collection_store_load(store, tag.hash);
+        guard ok_col else { return false; }
+        for &entry in col.entries {
+            guard gc_live_add_hash(live, entry.hash) else { return false; }
+        }
+    }
+    return true;
+}
+
+fn gc_remove_file_counted(
+    path:      const u8[:],
+    dry_run:   bool,
+    reclaimed: u64&,
+) -> bool {
+    let sz, ok_sz = disk_file_size(path);
+    guard ok_sz else { return false; }
+    if !dry_run {
+        guard delete_file(path) else { return false; }
+    }
+    reclaimed = reclaimed + sz;
+    return true;
+}
+
+fn gc_process_part_file(
+    path:    const u8[:],
+    dry_run: bool,
+    stats:   DiskGcStats&,
+) -> bool {
+    var reclaimed = stats.reclaimed_bytes;
+    guard gc_remove_file_counted(path, dry_run, reclaimed) else { return false; }
+    stats.reclaimed_bytes = reclaimed;
+    stats.removed_part_files = stats.removed_part_files + 1;
+    return true;
+}
+
+// Extracts the 64-char lowercase hex hash stem from `<64hex>.blob` or `<64hex>.obao`.
+//
+// Example:
+//   parse_shard_blob_entry("0a...0a.blob", "0a") -> "0a...0a", true
+fn parse_shard_blob_entry(
+    name:      const u8[:],
+    shard_hex: const u8[:],
+) -> const u8[:], bool {
+    guard name.len == BLOB_HASH_LEN * 2 + 5 && shard_hex.len == 2 else { return "", false; }
+    let ext = name[BLOB_HASH_LEN * 2..];
+    guard ext == ".blob" || ext == ".obao" else { return "", false; }
+    let stem = name[..BLOB_HASH_LEN * 2];
+    guard is_lower_hex_str(stem) && stem[..2] == shard_hex else { return "", false; }
+    return stem, true;
+}
+
+fn gc_process_shard_hash(
+    shard_path: const u8[:],
+    hex_stem:   const u8[:],
+    live:       const BlobHash[:],
+    dry_run:    bool,
+    stats:      DiskGcStats&,
+) -> bool {
+    let hash, ok_h = parse_blob_hash_hex(hex_stem);
+    guard ok_h else { return false; }
+    if gc_live_has_hash(live, hash) {
+        stats.retained_pinned_count = stats.retained_pinned_count + 1;
+        return true;
+    }
+    var blob_path: u8[..384] = [];
+    var obao_path: u8[..384] = [];
+    guard disk_store_join_child(shard_path, hex_stem, blob_path) &&
+        blob_path.try_append(".blob") else {
+        return false;
+    }
+    guard disk_store_join_child(shard_path, hex_stem, obao_path) &&
+        obao_path.try_append(".obao") else {
+        return false;
+    }
+    var reclaimed = stats.reclaimed_bytes;
+    var removed_any = false;
+    if file_exists(blob_path[..]) {
+        guard gc_remove_file_counted(blob_path[..], dry_run, reclaimed) else { return false; }
+        removed_any = true;
+    }
+    if file_exists(obao_path[..]) {
+        guard gc_remove_file_counted(obao_path[..], dry_run, reclaimed) else { return false; }
+        removed_any = true;
+    }
+    if removed_any {
+        stats.reclaimed_bytes = reclaimed;
+        stats.removed_blobs = stats.removed_blobs + 1;
+    }
+    return true;
+}
+
+fn gc_sweep_shard_entry(
+    shard_path: const u8[:],
+    shard_hex:  const u8[:],
+    name:       const u8[:],
+    live:       const BlobHash[:],
+    dry_run:    bool,
+    stats:      DiskGcStats&,
+    prev_hex:   u8[..64]&,
+    entry_path: u8[..384]&,
+) -> bool {
+    if name.len == 0 { return true; }
+    entry_path.clear();
+    guard disk_store_join_child(shard_path, name, entry_path) else { return false; }
+    if is_dir(entry_path[..]) { return true; }
+    if core::ends_with(name, ".part") {
+        return gc_process_part_file(entry_path[..], dry_run, stats);
+    }
+    let stem, ok_blob = parse_shard_blob_entry(name, shard_hex);
+    if !ok_blob || stem == prev_hex[..] { return true; }
+    guard prev_hex.try_set(stem) else { return false; }
+    return gc_process_shard_hash(shard_path, stem, live, dry_run, stats);
+}
+
+fn gc_sweep_shard_dir(
+    shard_path: const u8[:],
+    shard_hex:  const u8[:],
+    live:       const BlobHash[:],
+    dry_run:    bool,
+    stats:      DiskGcStats&,
+    listing:    u8[>..]&,
+) -> bool {
+    listing.clear();
+    guard list_dir(shard_path, listing) else { return false; }
+    var tok = core::make_byte_tokenizer(listing[..], '\n');
+    var entry_path: u8[..384] = [];
+    var prev_hex:   u8[..64]  = [];
+    while true {
+        let name, ok_tok = core::token_next(tok);
+        if !ok_tok { break; }
+        guard gc_sweep_shard_entry(
+            shard_path, shard_hex, name, live, dry_run, stats, prev_hex, entry_path,
+        ) else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn gc_sweep_root_entry(
+    store:         const DiskBlobStore&,
+    name:          const u8[:],
+    live:          const BlobHash[:],
+    dry_run:       bool,
+    stats:         DiskGcStats&,
+    shard_listing: u8[>..]&,
+    entry_path:    u8[..384]&,
+) -> bool {
+    if name.len == 0 { return true; }
+    entry_path.clear();
+    guard disk_store_join_child(store.root[..], name, entry_path) else { return false; }
+    if !is_dir(entry_path[..]) && core::ends_with(name, ".part") {
+        return gc_process_part_file(entry_path[..], dry_run, stats);
+    }
+    if is_dir(entry_path[..]) && name.len == 2 && is_lower_hex_str(name) {
+        return gc_sweep_shard_dir(
+            entry_path[..], name, live, dry_run, stats, shard_listing,
+        );
+    }
+    return true;
+}
+
+// Bounded garbage-collection sweep removing unpinned `<2hex>/<64hex>.blob` + `.obao` pairs
+// and stale `.part` staging files while retaining all pinned raw blobs and `HashSeq` entries.
+fn disk_store_gc_sweep(
+    store:   const DiskBlobStore&,
+    dry_run: bool,
+    stats:   DiskGcStats&,
+) -> bool {
+    guard validate_disk_root(store.root[..]) && is_dir(store.root[..]) else {
+        return false;
+    }
+    stats = DiskGcStats { .. };
+    var committed = false;
+    defer if !committed { stats = DiskGcStats { .. }; };
+    var live: BlobHash[>..] = [];
+    guard gc_collect_live_hashes(store, live) else { return false; }
+    var root_listing:  u8[>..]   = [];
+    var shard_listing: u8[>..]   = [];
+    var entry_path:    u8[..384] = [];
+    guard list_dir(store.root[..], root_listing) else { return false; }
+    var tok = core::make_byte_tokenizer(root_listing[..], '\n');
+    while true {
+        let name, ok_tok = core::token_next(tok);
+        if !ok_tok { break; }
+        guard gc_sweep_root_entry(
+            store, name, live[..], dry_run, stats, shard_listing, entry_path,
+        ) else {
+            return false;
+        }
+    }
+    committed = true;
+    return true;
 }
