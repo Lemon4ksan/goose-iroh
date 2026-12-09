@@ -2490,6 +2490,7 @@ dependencies = [
 name = "rust_peer"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "bytes",
  "data-encoding",
  "http",
@@ -2503,6 +2504,7 @@ dependencies = [
  "n0-error",
  "n0-future",
  "rustls",
+ "simple-dns",
  "tokio",
  "url",
 ]
