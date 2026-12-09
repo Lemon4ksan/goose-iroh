@@ -20,7 +20,18 @@ check:
     goose check --offline examples/relay_discovery_echo.goose
     goose check --offline examples/ai_agent_demo.goose
     goose check --offline interop/goose_peer.goose
+    goose check --offline bench/iroh_profiling_benchmark.goose
+    goose check --offline fuzz/c_fuzz_entry.goose
+    goose check --offline fuzz/iroh_fuzz.goose
     python scripts/test_lit.py --check-only
+
+# Run profiling cycle benchmark suite
+bench:
+    goose-lit profile bench/iroh_profiling_benchmark.goose
+
+# Run SanCov fuzz smoke harness across all wire targets
+fuzz runs="1000":
+    goose-lit fuzz fuzz/c_fuzz_entry.goose --runs {{ runs }}
 
 # Run native Goose LIT test suites via goose-lit
 test pattern="*":
@@ -64,11 +75,11 @@ lint-invariants target="":
 
 # Format all Goose source files
 fmt:
-    goose format .
+    goose format iroh.goose workspace.goose apps base bench blobs endpoint examples fuzz interop lookup net_report protocol relay tests
 
 # Verify Goose source formatting without modifying files
 fmt-check:
-    goose format --check .
+    goose format --check iroh.goose workspace.goose apps base bench blobs endpoint examples fuzz interop lookup net_report protocol relay tests
 
 # Check SPDX Apache-2.0 license headers
 license-check:
@@ -80,7 +91,7 @@ license-fix:
 
 # Lint Python tooling with Ruff
 lint:
-    ruff check scripts/ tools/
+    ruff check scripts/ tools/ tests/lit/ interop/
 
 # Lint Markdown documentation with goosemarklint
 md-lint *paths=".":
