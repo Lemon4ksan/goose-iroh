@@ -33,6 +33,10 @@ bench:
 fuzz runs="1000":
     python scripts/run_fuzz.py fuzz/c_fuzz_entry.goose --runs {{ runs }}
 
+# Run continuous batch SanCov fuzzing (max_batches=0 runs 24/7 until crash/timeout)
+fuzz-cont batch_runs="25000" max_batches="0":
+    python scripts/run_fuzz.py fuzz/c_fuzz_entry.goose --runs 0 --batch-runs {{ batch_runs }} --max-batches {{ max_batches }}
+
 # Run native Goose LIT test suites via goose-lit
 test pattern="*":
     python scripts/test_lit.py "{{ pattern }}"

@@ -13,6 +13,7 @@ namespace ib = iroh_base;
 namespace iblob = iroh_blobs;
 namespace ie = iroh_endpoint;
 namespace il = iroh_lookup;
+namespace inr = iroh_net_report;
 namespace ip = iroh_protocol;
 namespace ir = iroh_relay;
 namespace rfc = wing_rfc;
@@ -476,9 +477,126 @@ fn fuzz_target_peer_filter(data: const u8[:]) -> u64 {
     return sig;
 }
 
-const IROH_FUZZ_TARGET_COUNT: i32 = 10;
+fn fuzz_target_net_report_probe(data: const u8[:]) -> u64 {
+    var sig = 0xB001 as u64;
+    let nm, ok_nm = inr::decode_natpmp_response(data);
+    if ok_nm { sig = fuzz_mix_state(sig, (nm.epoch_seconds as u64) ^ 0xC1); }
 
-const IROH_FUZZ_TARGET_NAMES: const u8[:][10] = [
+    let pcp, ok_pcp = inr::decode_pcp_response(data);
+    if ok_pcp { sig = fuzz_mix_state(sig, (pcp.epoch_seconds as u64) ^ 0xC2); }
+
+    let ssdp, ok_ssdp = inr::parse_upnp_ssdp_response(data);
+    if ok_ssdp { sig = fuzz_mix_state(sig, (ssdp.location.len as u64) ^ 0xC3); }
+
+    if inr::is_valid_ssdp_location(data) { sig = fuzz_mix_state(sig, 0xC4); }
+    if data.len >= 2 {
+        let clen = data[0] as i64;
+        if clen > 0 && clen < data.len &&
+            inr::verify_challenge_response_hdr(data[1..1 + clen], data[1 + clen..]) {
+            sig = fuzz_mix_state(sig, 0xC5);
+        }
+        let _, ok_nrc = inr::decode_natpmp_result_code(((data[0] as u16) << 8) | data[1]);
+        if ok_nrc { sig = fuzz_mix_state(sig, 0xC6); }
+        let _, ok_prc = inr::decode_pcp_result_code(data[0]);
+        if ok_prc { sig = fuzz_mix_state(sig, 0xC7); }
+    }
+    return sig;
+}
+
+fn fuzz_target_endpoint_multipath(data: const u8[:]) -> u64 {
+    var sig = 0xC001 as u64;
+    let dg, ok_dg = ie::unpack_app_datagram(data);
+    if ok_dg {
+        var rt: u8[..1200] = [];
+        if ie::encode_app_datagram(dg.channel_tag, dg.payload[..], rt) {
+            sig = fuzz_mix_state(sig, (rt.len as u64) ^ dg.channel_tag);
+        }
+    }
+    var idx: i64 = 0;
+    let _, ok_c = ie::decode_app_datagram_cursor(data, idx);
+    if ok_c { sig = fuzz_mix_state(sig, (idx as u64) ^ 0xD1); }
+
+    if ie::classify_path_transport(data, 1) == ie::MultipathTransport.Relay {
+        sig = fuzz_mix_state(sig, 0xD2);
+    }
+    if ie::is_relay_vloc_addr(data, 1) { sig = fuzz_mix_state(sig, 0xD3); }
+    let ip, ok_ip = core::parse_ip_addr(data);
+    if ok_ip && !ie::is_unspecified_ip(ip) { sig = fuzz_mix_state(sig, 0xD4); }
+    if ie::is_valid_alpn_wire(data) { sig = fuzz_mix_state(sig, 0xD5); }
+    return sig;
+}
+
+fn fuzz_target_blobs_disk_wire(data: const u8[:]) -> u64 {
+    var sig = 0xD001 as u64;
+    let req, ok_req = iblob::decode_disk_blob_req(data);
+    if ok_req {
+        var rt_req: u8[>..] = [];
+        if iblob::encode_disk_blob_req(req, rt_req) {
+            sig = fuzz_mix_state(sig, (rt_req.len as u64) ^ req.hash.bytes[0]);
+        }
+    }
+    let hdr, hdr_len, ok_hdr = iblob::decode_disk_resp_header(data);
+    if ok_hdr { sig = fuzz_mix_state(sig, (hdr_len as u64) ^ hdr.status); }
+    let flen, ok_peek = iblob::peek_disk_chunk_frame_len(data);
+    if ok_peek && flen > 0 { sig = fuzz_mix_state(sig, (flen as u64) ^ 0xE1); }
+
+    var cf = iblob::DiskChunkFrame { .. };
+    if iblob::decode_disk_chunk_frame(data, 4096, cf) { sig = fuzz_mix_state(sig, cf.data.len as u64); }
+    let col, ok_col = iblob::collection_parse_bytes(data);
+    if ok_col { sig = fuzz_mix_state(sig, (col.entries.len as u64) ^ 0xE2); }
+    let pin, ok_pin = iblob::parse_disk_pin_bytes(data, "pin-v1");
+    if ok_pin { sig = fuzz_mix_state(sig, (pin.hash.bytes[0] as u64) ^ 0xE3); }
+    let _, ok_sh = iblob::parse_shard_blob_entry(data, "00");
+    if ok_sh { sig = fuzz_mix_state(sig, 0xE4); }
+    if iblob::validate_safe_rel_name(data) { sig = fuzz_mix_state(sig, 0xE5); }
+    return sig;
+}
+
+fn fuzz_target_lookup_service_dir(data: const u8[:]) -> u64 {
+    var sig = 0xE001 as u64;
+    var ud = il::UserData { .. };
+    if il::parse_user_data(data, ud) {
+        var attrs = il::AiServiceAttrs { .. };
+        if il::parse_ai_service_user_data(ud, attrs) {
+            var rt_ud = il::UserData { .. };
+            if il::encode_ai_service_user_data(attrs, rt_ud) {
+                sig = fuzz_mix_state(sig, (rt_ud.bytes.len as u64) ^ attrs.max_concurrency);
+            }
+        }
+    }
+    let _, ok_role = il::parse_ai_node_role(data);
+    if ok_role { sig = fuzz_mix_state(sig, 0xF1); }
+    let u16v, ok_u16 = il::parse_ai_u16(data);
+    if ok_u16 { sig = fuzz_mix_state(sig, (u16v as u64) ^ 0xF2); }
+    if il::validate_tag_list(data) { sig = fuzz_mix_state(sig, 0xF3); }
+    if il::tag_list_has_exact_token(data, "llama3") { sig = fuzz_mix_state(sig, 0xF4); }
+    return sig;
+}
+
+fn fuzz_target_http_pkarr_relay(data: const u8[:]) -> u64 {
+    var sig = 0xF001 as u64;
+    var meth:  u8[..16]   = [];
+    var path:  u8[..256]  = [];
+    var query: u8[..2048] = [];
+    if il::parse_http_req_line(data, meth, path, query) {
+        sig = fuzz_mix_state(sig, (meth.len as u64) ^ (path.len as u64) ^ (query.len as u64));
+    }
+    let cl, ok_cl = il::parse_content_length_hdr(data);
+    if ok_cl { sig = fuzz_mix_state(sig, (cl as u64) ^ 0x101); }
+    if ir::is_valid_ws_upgrade_req_line(data) { sig = fuzz_mix_state(sig, 0x102); }
+    if ir::check_ws_upgrade_preflight(data) { sig = fuzz_mix_state(sig, 0x103); }
+    var cfg = ir::RelayServerConfig { .. };
+    let _ = cfg.relay_canonical_url.try_set("https://relay.iroh.network/");
+    let _ = cfg.auth_token.try_set("fuzz-token");
+    let _, ok_ver = ir::pick_server_relay_version(data, cfg);
+    if ok_ver { sig = fuzz_mix_state(sig, 0x104); }
+    if ir::check_server_bearer_auth(data, cfg) { sig = fuzz_mix_state(sig, 0x105); }
+    return sig;
+}
+
+const IROH_FUZZ_TARGET_COUNT: i32 = 15;
+
+const IROH_FUZZ_TARGET_NAMES: const u8[:][15] = [
     "relay_proto",
     "relay_handshake",
     "lookup_dns_pkarr",
@@ -489,9 +607,14 @@ const IROH_FUZZ_TARGET_NAMES: const u8[:][10] = [
     "agent_rpc_frames",
     "base_endpoint_id",
     "peer_filter",
+    "net_report_probe",
+    "endpoint_multipath",
+    "blobs_disk_wire",
+    "lookup_service_dir",
+    "http_pkarr_relay",
 ];
 
-// Resolves a fuzz target name into an index `0..9`, or `-1` for all targets.
+// Resolves a fuzz target name into an index `0..14`, or `-1` for all targets.
 //
 // Example:
 //   parse_iroh_fuzz_target_id("relay_proto") -> 0
@@ -504,7 +627,7 @@ fn parse_iroh_fuzz_target_id(target: const u8[:]) -> i32 {
     return -1;
 }
 
-// Runs all 10 `iroh` fuzz targets on `data` and returns the combined state signature.
+// Runs all 15 `iroh` fuzz targets on `data` and returns the combined state signature.
 fn iroh_fuzz_test_one_input(data: const u8[:]) -> u64 {
     var sig = 0xCBF29CE484222325 as u64;
     sig = fuzz_mix_state(sig, fuzz_target_relay_proto(data));
@@ -517,10 +640,15 @@ fn iroh_fuzz_test_one_input(data: const u8[:]) -> u64 {
     sig = fuzz_mix_state(sig, fuzz_target_agent_rpc_frames(data));
     sig = fuzz_mix_state(sig, fuzz_target_base_endpoint_id(data));
     sig = fuzz_mix_state(sig, fuzz_target_peer_filter(data));
+    sig = fuzz_mix_state(sig, fuzz_target_net_report_probe(data));
+    sig = fuzz_mix_state(sig, fuzz_target_endpoint_multipath(data));
+    sig = fuzz_mix_state(sig, fuzz_target_blobs_disk_wire(data));
+    sig = fuzz_mix_state(sig, fuzz_target_lookup_service_dir(data));
+    sig = fuzz_mix_state(sig, fuzz_target_http_pkarr_relay(data));
     return sig;
 }
 
-// Dispatches `data` to target `0..9` or all targets when `target_id < 0`.
+// Dispatches `data` to target `0..14` or all targets when `target_id < 0`.
 fn iroh_fuzz_run_target_id(target_id: i32, data: const u8[:]) -> u64 {
     if target_id == 0 { return fuzz_target_relay_proto(data); }
     if target_id == 1 { return fuzz_target_relay_handshake(data); }
@@ -532,5 +660,10 @@ fn iroh_fuzz_run_target_id(target_id: i32, data: const u8[:]) -> u64 {
     if target_id == 7 { return fuzz_target_agent_rpc_frames(data); }
     if target_id == 8 { return fuzz_target_base_endpoint_id(data); }
     if target_id == 9 { return fuzz_target_peer_filter(data); }
+    if target_id == 10 { return fuzz_target_net_report_probe(data); }
+    if target_id == 11 { return fuzz_target_endpoint_multipath(data); }
+    if target_id == 12 { return fuzz_target_blobs_disk_wire(data); }
+    if target_id == 13 { return fuzz_target_lookup_service_dir(data); }
+    if target_id == 14 { return fuzz_target_http_pkarr_relay(data); }
     return iroh_fuzz_test_one_input(data);
 }

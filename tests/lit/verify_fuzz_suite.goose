@@ -12,21 +12,29 @@ import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 import iroh from "../..";
 import iroh.base.endpoint_id;
 import iroh.blobs.bao_stream;
+import iroh.blobs.disk_store;
+import iroh.blobs.disk_transfer;
 import iroh.blobs.ticket;
 import iroh.endpoint.peer_filter;
+import iroh.endpoint.quic_multipath;
 import iroh.fuzz.iroh_fuzz;
 import iroh.lookup.attrs;
 import iroh.lookup.mdns;
 import iroh.lookup.pkarr;
+import iroh.lookup.service_dir;
+import iroh.net_report.probe;
 import iroh.protocol.agent_rpc;
 import iroh.protocol.gossip;
+import iroh.relay.handshake;
 
 namespace core = wing_core;
 namespace ib = iroh_base;
 namespace iblob = iroh_blobs;
 namespace ie = iroh_endpoint;
 namespace il = iroh_lookup;
+namespace inr = iroh_net_report;
 namespace ip = iroh_protocol;
+namespace ir = iroh_relay;
 
 fn test_fdp_and_mutator_bounds(t: lit::T&) {
     t.run("FUZZ-ENGINE-01: FuzzedDataProvider bounds & exhaustion") { sub =>
@@ -121,9 +129,79 @@ fn test_valid_wire_seeds(t: lit::T&) {
     };
 }
 
+fn test_extra_wire_seeds(t: lit::T&) {
+    t.run("IROH-FUZZ-02: Extra 5 wire targets exercise valid codec paths") { sub =>
+        let nm_ok = "\x00\x80\x00\x00\x00\x00\x00\x01\x7f\x00\x00\x01";
+        sub.assert_true(fuzz_target_net_report_probe(nm_ok) != 0);
+        sub.assert_true(fuzz_target_net_report_probe("\x06nr_abcresponse nr_abc") != 0);
+
+        var dg_wire: u8[..1200] = [];
+        sub.assert_true(ie::encode_app_datagram(ie::IROH_DGRAM_CHAN_CONTROL, "hello", dg_wire));
+        sub.assert_true(fuzz_target_endpoint_multipath(dg_wire[..]) != 0);
+        sub.assert_true(fuzz_target_endpoint_multipath("fd7a:115c:a1e0::1") != 0);
+
+        let dreq = iblob::DiskBlobRequest {
+            kind: iblob::DiskBlobReqKind.Collection,
+            hash: iblob::BlobHash { bytes: [0x22; 32] },
+            ..
+        };
+        var dreq_wire: u8[>..] = [];
+        sub.assert_true(iblob::encode_disk_blob_req(dreq, dreq_wire));
+        sub.assert_true(fuzz_target_blobs_disk_wire(dreq_wire[..]) != 0);
+        sub.assert_true(fuzz_target_blobs_disk_wire("weights/layer0.bin") != 0);
+
+        let ai_txt = "iroh-ai=v=1;role=inference;models=llama3;tools=bash;load=1;cap=4;ready=1";
+        sub.assert_true(fuzz_target_lookup_service_dir(ai_txt) != 0);
+
+        var ws_hdr: u8[..512] = [];
+        sub.assert_true(
+            ws_hdr.try_append("GET /relay HTTP/1.1\r\nHost: relay.iroh.network\r\n") &&
+                ws_hdr.try_append("Upgrade: websocket\r\nConnection: Upgrade\r\n") &&
+                ws_hdr.try_append("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n") &&
+                ws_hdr.try_append("Sec-WebSocket-Version: 13\r\n") &&
+                ws_hdr.try_append("Sec-WebSocket-Protocol: iroh-relay-v3\r\n\r\n"),
+        );
+        sub.assert_true(fuzz_target_http_pkarr_relay(ws_hdr[..]) != 0);
+    };
+}
+
+fn test_malformed_and_cursor_rollback_stress(t: lit::T&) {
+    t.run("IROH-FUZZ-03: Malformed wire rejection and cursor rollback") { sub =>
+        var idx: i64 = 3;
+        let _, ok_dg = ie::decode_app_datagram_cursor("\xAA\xBB\xCC\x01\x00\x10short", idx);
+        sub.assert_true(!ok_dg && idx == 3, "app datagram cursor rolls back");
+        let _, ok_uv = ir::decode_postcard_uvarint_cursor("\xAA\xBB\xCC\x80\x80\x80", idx);
+        sub.assert_true(!ok_uv && idx == 3, "uvarint cursor rolls back");
+        var af = ip::AgentFrame { .. };
+        sub.assert_true(!ip::decode_agent_frame_cursor("\xAA\xBB\xCC\x00\x00\x00\x04bad!", idx, af));
+        sub.assert_eq(idx, 3, "agent frame cursor rolls back");
+        var gf = ip::GossipFrame { .. };
+        sub.assert_true(!ip::decode_gossip_frame_cursor("\xAA\xBB\xCC\x00\x00\x00\x04bad!", idx, gf));
+        sub.assert_eq(idx, 3, "gossip frame cursor rolls back");
+        let _, ok_tok = ie::parse_peer_cap_token_at("\xAA\xBB\xCC\x00\x05bad!!", idx);
+        sub.assert_true(!ok_tok && idx == 3, "peer cap token cursor rolls back");
+
+        sub.assert_true(!iblob::validate_safe_rel_name("../etc/passwd"), "rejects traversal");
+        let _, ok_ssdp = inr::parse_upnp_ssdp_response("HTTP/1.1 500 Err\r\n\r\n");
+        sub.assert_true(!ok_ssdp, "rejects non-200 SSDP");
+        let _, ok_pcp = inr::decode_pcp_response("\x02\x81\x00\x00");
+        sub.assert_true(!ok_pcp, "rejects truncated PCP");
+        let _, ok_cl = il::parse_content_length_hdr("POST /x HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n");
+        sub.assert_true(!ok_cl, "rejects Transfer-Encoding smuggling");
+
+        let fault_sample = "IDBT\x01\x01\xff\xff\x80\x00\x00\x00\x01\r\n\r\n";
+        for i in fault_sample.len {
+            let plen = i + 1;
+            for tid in IROH_FUZZ_TARGET_COUNT as i64 {
+                sub.assert_true(iroh_fuzz_run_target_id(tid as i32, fault_sample[..plen]) != 0);
+            }
+        }
+    };
+}
+
 fn test_all_iroh_fuzz_targets_sweep(t: lit::T&) {
-    t.run("IROH-FUZZ-02: All 10 iroh fuzz targets survive mutated corpus") { sub =>
-        sub.assert_eq(IROH_FUZZ_TARGET_COUNT, 10, "10 iroh fuzz targets registered");
+    t.run("IROH-FUZZ-04: All 15 iroh fuzz targets survive mutated corpus") { sub =>
+        sub.assert_eq(IROH_FUZZ_TARGET_COUNT, 15, "15 iroh fuzz targets registered");
         for i in IROH_FUZZ_TARGET_COUNT as i64 {
             let tid = parse_iroh_fuzz_target_id(IROH_FUZZ_TARGET_NAMES[i]);
             sub.assert_eq(tid, i as i32, "target name resolves to exact ID");
@@ -132,7 +210,7 @@ fn test_all_iroh_fuzz_targets_sweep(t: lit::T&) {
 
         var rng = new_fuzz_rng(0xDEAD1234BEEF5678);
         var buf: u8[..1024] = [];
-        for i in 16 {
+        for i in IROH_FUZZ_DICT.len {
             let _ = buf.try_set(IROH_FUZZ_DICT[i]);
             let s0 = iroh_fuzz_test_one_input(buf[..]);
             sub.assert_true(s0 != 0, "corpus entry produces non-zero signature");
@@ -150,7 +228,13 @@ fn main() {
     var runner = lit::new_runner("Iroh Fuzz Harness & Mutation Suite", lit::Verbosity.Verbose);
     lit::run_case(runner, "1. FDP & Mutator Bounds", test_fdp_and_mutator_bounds);
     lit::run_case(runner, "2. Valid Wire Roundtrip Seeds", test_valid_wire_seeds);
-    lit::run_case(runner, "3. 10-Target Corpus & Mutation Sweep", test_all_iroh_fuzz_targets_sweep);
+    lit::run_case(runner, "3. Extra 5 Wire Target Seeds", test_extra_wire_seeds);
+    lit::run_case(
+        runner, "4. Malformed & Cursor Rollback Stress", test_malformed_and_cursor_rollback_stress,
+    );
+    lit::run_case(
+        runner, "5. 15-Target Corpus & Mutation Sweep", test_all_iroh_fuzz_targets_sweep,
+    );
     let ok = lit::finish(runner);
     assert(ok);
 }
