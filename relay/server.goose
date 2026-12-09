@@ -57,7 +57,12 @@ struct RelayServerSession {
 }
 
 struct RelayServerHub {
-    sessions: RelayServerSession[>..] = [],
+    datagrams_forwarded: u64                     = 0,
+    datagrams_dropped:   u64                     = 0,
+    bytes_forwarded:     u64                     = 0,
+    pings_received:      u64                     = 0,
+    pongs_sent:          u64                     = 0,
+    sessions:            RelayServerSession[>..] = [],
 }
 
 fn check_server_bearer_auth(head: const u8[:], cfg: const RelayServerConfig&) -> bool {
@@ -531,20 +536,31 @@ fn process_hub_client_frame(
     let msg, ok_dec = decode_client_to_relay_msg(rx);
     guard ok_dec else { return; }
     if msg.kind == ClientToRelayKind.Ping {
-        if encode_relay_pong_frame(msg.ping_data, tx_wire) {
-            let _ = srv_ws_send_binary(hub.sessions[src_idx], tx_wire[..], ws_wire);
+        hub.pings_received = core::add_sat_u64(hub.pings_received, 1);
+        if encode_relay_pong_frame(msg.ping_data, tx_wire) &&
+            srv_ws_send_binary(hub.sessions[src_idx], tx_wire[..], ws_wire)
+        {
+            hub.pongs_sent = core::add_sat_u64(hub.pongs_sent, 1);
         }
         return;
     }
     guard msg.kind == ClientToRelayKind.Datagrams else { return; }
     let dst_idx = find_hub_active_idx(hub, msg.dst_id);
-    guard dst_idx >= 0 else { return; }
+    guard dst_idx >= 0 else {
+        hub.datagrams_dropped = core::add_sat_u64(hub.datagrams_dropped, 1);
+        return;
+    }
     let src_id = hub.sessions[src_idx].peer_id;
     let payload = rx[msg.payload_off..msg.payload_off + msg.payload_len];
-    if encode_relay_to_client_datagrams(src_id, payload, tx_wire, msg.ecn, msg.segment_size) {
-        let _ = srv_ws_send_binary(hub.sessions[dst_idx], tx_wire[..], ws_wire);
+    if encode_relay_to_client_datagrams(src_id, payload, tx_wire, msg.ecn, msg.segment_size) &&
+        srv_ws_send_binary(hub.sessions[dst_idx], tx_wire[..], ws_wire)
+    {
+        hub.datagrams_forwarded = core::add_sat_u64(hub.datagrams_forwarded, 1);
+        hub.bytes_forwarded = core::add_sat_u64(hub.bytes_forwarded, payload.len as u64);
         record_hub_sent_peer(hub.sessions[src_idx], msg.dst_id);
+        return;
     }
+    hub.datagrams_dropped = core::add_sat_u64(hub.datagrams_dropped, 1);
 }
 
 // Polls every open session in `hub`, forwarding datagrams/pings and emitting `EndpointGone`.

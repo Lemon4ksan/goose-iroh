@@ -401,6 +401,11 @@ fn sync_relayd_hub_metrics(
     }
     metrics.active_sessions = open_cnt as u64;
     metrics.sessions_disconnected = closed_cnt as u64;
+    metrics.datagrams_forwarded = hub.datagrams_forwarded;
+    metrics.datagrams_dropped = hub.datagrams_dropped;
+    metrics.bytes_forwarded = hub.bytes_forwarded;
+    metrics.pings_received = hub.pings_received;
+    metrics.pongs_sent = hub.pongs_sent;
 }
 
 fn record_relay_accept_outcome(
