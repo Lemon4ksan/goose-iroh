@@ -970,7 +970,6 @@ fn maybe_send_peer_add_addrs(
     let last_seq = p.last_advertised_seq;
     let unadv = has_unadvertised_local_addr(ms, last_seq);
     let due = p.path_kind == MagicPathKind.Relay &&
-        p.is_initiator &&
         (last_ts == 0 || elapsed_ns(now_ns, last_ts) >= ms.cfg.add_addr_interval_ns);
     guard due || unadv else { return false; }
     var sent_cnt: i64 = 0;

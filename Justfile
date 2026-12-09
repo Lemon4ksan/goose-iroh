@@ -31,7 +31,7 @@ bench:
 
 # Run SanCov fuzz smoke harness across all wire targets
 fuzz runs="1000":
-    goose-lit fuzz fuzz/c_fuzz_entry.goose --runs {{ runs }}
+    python scripts/run_fuzz.py fuzz/c_fuzz_entry.goose --runs {{ runs }}
 
 # Run native Goose LIT test suites via goose-lit
 test pattern="*":

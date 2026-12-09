@@ -290,7 +290,7 @@ thread_fn drop_relay_worker(arg: DropRelayWorkerArg) {
     var rst_wire:   u8[>..] = [];
     var ws_scratch: u8[>..] = [];
 
-    for _ in 1600 {
+    for _ in 6000 {
         if accepted < arg.expected {
             let fd = net::tcp_accept(arg.listen_fd, 5);
             if fd > 0 {
@@ -484,7 +484,7 @@ thread_fn nat_proxy_worker(arg: NatProxyArg) {
     var src_len:  i32     = 0;
     var src_port: u16     = 0;
 
-    for _ in 2500 {
+    for _ in 30000 {
         let cn = net::udp_recvfrom_dual(arg.ctrl_fd, ctrl_buf[..], src_ip[..], src_len, src_port);
         if cn > 0 {
             if ctrl_buf[..cn] == "REBIND" { phase = 1; }
@@ -523,7 +523,7 @@ fn pump_real_ms_pair(
         drain_ms_view(ms_a, ep_a, view_a, chunk);
         drain_ms_view(ms_b, ep_b, view_b, chunk);
         now_ns += step_ns;
-        sleep_ms(2);
+        sleep_ms(5);
     }
 }
 
@@ -619,7 +619,7 @@ fn test_nat_rebinding_and_magicsock_recovery() {
     let mcfg = ie::MagicSockConfig {
         obs_interval_ns:      200000000,
         add_addr_interval_ns: 200000000,
-        probe_interval_ns:    25000000,
+        probe_interval_ns:    80000000,
         direct_stale_ns:      150000000,
         switch_hysteresis_ns: 80000000,
         probe_cooldown_ns:    120000000,

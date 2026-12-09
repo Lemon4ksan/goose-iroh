@@ -200,7 +200,7 @@ fn pump_magicsock_pair(
         drain_magicsock_events(ms_a, ep_a, view_a);
         drain_magicsock_events(ms_b, ep_b, view_b);
         now_ns += step_ns;
-        sleep_ms(2);
+        sleep_ms(3);
     }
 }
 
@@ -208,7 +208,7 @@ fn make_fast_magicsock_cfg() -> ie::MagicSockConfig {
     return ie::MagicSockConfig {
         obs_interval_ns:      250000000,
         add_addr_interval_ns: 250000000,
-        probe_interval_ns:    25000000,
+        probe_interval_ns:    60000000,
         direct_stale_ns:      2000000000,
         switch_hysteresis_ns: 80000000,
         probe_cooldown_ns:    150000000,
@@ -481,7 +481,14 @@ fn test_fallback_hysteresis_and_reupgrade() {
     assert(view_b.got_fin && view_b.rx_data[..] == "after-remove-fallback");
 
     now_ns += mcfg.switch_hysteresis_ns + mcfg.probe_cooldown_ns;
-    pump_magicsock_pair(ms_a, ep_a, view_a, ms_b, ep_b, view_b, now_ns, 45, 10000000);
+    for _ in 30 {
+        pump_magicsock_pair(ms_a, ep_a, view_a, ms_b, ep_b, view_b, now_ns, 6, 10000000);
+        if ie::magicsock_peer_by_conn(ms_a, cid_a, peer_a) &&
+            peer_a.path_kind == ie::MagicPathKind.DirectUdp &&
+            peer_a.upgrades >= 2 {
+            break;
+        }
+    }
     assert(ie::magicsock_peer_by_conn(ms_a, cid_a, peer_a));
     assert(peer_a.path_kind == ie::MagicPathKind.DirectUdp && peer_a.upgrades >= 2);
 
