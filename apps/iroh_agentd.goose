@@ -128,16 +128,20 @@ fn process_dir_listing(
     var pos: i64 = 0;
     for i in listing.len {
         if listing[i] != '\n' { continue; }
-        let name = listing[pos..i];
-        pos = i + 1;
-        if name.len == 0 { continue; }
-        join_path_clean(cur, name, child);
-        if is_dir(child[..]) {
-            queue_starts.push(queue_buf.len);
-            queue_lens.push(child.len);
-            queue_buf.append(child[..]);
+        if pos <= i {
+            let name = listing[pos..i];
+            pos = i + 1;
+            if name.len == 0 { continue; }
+            join_path_clean(cur, name, child);
+            if is_dir(child[..]) {
+                queue_starts.push(queue_buf.len);
+                queue_lens.push(child.len);
+                queue_buf.append(child[..]);
+            } else {
+                let _ = delete_file(child[..]);
+            }
         } else {
-            let _ = delete_file(child[..]);
+            pos = i + 1;
         }
     }
 }
@@ -154,22 +158,35 @@ fn cleanup_tree(root: const u8[:]) {
     var listing: u8[>..] = [];
     var child:   u8[>..] = [];
     var idx:     i64     = 0;
-    while idx < queue_starts.len {
+    while true {
+        guard idx < queue_starts.len && idx < queue_lens.len else { break; }
         let s = queue_starts[idx];
-        let e = s + queue_lens[idx];
+        let len = queue_lens[idx];
+        idx += 1;
+        guard s >= 0 && len >= 0 && s <= queue_buf.len && len <= queue_buf.len - s else {
+            continue;
+        }
+        let e = s + len;
+        guard e >= s && e <= queue_buf.len else { continue; }
+        let path_slice = queue_buf[s..e];
         listing.clear();
-        if list_dir(queue_buf[s..e], listing) {
+        if list_dir(path_slice, listing) {
             process_dir_listing(
-                queue_buf[s..e], listing[..], child, queue_buf, queue_starts, queue_lens,
+                path_slice, listing[..], child, queue_buf, queue_starts, queue_lens,
             );
         }
-        idx += 1;
     }
     var r = queue_starts.len - 1;
     while r >= 0 {
-        let s = queue_starts[r];
-        let _ = delete_dir(queue_buf[s..s + queue_lens[r]]);
+        let cur = r;
         r -= 1;
+        guard cur < queue_starts.len && cur < queue_lens.len else { continue; }
+        let s = queue_starts[cur];
+        let len = queue_lens[cur];
+        guard s >= 0 && len >= 0 && s <= queue_buf.len else { continue; }
+        let e = s + len;
+        guard e >= s && e <= queue_buf.len else { continue; }
+        let _ = delete_dir(queue_buf[s..e]);
     }
 }
 
@@ -209,7 +226,9 @@ fn decode_hex_slice<B>(hex_str: const u8[:], out: B&) -> bool {
     defer if !committed { out.resize(mark); };
     let pairs = hex_str.len / 2;
     for i in pairs {
-        let b, ok = core::parse_u8_hex(hex_str[i * 2..i * 2 + 2]);
+        let off = i * 2;
+        guard off >= 0 && off + 2 <= hex_str.len else { return false; }
+        let b, ok = core::parse_u8_hex(hex_str[off..off + 2]);
         guard ok && out.try_push(b) else { return false; }
     }
     committed = true;
@@ -226,7 +245,9 @@ fn decode_hex_32(hex_str: const u8[:]) -> u8[32], bool {
     guard hex_str.len == 64 && decode_hex_slice(hex_str, buf) && buf.len == 32 else {
         return arr, false;
     }
-    for i in 32 { arr[i] = buf[i]; }
+    for i in buf.len {
+        if i < 32 { arr[i] = buf[i]; }
+    }
     core::secure_zeroize_slice(buf[..]);
     return arr, true;
 }
@@ -877,8 +898,9 @@ fn build_serve_policy(cfg: const AgentdConfig&, policy: ie::PeerPolicy&) -> bool
     }
     ie::peer_policy_set_token_key(policy, key);
     for i in cfg.allow_peers.len {
+        let peer .= cfg.allow_peers[i];
         guard ie::peer_policy_allow_peer(
-            policy, cfg.allow_peers[i], ie::PEER_CAP_NONE, ip::AGENT_RPC_ALPN,
+            policy, peer, ie::PEER_CAP_NONE, ip::AGENT_RPC_ALPN,
         ) else {
             return false;
         }
@@ -887,8 +909,8 @@ fn build_serve_policy(cfg: const AgentdConfig&, policy: ie::PeerPolicy&) -> bool
 }
 
 fn drain_srv_buffered(st: AgentdServeState&, srv_peer: ip::AgentRpcPeer&, ep: ie::Endpoint&) {
-    var d_cid: u64 = 0;
-    var d_sid: u64 = 0;
+    var d_cid = 0 as u64;
+    var d_sid = 0 as u64;
     var srv_f = ip::AgentFrame { .. };
     while ip::peer_drain_frame(srv_peer, d_cid, d_sid, srv_f) {
         handle_srv_frame(st, srv_peer, ep, d_cid, d_sid, srv_f);
@@ -1111,8 +1133,8 @@ fn handle_call_frame(st: CallState&, frame: const ip::AgentFrame&) {
     }
 }
 fn drain_call_buffered(cli_peer: ip::AgentRpcPeer&, st: CallState&) {
-    var d_cid: u64 = 0;
-    var d_sid: u64 = 0;
+    var d_cid = 0 as u64;
+    var d_sid = 0 as u64;
     var frame = ip::AgentFrame { .. };
     while ip::peer_drain_frame(cli_peer, d_cid, d_sid, frame) {
         handle_call_frame(st, frame);

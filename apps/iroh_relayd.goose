@@ -11,19 +11,18 @@ import iroh from "..";
 
 namespace core = wing_core;
 namespace ib = iroh_base;
+namespace iblob = iroh_blobs;
 namespace il = iroh_lookup;
 namespace ir = iroh_relay;
 namespace net = wing_net;
 namespace realtime = wing_realtime;
 namespace tls = wing_tls;
 
-const RELAYD_VERSION:           const u8[:] = "iroh-relayd 0.1.0\n";
-const RELAYD_MAX_HTTP_HEAD:     i64         = 8192;
-const RELAYD_MAX_HTTP_BODY:     i64         = 2048;
-const RELAYD_MAX_PEM_BYTES:     i64         = 65536;
-const RELAYD_MAX_PKARR_RECORDS: i64         = 256;
-// Maximum on-disk relay pkarr payload (`<64 sig><8 ts><DNS>`, Iroh Pkarr wire cap).
-const RELAYD_MAX_PKARR_WIRE_BYTES:     i64         = 1072;
+const RELAYD_VERSION:                  const u8[:] = "iroh-relayd 0.1.0\n";
+const RELAYD_MAX_HTTP_HEAD:            i64         = 8192;
+const RELAYD_MAX_HTTP_BODY:            i64         = 2048;
+const RELAYD_MAX_PEM_BYTES:            i64         = 65536;
+const RELAYD_MAX_PKARR_RECORDS:        i64         = 256;
 const RELAYD_NO_CONTENT_CHALLENGE_HDR: const u8[:] = "X-Iroh-Challenge";
 const RELAYD_NO_CONTENT_RESPONSE_HDR:  const u8[:] = "X-Iroh-Response";
 const RELAYD_HEALTHZ_JSON:             const u8[:] =
@@ -45,16 +44,6 @@ struct RelaydConfig {
     idle_timeout_ms: u64                      = 0,
     http_timeout_ms: u32                      = 2000,
     err_msg:         u8[..256]                = [],
-}
-
-struct PkarrStoredEntry {
-    id:  ib::EndpointId        = ib::EndpointId { .. },
-    pkt: il::PkarrSignedPacket = il::PkarrSignedPacket { .. },
-}
-
-struct PkarrStore {
-    dir:     u8[..256]             = [],
-    entries: PkarrStoredEntry[>..] = [],
 }
 
 fn set_relayd_err(cfg: RelaydConfig&, msg: const u8[:]) -> bool {
@@ -88,20 +77,17 @@ fn is_forbidden_fs_byte(ch: u8) -> bool {
     return ch == '"' || ch == '<' || ch == '>' || ch == '|';
 }
 
-fn is_dotdot_segment(path: const u8[:], seg_start: i64, seg_end: i64) -> bool {
-    return seg_end - seg_start == 2 && path[seg_start] == '.' && path[seg_start + 1] == '.';
-}
-
 fn has_safe_fs_segments(path: const u8[:], start: i64) -> bool {
+    guard start >= 0 && start <= path.len else { return false; }
     var seg_start = start;
     for i in start..path.len {
         let ch = path[i];
         guard !is_forbidden_fs_byte(ch) && ch != ':' else { return false; }
         if !is_path_sep_char(ch) { continue; }
-        guard !is_dotdot_segment(path, seg_start, i) else { return false; }
+        guard !iblob::is_dotdot_segment(path[seg_start..i]) else { return false; }
         seg_start = i + 1;
     }
-    return !is_dotdot_segment(path, seg_start, path.len);
+    return !iblob::is_dotdot_segment(path[seg_start..]);
 }
 
 fn is_safe_fs_path(path: const u8[:]) -> bool {
@@ -272,148 +258,6 @@ fn print_relayd_help() {
     write_stdout("  --idle-ms <ms>           Exit cleanly after idle timeout (0 = disabled)\n");
 }
 
-fn format_pkarr_record_path(
-    dir:      const u8[:],
-    z32:      const u8[:],
-    out_path: u8[..384]&,
-) -> bool {
-    out_path.clear();
-    guard dir.len > 0 && out_path.try_append(dir) else { return false; }
-    if out_path[out_path.len - 1] != '/' {
-        guard out_path.try_push('/') else { return false; }
-    }
-    return out_path.try_append(z32) && out_path.try_append(".pkarr");
-}
-
-fn persist_pkarr_packet(
-    store: const PkarrStore&,
-    id:    const ib::EndpointId&,
-    pkt:   const il::PkarrSignedPacket&,
-) -> bool {
-    if store.dir.len == 0 { return true; }
-    var z32: u8[..64] = [];
-    guard ib::format_z32(id, z32) else { return false; }
-    var path: u8[..384] = [];
-    guard format_pkarr_record_path(store.dir[..], z32[..], path) else { return false; }
-    var payload: u8[..1072] = [];
-    guard il::pkarr_packet_to_relay_payload(pkt, payload) else { return false; }
-    return write_file_atomic(path[..], payload[..]);
-}
-
-fn load_pkarr_record_from_dir(
-    stem:  const u8[:],
-    raw:   u8[>..]&,
-    store: PkarrStore&,
-) {
-    let id, ok_id = ib::parse_z32(stem);
-    guard ok_id else { return; }
-    var path: u8[..384] = [];
-    guard format_pkarr_record_path(store.dir[..], stem, path) else { return; }
-    raw.clear();
-    guard read_file(path[..], raw) && raw.len > 0 else { return; }
-    guard raw.len <= RELAYD_MAX_PKARR_WIRE_BYTES else { return; }
-    let pkt, ok_pkt = il::pkarr_packet_from_relay_payload(id, raw[..]);
-    guard ok_pkt else { return; }
-    if store.entries.len < RELAYD_MAX_PKARR_RECORDS {
-        store.entries.push(PkarrStoredEntry { id: id, pkt: pkt });
-    }
-}
-
-fn trim_store_trailing_slash(dir: u8[..256]&) {
-    let keep_drive = dir.len == 3 && dir[1] == ':';
-    if dir.len > 1 && !keep_drive && dir[dir.len - 1] == '/' {
-        dir.resize(dir.len - 1);
-    }
-}
-
-// Scan newline-delimited `.pkarr` directory names and load valid records into `store`.
-// Example: scan_pkarr_dir_entries("abcd.pkarr\n", store) loads `abcd.pkarr` when valid.
-fn scan_pkarr_dir_entries(listing: const u8[:], store: PkarrStore&) {
-    var raw: u8[>..] = [];
-    var tok = core::make_byte_tokenizer(listing, '\n');
-    while store.entries.len < RELAYD_MAX_PKARR_RECORDS {
-        let entry_raw, ok_tok = core::token_next(tok);
-        if !ok_tok { break; }
-        let entry = if entry_raw.len > 0 && entry_raw[entry_raw.len - 1] == '\r' {
-            entry_raw[..entry_raw.len - 1]
-        } else {
-            entry_raw
-        };
-        let stem, is_pkarr = core::strip_suffix(entry, ".pkarr");
-        if is_pkarr && stem.len > 0 {
-            load_pkarr_record_from_dir(stem, raw, store);
-        }
-    }
-}
-
-fn init_pkarr_store(dir: const u8[:], store: PkarrStore&) -> bool {
-    store = PkarrStore { .. };
-    if dir.len == 0 { return true; }
-    guard store.dir.try_set(dir) else { return false; }
-    trim_store_trailing_slash(store.dir);
-    guard is_dir(store.dir[..]) || make_dir(store.dir[..]) else { return false; }
-    guard is_dir(store.dir[..]) else { return false; }
-    var listing: u8[>..] = [];
-    guard list_dir(store.dir[..], listing) else { return false; }
-    scan_pkarr_dir_entries(listing[..], store);
-    return true;
-}
-
-fn find_pkarr_idx(store: const PkarrStore&, id: const ib::EndpointId&) -> i64 {
-    for i in store.entries.len {
-        if core::ct_eq_bytes(store.entries[i].id.bytes[..], id.bytes[..]) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-fn upsert_pkarr_packet(
-    store: PkarrStore&,
-    id:    const ib::EndpointId&,
-    pkt:   const il::PkarrSignedPacket&,
-) -> bool {
-    let idx = find_pkarr_idx(store, id);
-    if idx >= 0 {
-        if pkt.timestamp_us > store.entries[idx].pkt.timestamp_us {
-            guard persist_pkarr_packet(store, id, pkt) else { return false; }
-            store.entries[idx].pkt = pkt;
-        }
-        return true;
-    }
-    guard store.entries.len < RELAYD_MAX_PKARR_RECORDS else { return false; }
-    guard persist_pkarr_packet(store, id, pkt) else { return false; }
-    store.entries.push(PkarrStoredEntry { id: id, pkt: pkt });
-    return true;
-}
-
-fn send_simple_http_resp(
-    tr:     net::Transport,
-    status: const u8[:],
-    ctype:  const u8[:],
-    extra:  const u8[:],
-    body:   const u8[:],
-) {
-    var resp: u8[..4096] = [];
-    guard resp.try_append("HTTP/1.1 ") && resp.try_append(status) &&
-        resp.try_append("\r\n") else {
-        return;
-    }
-    if ctype.len > 0 {
-        guard resp.try_append("Content-Type: ") && resp.try_append(ctype) &&
-            resp.try_append("\r\n") else {
-            return;
-        }
-    }
-    if extra.len > 0 {
-        guard resp.try_append(extra) else { return; }
-    }
-    var cl_buf: u8[..64] = [];
-    format(cl_buf, "Content-Length: ", body.len, "\r\nConnection: close\r\n\r\n");
-    guard resp.try_append(cl_buf[..]) && resp.try_append(body) else { return; }
-    let _ = realtime::send_all_transport(tr, resp[..]);
-}
-
 fn is_valid_challenge_token(tok: const u8[:]) -> bool {
     guard tok.len > 0 && tok.len < 64 else { return false; }
     for b in tok {
@@ -422,28 +266,6 @@ fn is_valid_challenge_token(tok: const u8[:]) -> bool {
         guard ok else { return false; }
     }
     return true;
-}
-
-// Parses `"METHOD /target HTTP/1.x\r\n..."` into method and query-stripped path.
-//
-// Example:
-//   parse_http_req_line("GET /generate_204?x=1 HTTP/1.1\r\n", m, p) -> true
-fn parse_http_req_line(
-    head:       const u8[:],
-    out_method: u8[..16]&,
-    out_path:   u8[..256]&,
-) -> bool {
-    out_method.clear();
-    out_path.clear();
-    let first, _, ok_nl = core::split_once(head, "\r\n");
-    let line = if ok_nl { first } else { head };
-    let meth, rest, ok1 = core::split_once_byte(line, ' ');
-    guard ok1 && meth.len > 0 else { return false; }
-    let target, ver, ok2 = core::split_once_byte(rest, ' ');
-    guard ok2 && core::starts_with(ver, "HTTP/1.") && target.len > 0 else { return false; }
-    let clean_path, _, has_q = core::split_once_byte(target, '?');
-    let p_slice = if has_q { clean_path } else { target };
-    return out_method.try_set(meth) && out_path.try_set(p_slice);
 }
 
 fn is_relay_endpoint_path(path: const u8[:]) -> bool {
@@ -472,21 +294,6 @@ fn load_relayd_tls_config(
     return true;
 }
 
-// Parses a single `Content-Length` HTTP header, rejecting `Transfer-Encoding` and oversize bodies.
-//
-// Example:
-//   parse_content_length_hdr("POST / HTTP/1.1\r\nContent-Length: 12\r\n") -> 12, true
-fn parse_content_length_hdr(head: const u8[:]) -> i64, bool {
-    let _, te_cnt = realtime::find_http1_header_counted(head, "Transfer-Encoding");
-    guard te_cnt == 0 else { return 0, false; }
-    let val, cnt = realtime::find_http1_header_counted(head, "Content-Length");
-    if cnt == 0 { return 0, true; }
-    guard cnt == 1 else { return 0, false; }
-    let cl, ok = core::parse_i64_dec(val);
-    guard ok && cl >= 0 && cl <= RELAYD_MAX_HTTP_BODY else { return 0, false; }
-    return cl, true;
-}
-
 fn read_transport_http_body(
     tr:         net::Transport&,
     head:       const u8[:],
@@ -495,20 +302,22 @@ fn read_transport_http_body(
     timeout_ms: u32,
 ) -> bool {
     out_body.clear();
-    let body_len, ok_cl = parse_content_length_hdr(head);
-    guard ok_cl else { return false; }
+    let body_len, ok_cl = il::parse_content_length_hdr(head, RELAYD_MAX_HTTP_BODY);
+    guard ok_cl && body_len >= 0 else { return false; }
     if body_len == 0 { return true; }
     let from_trail = min(trail.len, body_len);
-    guard out_body.try_append(trail[..from_trail]) else { return false; }
+    guard from_trail >= 0 && out_body.try_append(trail[..from_trail]) else { return false; }
     var chunk: u8[1024] = [0; 1024];
     let dl = core::deadline_after(core::millis(timeout_ms));
     while out_body.len < body_len {
         guard !core::is_expired(dl) else { return false; }
         let rem = max(1, core::as_millis(core::remaining(dl)));
         let n = tr.recv_slice(chunk[..], min(rem, timeout_ms) as u32);
-        guard n > 0 else { return false; }
+        guard n > 0 && n <= chunk.len else { return false; }
         let take = min(n as i64, body_len - out_body.len);
-        guard out_body.try_append(chunk[..take]) else { return false; }
+        guard take >= 0 && take <= chunk.len && out_body.try_append(chunk[..take]) else {
+            return false;
+        }
     }
     return out_body.len == body_len;
 }
@@ -522,66 +331,7 @@ fn handle_generate_204_req(tr: net::Transport, head: const u8[:]) {
             extra.try_append(ch) &&
             extra.try_append("\r\n");
     }
-    send_simple_http_resp(tr, "204 No Content", "", extra[..], "");
-}
-
-fn handle_pkarr_route(
-    tr:     net::Transport,
-    method: const u8[:],
-    z32:    const u8[:],
-    body:   const u8[:],
-    store:  PkarrStore&,
-) {
-    let id, ok_id = ib::parse_z32(z32);
-    guard ok_id else {
-        send_simple_http_resp(tr, "400 Bad Request", "text/plain", "", "invalid endpoint id\n");
-        return;
-    }
-    if method == "PUT" {
-        let pkt, ok_pkt = il::pkarr_packet_from_relay_payload(id, body);
-        guard ok_pkt else {
-            send_simple_http_resp(tr, "400 Bad Request", "text/plain", "", "invalid pkarr body\n");
-            return;
-        }
-        guard upsert_pkarr_packet(store, id, pkt) else {
-            send_simple_http_resp(
-                tr, "503 Service Unavailable", "text/plain", "", "store full\n",
-            );
-            return;
-        }
-        send_simple_http_resp(tr, "204 No Content", "", "", "");
-        return;
-    }
-    if method == "GET" {
-        let idx = find_pkarr_idx(store, id);
-        guard idx >= 0 else {
-            send_simple_http_resp(tr, "404 Not Found", "text/plain", "", "not found\n");
-            return;
-        }
-        var payload: u8[..1072] = [];
-        guard il::pkarr_packet_to_relay_payload(store.entries[idx].pkt, payload) else {
-            send_simple_http_resp(
-                tr, "500 Internal Server Error", "text/plain", "", "encode error\n",
-            );
-            return;
-        }
-        send_simple_http_resp(
-            tr, "200 OK", "application/x-pkarr-signed-packet", "", payload[..],
-        );
-        return;
-    }
-    send_simple_http_resp(tr, "405 Method Not Allowed", "text/plain", "", "method not allowed\n");
-}
-
-fn handle_metrics_req(tr: net::Transport, metrics: const ir::RelayMetricsSnapshot&) {
-    var body: u8[..3072] = [];
-    guard ir::format_relay_prometheus_metrics(metrics, body) else {
-        send_simple_http_resp(
-            tr, "500 Internal Server Error", "text/plain", "", "metrics encode error\n",
-        );
-        return;
-    }
-    send_simple_http_resp(tr, "200 OK", "text/plain; version=0.0.4", "", body[..]);
+    il::send_simple_http_resp(tr, "204 No Content", "", extra[..], "");
 }
 
 fn dispatch_get_static(
@@ -595,42 +345,45 @@ fn dispatch_get_static(
         return true;
     }
     if path == "/ping" {
-        send_simple_http_resp(tr, "200 OK", "", "Access-Control-Allow-Origin: *\r\n", "");
+        il::send_simple_http_resp(tr, "200 OK", "", "Access-Control-Allow-Origin: *\r\n", "");
         return true;
     }
     if path == "/healthz" {
-        send_simple_http_resp(tr, "200 OK", "application/json", "", RELAYD_HEALTHZ_JSON);
+        il::send_simple_http_resp(tr, "200 OK", "application/json", "", RELAYD_HEALTHZ_JSON);
         return true;
     }
     if path == "/metrics" {
-        handle_metrics_req(tr, metrics);
+        var body: u8[..3072] = [];
+        let ok_m = ir::format_relay_prometheus_metrics(metrics, body);
+        il::handle_metrics_req(tr, ok_m, body[..]);
         return true;
     }
     if path == "/" || path == "/index.html" {
-        send_simple_http_resp(tr, "200 OK", "text/plain", "", "iroh-relayd\n");
+        il::send_simple_http_resp(tr, "200 OK", "text/plain", "", "iroh-relayd\n");
         return true;
     }
     return false;
 }
 
 fn dispatch_plain_http(
-    tr:      net::Transport,
-    method:  const u8[:],
-    path:    const u8[:],
-    head:    const u8[:],
-    body:    const u8[:],
-    store:   PkarrStore&,
-    metrics: const ir::RelayMetricsSnapshot&,
+    tr:         net::Transport,
+    method:     const u8[:],
+    path:       const u8[:],
+    head:       const u8[:],
+    body:       const u8[:],
+    store:      il::PkarrStore&,
+    pk_metrics: il::PkarrHttpMetrics&,
+    metrics:    const ir::RelayMetricsSnapshot&,
 ) {
     if method == "GET" && dispatch_get_static(tr, path, head, metrics) {
         return;
     }
     let z32, ok_pk = path.strip_prefix("/pkarr/");
     if ok_pk && z32.len > 0 {
-        handle_pkarr_route(tr, method, z32, body, store);
+        il::handle_pkarr_route(tr, method, z32, body, store, pk_metrics);
         return;
     }
-    send_simple_http_resp(tr, "404 Not Found", "text/plain", "", "not found\n");
+    il::send_simple_http_resp(tr, "404 Not Found", "text/plain", "", "not found\n");
 }
 
 fn sync_relayd_hub_metrics(
@@ -667,17 +420,18 @@ fn handle_plain_http_after_head(
     path:        const u8[:],
     head:        const u8[:],
     trail:       const u8[:],
-    pkarr_store: PkarrStore&,
+    pkarr_store: il::PkarrStore&,
+    pk_metrics:  il::PkarrHttpMetrics&,
     metrics:     ir::RelayMetricsSnapshot&,
     timeout_ms:  u32,
 ) {
     var body: u8[..2048] = [];
     if read_transport_http_body(tr, head, trail, body, timeout_ms) {
         dispatch_plain_http(
-            tr, method, path, head, body[..], pkarr_store, metrics,
+            tr, method, path, head, body[..], pkarr_store, pk_metrics, metrics,
         );
     } else {
-        send_simple_http_resp(tr, "400 Bad Request", "text/plain", "", "bad request\n");
+        il::send_simple_http_resp(tr, "400 Bad Request", "text/plain", "", "bad request\n");
     }
     tr.close();
 }
@@ -686,7 +440,8 @@ fn handle_accepted_transport(
     tr_in:       net::Transport,
     scfg:        const ir::RelayServerConfig&,
     hub:         ir::RelayServerHub&,
-    pkarr_store: PkarrStore&,
+    pkarr_store: il::PkarrStore&,
+    pk_metrics:  il::PkarrHttpMetrics&,
     metrics:     ir::RelayMetricsSnapshot&,
     timeout_ms:  u32,
 ) {
@@ -697,10 +452,11 @@ fn handle_accepted_transport(
         tr.close();
         return;
     }
-    var method: u8[..16]  = [];
-    var path:   u8[..256] = [];
-    guard parse_http_req_line(head[..], method, path) else {
-        send_simple_http_resp(tr, "400 Bad Request", "text/plain", "", "bad request\n");
+    var method: u8[..16]   = [];
+    var path:   u8[..256]  = [];
+    var query:  u8[..2048] = [];
+    guard il::parse_http_req_line(head[..], method, path, query) else {
+        il::send_simple_http_resp(tr, "400 Bad Request", "text/plain", "", "bad request\n");
         tr.close();
         return;
     }
@@ -712,7 +468,7 @@ fn handle_accepted_transport(
         return;
     }
     handle_plain_http_after_head(
-        tr, method[..], path[..], head[..], trail[..], pkarr_store, metrics, timeout_ms,
+        tr, method[..], path[..], head[..], trail[..], pkarr_store, pk_metrics, metrics, timeout_ms,
     );
 }
 
@@ -722,13 +478,16 @@ fn accept_relayd_conn(
     scfg:        const ir::RelayServerConfig&,
     tls_cfg:     const tls::ServerHandshakeConfig&,
     hub:         ir::RelayServerHub&,
-    pkarr_store: PkarrStore&,
+    pkarr_store: il::PkarrStore&,
+    pk_metrics:  il::PkarrHttpMetrics&,
     metrics:     ir::RelayMetricsSnapshot&,
     timeout_ms:  u32,
 ) {
     if !use_tls {
         let tr = net::Transport.Tcp { fd: fd };
-        handle_accepted_transport(tr, scfg, hub, pkarr_store, metrics, timeout_ms);
+        handle_accepted_transport(
+            tr, scfg, hub, pkarr_store, pk_metrics, metrics, timeout_ms,
+        );
         return;
     }
     let slot, ok_hs = tls::server_handshake(fd, tls_cfg);
@@ -742,7 +501,7 @@ fn accept_relayd_conn(
         record_seq_tx: 0,
         cipher_slot:   slot,
     };
-    handle_accepted_transport(tr, scfg, hub, pkarr_store, metrics, timeout_ms);
+    handle_accepted_transport(tr, scfg, hub, pkarr_store, pk_metrics, metrics, timeout_ms);
 }
 
 fn build_server_cfg(cfg: const RelaydConfig&, actual_port: u16) -> ir::RelayServerConfig {
@@ -790,7 +549,8 @@ struct RelaydState {
     metrics:     ir::RelayMetricsSnapshot = ir::RelayMetricsSnapshot { .. },
     req_cnt:     i64                      = 0,
     last_act_ns: u64                      = 0,
-    pkarr_store: PkarrStore               = PkarrStore { .. },
+    pk_metrics:  il::PkarrHttpMetrics     = il::PkarrHttpMetrics { .. },
+    pkarr_store: il::PkarrStore           = il::PkarrStore { .. },
 }
 
 fn relayd_step_once(
@@ -811,6 +571,7 @@ fn relayd_step_once(
             tls_cfg,
             hub,
             state.pkarr_store,
+            state.pk_metrics,
             state.metrics,
             cfg.http_timeout_ms,
         );
@@ -864,7 +625,14 @@ fn main() {
         exit(1);
     }
     var state = RelaydState { .. };
-    if !init_pkarr_store(cfg.pkarr_dir[..], state.pkarr_store) {
+    var loaded: i64 = 0;
+    if !il::init_pkarr_store(
+        cfg.pkarr_dir[..],
+        state.pkarr_store,
+        loaded,
+        il::PkarrStoreFormat.RelayPayload,
+        RELAYD_MAX_PKARR_RECORDS,
+    ) {
         write_stderr("iroh_relayd: failed to initialize --pkarr-dir\n");
         exit(1);
     }

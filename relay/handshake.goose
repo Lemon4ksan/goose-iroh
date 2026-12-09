@@ -53,7 +53,7 @@ fn decode_postcard_uvarint_cursor(wire: const u8[:], idx: i64&) -> u64, bool {
     var committed = false;
     defer if !committed { idx = saved; };
 
-    var val: u64 = 0;
+    var val = 0 as u64;
     for i in RELAY_POSTCARD_U64_MAX_LEN {
         guard idx >= 0 && idx < wire.len else { return 0, false; }
         let b = wire[idx];

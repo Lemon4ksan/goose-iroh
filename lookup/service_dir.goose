@@ -590,7 +590,7 @@ fn best_known_relay_rtt_ms(rep: const inr::NetReport&, info: const EndpointInfo&
 fn compute_effective_rtt(rec: const ServiceRecord&, rep: const inr::NetReport&) -> u32, bool {
     let pref_relay, has_pref = resolve_preferred_relay(rep);
     let home_match = has_pref && info_has_relay(rec.info, pref_relay);
-    var base_ms: u64 = AI_UNKNOWN_RTT_MS;
+    var base_ms = AI_UNKNOWN_RTT_MS as u64;
     if rec.has_observed_rtt {
         base_ms = rec.observed_rtt_ms;
     } else {

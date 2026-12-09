@@ -125,11 +125,14 @@ struct Endpoint {
 fn is_valid_alpn_wire(alpn_wire: const u8[:]) -> bool {
     guard alpn_wire.len <= 255 else { return false; }
     var cursor: i64 = 0;
-    while cursor < alpn_wire.len {
+    for _ in alpn_wire.len {
+        if cursor >= alpn_wire.len { break; }
         let llen = alpn_wire[cursor] as i64;
-        let start = core::add_sat_i64(cursor, 1);
-        let end = core::add_sat_i64(start, llen);
-        guard llen > 0 && llen <= 254 && end <= alpn_wire.len else { return false; }
+        guard llen > 0 && llen <= 254 && llen <= alpn_wire.len - cursor - 1 else {
+            return false;
+        }
+        let start = cursor + 1;
+        let end = start + llen;
         guard !core::contains_byte(alpn_wire[start..end], ',') else { return false; }
         cursor = end;
     }
@@ -577,6 +580,8 @@ fn step_ep_udp_tx(ep: Endpoint&, now_ns: u64) {
     var pkt:      u8[..1500] = [];
     var dst_ip:   u8[..64]   = [];
     var dst_port: u16        = 0;
+    var tx_errs:  i64        = 0;
+    defer if tx_errs > 0 { ep.tx_errors = core::add_sat_u64(ep.tx_errors, tx_errs as u64); };
 
     for _ in IROH_EP_UDP_BATCH_MAX {
         if !quic::quic_endpoint_poll_transmit(ep.quic, now_ns, pkt, dst_ip, dst_port) {
@@ -591,7 +596,7 @@ fn step_ep_udp_tx(ep: Endpoint&, now_ns: u64) {
             return;
         }
         if sent < 0 {
-            ep.tx_errors = core::add_sat_u64(ep.tx_errors, 1);
+            tx_errs += 1;
         }
     }
 }

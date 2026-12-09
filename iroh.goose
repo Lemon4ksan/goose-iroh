@@ -11,6 +11,7 @@ import wing from "github.com/Lemon4ksan/goose-wing@main";
 import base.endpoint_id;
 import lookup.attrs;
 import lookup.pkarr;
+import lookup.pkarr_http;
 import lookup.dns;
 import lookup.memory;
 import lookup.service_dir;

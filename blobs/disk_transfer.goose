@@ -152,20 +152,10 @@ struct DiskCollectionDownload {
     xfer:          DiskBlobTransfer    = DiskBlobTransfer { .. },
 }
 
-fn put_u64_be(b: core::ByteBuilder&, val: u64) {
-    core::put_u32(b, ((val >> 32) & 0xFFFFFFFF) as u32);
-    core::put_u32(b, (val & 0xFFFFFFFF) as u32);
-}
-
 fn read_u64_be(c: core::ByteCursor&) -> u64, bool {
-    let saved = c.buf;
-    let hi, ok_hi = core::read_u32(c);
-    let lo, ok_lo = core::read_u32(c);
-    guard ok_hi && ok_lo else {
-        c.buf = saved;
-        return 0, false;
-    }
-    return ((hi as u64) << 32) | lo, true;
+    let raw, ok = core::read_bytes(c, 8);
+    guard ok else { return 0, false; }
+    return core::read_be_u64(raw, 0), true;
 }
 
 // Encodes a `DiskBlobRequest` using `core::ByteBuilder` into `out`.
@@ -180,7 +170,7 @@ fn encode_disk_blob_req(req: const DiskBlobRequest&, out: u8[>..]&) -> bool {
         guard req.start_chunk < DISK_MAX_BLOB_CHUNKS else { return false; }
         core::put_u8(b, DISK_BLOB_REQ_CHUNK_PROOF);
         core::put_bytes(b, req.hash.bytes[..]);
-        put_u64_be(b, req.start_chunk);
+        core::append_u64_be(b.buf, req.start_chunk);
     } else if req.kind == DiskBlobReqKind.Range {
         guard req.start_chunk < DISK_MAX_BLOB_CHUNKS &&
             req.chunk_count <= DISK_MAX_BLOB_CHUNKS else {
@@ -188,8 +178,8 @@ fn encode_disk_blob_req(req: const DiskBlobRequest&, out: u8[>..]&) -> bool {
         }
         core::put_u8(b, DISK_BLOB_REQ_RANGE);
         core::put_bytes(b, req.hash.bytes[..]);
-        put_u64_be(b, req.start_chunk);
-        put_u64_be(b, req.chunk_count);
+        core::append_u64_be(b.buf, req.start_chunk);
+        core::append_u64_be(b.buf, req.chunk_count);
     } else {
         core::put_u8(b, DISK_BLOB_REQ_COLLECTION);
         core::put_bytes(b, req.hash.bytes[..]);
@@ -257,9 +247,9 @@ fn encode_disk_resp_header<B>(hdr: const DiskBlobRespWireHeader&, out: B&) -> bo
             hdr.chunk_count <= total_chunks - hdr.start_chunk else {
             return false;
         }
-        put_u64_be(b, hdr.total_bytes);
-        put_u64_be(b, hdr.start_chunk);
-        put_u64_be(b, hdr.chunk_count);
+        core::append_u64_be(b.buf, hdr.total_bytes);
+        core::append_u64_be(b.buf, hdr.start_chunk);
+        core::append_u64_be(b.buf, hdr.chunk_count);
     } else if hdr.status != DISK_BLOB_RESP_NOT_FOUND &&
         hdr.status != DISK_BLOB_RESP_BAD_REQUEST {
         return false;
@@ -320,7 +310,7 @@ fn encode_disk_chunk_frame<B>(
     defer if !committed { out.resize(mark); };
     var b = core::builder_init();
     guard core::start_u16_prefix(b) else { return false; }
-    put_u64_be(b, chunk_idx);
+    core::append_u64_be(b.buf, chunk_idx);
     core::put_u8(b, proof.nodes.len as u8);
     for i in proof.nodes.len {
         core::put_bytes(b, proof.nodes[i].left_cv[..]);
@@ -581,10 +571,12 @@ fn finish_disk_server_req(
     ep:       ie::Endpoint&,
     slot_idx: i64,
 ) {
-    let conn_id = srv.reqs[slot_idx].conn_id;
-    let stream_id = srv.reqs[slot_idx].stream_id;
-    let req, ok_req = decode_disk_blob_req(srv.reqs[slot_idx].buf[..]);
-    srv.reqs[slot_idx].active = false;
+    guard slot_idx >= 0 && slot_idx < srv.reqs.len else { return; }
+    let slot .= srv.reqs[slot_idx];
+    let conn_id = slot.conn_id;
+    let stream_id = slot.stream_id;
+    let req, ok_req = decode_disk_blob_req(slot.buf[..]);
+    slot.active = false;
     guard ok_req else {
         srv.rejected_reqs += 1;
         send_disk_error_status(ep, conn_id, stream_id, DISK_BLOB_RESP_BAD_REQUEST);
@@ -626,20 +618,21 @@ fn disk_blob_server_on_event(
     }
     guard ev.kind == ie::IrohEndpointEventKind.StreamReadable else { return; }
     let s_idx = alloc_disk_req_slot(srv, ev.conn_id, ev.stream_id);
-    guard s_idx >= 0 else {
+    guard s_idx >= 0 && s_idx < srv.reqs.len else {
         srv.rejected_reqs += 1;
         send_disk_error_status(ep, ev.conn_id, ev.stream_id, DISK_BLOB_RESP_BAD_REQUEST);
         return;
     }
+    let slot .= srv.reqs[s_idx];
     var tmp: u8[>..] = [];
     var fin = false;
     let n = ie::endpoint_stream_read(ep, ev.conn_id, ev.stream_id, tmp, fin);
     if n < 0 {
-        srv.reqs[s_idx].active = false;
+        slot.active = false;
         return;
     }
-    if n > 0 && !srv.reqs[s_idx].buf.try_append(tmp[..n]) {
-        srv.reqs[s_idx].active = false;
+    if n > 0 && (n > tmp.len || !slot.buf.try_append(tmp[..n])) {
+        slot.active = false;
         srv.rejected_reqs += 1;
         send_disk_error_status(ep, ev.conn_id, ev.stream_id, DISK_BLOB_RESP_BAD_REQUEST);
         return;
@@ -808,6 +801,7 @@ fn validate_client_resp_header(
 }
 
 fn drain_one_disk_frame(cli: DiskBlobTransfer&, out_frame: DiskChunkFrame&) -> i64 {
+    guard cli.rx_off >= 0 && cli.rx_off <= cli.rx_buf.len else { return DISK_DRAIN_ERROR; }
     let rem = cli.rx_buf[cli.rx_off..];
     if !cli.got_header {
         if rem.len == 0 { return DISK_DRAIN_NEED_MORE; }
@@ -829,6 +823,7 @@ fn drain_one_disk_frame(cli: DiskBlobTransfer&, out_frame: DiskChunkFrame&) -> i
     let wire_len, ok_len = peek_disk_chunk_frame_len(rem);
     guard ok_len else { return DISK_DRAIN_ERROR; }
     if wire_len == 0 { return DISK_DRAIN_NEED_MORE; }
+    guard wire_len > 0 && wire_len <= rem.len else { return DISK_DRAIN_ERROR; }
     guard decode_disk_chunk_frame(rem[..wire_len], cli.hdr.total_bytes, out_frame) else {
         return DISK_DRAIN_ERROR;
     }
@@ -1061,7 +1056,7 @@ fn advance_collection_download(
     ep:    ie::Endpoint&,
 ) -> bool {
     let n_entries = dl.col.entries.len;
-    while dl.next_entry < n_entries {
+    while dl.next_entry >= 0 && dl.next_entry < n_entries {
         let entry .= dl.col.entries[dl.next_entry];
         if has_verified_blob_with_size(store, entry.hash, entry.size_bytes) {
             dl.next_entry += 1;

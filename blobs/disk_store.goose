@@ -216,7 +216,7 @@ fn disk_store_join_child(base: const u8[:], child: const u8[:], out: u8[..384]&)
     var committed = false;
     defer if !committed { out.resize(mark); };
     guard base.len > 0 && out.try_append(base) else { return false; }
-    if out[out.len - 1] != '/' {
+    if base[base.len - 1] != '/' {
         guard out.try_push('/') else { return false; }
     }
     guard out.try_append(child) else { return false; }
@@ -279,7 +279,7 @@ fn disk_store_stage_path(
     var committed = false;
     defer if !committed { out.resize(mark); };
     guard out.try_append(store.root[..]) else { return false; }
-    if out[out.len - 1] != '/' {
+    if store.root[store.root.len - 1] != '/' {
         guard out.try_push('/') else { return false; }
     }
     guard out.try_append(".stage_") else { return false; }
@@ -315,18 +315,21 @@ fn bao_builder_push_chunk(
     }
     let cv = bao_hash_chunk(b.total_chunks, chunk_data, false);
     while b.stack_len >= 2 {
+        guard b.stack_len <= b.stack.len else { return false; }
         let top = b.stack_len - 1;
         let prev = b.stack_len - 2;
-        if b.stack[top].chunk_count != b.stack[prev].chunk_count { break; }
-        let left_cv = b.stack[prev].cv;
-        let right_cv = b.stack[top].cv;
+        let top_slot .= b.stack[top];
+        let prev_slot .= b.stack[prev];
+        if top_slot.chunk_count != prev_slot.chunk_count { break; }
+        let left_cv = prev_slot.cv;
+        let right_cv = top_slot.cv;
         guard out_pairs.try_append(left_cv[..]) else { return false; }
         guard out_pairs.try_append(right_cv[..]) else { return false; }
-        b.stack[prev].cv = bao_hash_parent(left_cv, right_cv, false);
-        b.stack[prev].chunk_count = b.stack[prev].chunk_count * 2;
+        prev_slot.cv = bao_hash_parent(left_cv, right_cv, false);
+        prev_slot.chunk_count = prev_slot.chunk_count * 2;
         b.stack_len = b.stack_len - 1;
     }
-    guard b.stack_len < BAO_MAX_TREE_DEPTH else { return false; }
+    guard b.stack_len >= 0 && b.stack_len < BAO_MAX_TREE_DEPTH else { return false; }
     b.stack[b.stack_len] = BaoStackItem { cv: cv, chunk_count: 1 };
     b.stack_len = b.stack_len + 1;
     b.total_chunks = b.total_chunks + 1;
@@ -343,10 +346,13 @@ fn bao_builder_finish(b: BaoStreamBuilder&, out_pairs: u8[>..]&) -> BlobHash, bo
         return BlobHash { bytes: b.single_chunk_root }, true;
     }
     while b.stack_len >= 2 {
+        guard b.stack_len <= b.stack.len else { return BlobHash { .. }, false; }
         let top = b.stack_len - 1;
         let prev = b.stack_len - 2;
-        let left_cv = b.stack[prev].cv;
-        let right_cv = b.stack[top].cv;
+        let top_slot .= b.stack[top];
+        let prev_slot .= b.stack[prev];
+        let left_cv = prev_slot.cv;
+        let right_cv = top_slot.cv;
         guard out_pairs.try_append(left_cv[..]) else { return BlobHash { .. }, false; }
         guard out_pairs.try_append(right_cv[..]) else { return BlobHash { .. }, false; }
         let is_root = b.stack_len == 2;
@@ -355,8 +361,8 @@ fn bao_builder_finish(b: BaoStreamBuilder&, out_pairs: u8[>..]&) -> BlobHash, bo
             b.stack_len = 0;
             return BlobHash { bytes: merged }, true;
         }
-        b.stack[prev].cv = merged;
-        b.stack[prev].chunk_count = b.stack[prev].chunk_count + b.stack[top].chunk_count;
+        prev_slot.cv = merged;
+        prev_slot.chunk_count = prev_slot.chunk_count + top_slot.chunk_count;
         b.stack_len = b.stack_len - 1;
     }
     return BlobHash { .. }, false;
@@ -661,6 +667,7 @@ fn disk_chunk_expected_len(total_bytes: u64, chunk_idx: u64) -> i64 {
 }
 
 fn copy_32_bytes(src: const u8[:], dst: u8[32]&) {
+    guard src.len >= BLOB_HASH_LEN else { return; }
     for i in BLOB_HASH_LEN {
         dst[i] = src[i];
     }
@@ -770,8 +777,8 @@ fn disk_verify_chunk_with_proof(
     var is_root = true;
     var depth: i64 = 0;
     while count > 1 {
-        guard depth < proof.nodes.len else { return false; }
-        let node = proof.nodes[depth];
+        guard depth >= 0 && depth < proof.nodes.len else { return false; }
+        let node .= proof.nodes[depth];
         let parent_cv = bao_hash_parent(node.left_cv, node.right_cv, is_root);
         guard core::ct_eq_bytes(parent_cv[..], expected[..]) else { return false; }
         let left_count = bao_largest_pow2_lt(count as u64) as i64;
