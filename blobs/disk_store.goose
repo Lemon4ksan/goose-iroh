@@ -134,18 +134,36 @@ fn is_safe_rel_segment(seg: const u8[:]) -> bool {
     return !(seg.len == 1 && seg[0] == '.');
 }
 
-fn validate_root_segments(root: const u8[:], start: i64, allow_bslash: bool) -> bool {
-    var seg_start = start;
-    for i in start..root.len {
-        let ch = root[i];
-        if is_forbidden_path_char(ch) { return false; }
-        if !allow_bslash && ch == '\\' { return false; }
-        if !is_path_sep(ch) { continue; }
-        if i == seg_start && i > start { return false; }
-        if is_dotdot_segment(root[seg_start..i]) { return false; }
-        seg_start = i + 1;
+fn step_root_segment_byte(
+    ch:           u8,
+    idx:          i64,
+    allow_bslash: bool,
+    seg_len:      i64&,
+    dots:         i64&,
+) -> bool {
+    if is_forbidden_path_char(ch) { return false; }
+    if !allow_bslash && ch == '\\' { return false; }
+    if !is_path_sep(ch) {
+        seg_len += 1;
+        if ch == '.' { dots += 1; }
+        return true;
     }
-    return !is_dotdot_segment(root[seg_start..]);
+    if seg_len == 0 && idx > 0 { return false; }
+    if seg_len == 2 && dots == 2 { return false; }
+    seg_len = 0;
+    dots = 0;
+    return true;
+}
+
+fn validate_root_segments(root: const u8[:], start: i64, allow_bslash: bool) -> bool {
+    guard start >= 0 && start <= root.len else { return false; }
+    let tail = root[start..];
+    var seg_len: i64 = 0;
+    var dots:    i64 = 0;
+    for ch, idx in tail {
+        guard step_root_segment_byte(ch, idx, allow_bslash, seg_len, dots) else { return false; }
+    }
+    return !(seg_len == 2 && dots == 2);
 }
 
 // Validates a `DiskBlobStore` root path, allowing an optional clean drive prefix (`C:/` or `C:\`)
@@ -174,15 +192,16 @@ fn validate_disk_root(root: const u8[:]) -> bool {
 fn validate_safe_rel_name(name: const u8[:]) -> bool {
     guard name.len > 0 && name.len <= MAX_COLLECTION_NAME_LEN else { return false; }
     if name[0] == '/' || name[name.len - 1] == '/' { return false; }
-    var seg_start: i64 = 0;
-    for i in name.len {
-        let ch = name[i];
+    for ch in name {
         if is_forbidden_path_char(ch) || ch == '\\' { return false; }
-        if ch != '/' { continue; }
-        guard is_safe_rel_segment(name[seg_start..i]) else { return false; }
-        seg_start = i + 1;
     }
-    return is_safe_rel_segment(name[seg_start..]);
+    var tok = core::make_byte_tokenizer(name, '/');
+    while true {
+        let seg, ok = core::token_next(tok);
+        if !ok { break; }
+        guard is_safe_rel_segment(seg) else { return false; }
+    }
+    return true;
 }
 
 // Initializes a path-safe `DiskBlobStore` rooted at `root` and creates the root directory.
@@ -216,7 +235,7 @@ fn disk_store_join_child(base: const u8[:], child: const u8[:], out: u8[..384]&)
     var committed = false;
     defer if !committed { out.resize(mark); };
     guard base.len > 0 && out.try_append(base) else { return false; }
-    if base[base.len - 1] != '/' {
+    if !core::ends_with(base, "/") {
         guard out.try_push('/') else { return false; }
     }
     guard out.try_append(child) else { return false; }
@@ -275,32 +294,59 @@ fn disk_store_stage_path(
     out:   u8[..384]&,
 ) -> bool {
     guard store.root.len > 0 && store.root.len <= MAX_DISK_ROOT else { return false; }
-    let mark = out.len;
-    var committed = false;
-    defer if !committed { out.resize(mark); };
-    guard out.try_append(store.root[..]) else { return false; }
-    if store.root[store.root.len - 1] != '/' {
-        guard out.try_push('/') else { return false; }
-    }
-    guard out.try_append(".stage_") else { return false; }
+    var child: u8[..64] = [];
+    guard child.try_append(".stage_") else { return false; }
     var seq_bytes: u8[8] = [0; 8];
-    core::write_le_u64_at(seq_bytes[..], 0, seq);
-    for shift in 8 {
-        var byte_hex: u8[..4] = [];
-        core::format_u8_hex(seq_bytes[7 - shift], byte_hex, false);
-        guard out.try_append(byte_hex[..]) else { return false; }
+    core::write_be_u64_at(seq_bytes[..], 0, seq);
+    for b in seq_bytes {
+        core::format_u8_hex(b, child, false);
     }
-    guard out.try_append(ext) else { return false; }
-    committed = true;
-    return true;
+    guard child.try_append(ext) else { return false; }
+    return disk_store_join_child(store.root[..], child[..], out);
 }
 
 fn disk_store_has_blob(store: const DiskBlobStore&, hash: const BlobHash&) -> bool {
     var blob_path: u8[..384] = [];
     var obao_path: u8[..384] = [];
-    guard disk_store_entry_path(store, hash, ".blob", blob_path) else { return false; }
-    guard disk_store_entry_path(store, hash, ".obao", obao_path) else { return false; }
-    return file_exists(blob_path[..]) && file_exists(obao_path[..]);
+    return disk_store_entry_path(store, hash, ".blob", blob_path) &&
+        disk_store_entry_path(store, hash, ".obao", obao_path) &&
+        file_exists(blob_path[..]) && file_exists(obao_path[..]);
+}
+
+fn bao_merge_stack_top(
+    b:         BaoStreamBuilder&,
+    is_root:   bool,
+    out_pairs: u8[>..]&,
+) -> u8[32], bool {
+    let slen = b.stack_len;
+    guard slen >= 2 && slen <= b.stack.len else { return [0; 32], false; }
+    let top_slot .= b.stack[slen - 1];
+    let prev_slot .= b.stack[slen - 2];
+    let left_cv = prev_slot.cv;
+    let right_cv = top_slot.cv;
+    guard out_pairs.try_append(left_cv[..]) && out_pairs.try_append(right_cv[..]) else {
+        return [0; 32], false;
+    }
+    let merged = bao_hash_parent(left_cv, right_cv, is_root);
+    if is_root {
+        b.stack_len = 0;
+        return merged, true;
+    }
+    prev_slot.cv = merged;
+    prev_slot.chunk_count = prev_slot.chunk_count + top_slot.chunk_count;
+    b.stack_len = slen - 1;
+    return merged, true;
+}
+
+fn bao_collapse_stack_pairs(b: BaoStreamBuilder&, out_pairs: u8[>..]&) -> bool {
+    while b.stack_len >= 2 {
+        let slen = b.stack_len;
+        guard slen >= 2 && slen <= b.stack.len else { return false; }
+        if b.stack[slen - 1].chunk_count != b.stack[slen - 2].chunk_count { break; }
+        let _, ok_m = bao_merge_stack_top(b, false, out_pairs);
+        guard ok_m else { return false; }
+    }
+    return true;
 }
 
 fn bao_builder_push_chunk(
@@ -308,30 +354,18 @@ fn bao_builder_push_chunk(
     chunk_data: const u8[:],
     out_pairs:  u8[>..]&,
 ) -> bool {
-    guard chunk_data.len <= BAO_CHUNK_LEN else { return false; }
-    guard b.total_chunks < DISK_MAX_BLOB_CHUNKS else { return false; }
+    guard chunk_data.len <= BAO_CHUNK_LEN && b.total_chunks < DISK_MAX_BLOB_CHUNKS else {
+        return false;
+    }
     if b.total_chunks == 0 {
         b.single_chunk_root = bao_hash_chunk(0, chunk_data, true);
     }
     let cv = bao_hash_chunk(b.total_chunks, chunk_data, false);
-    while b.stack_len >= 2 {
-        guard b.stack_len <= b.stack.len else { return false; }
-        let top = b.stack_len - 1;
-        let prev = b.stack_len - 2;
-        let top_slot .= b.stack[top];
-        let prev_slot .= b.stack[prev];
-        if top_slot.chunk_count != prev_slot.chunk_count { break; }
-        let left_cv = prev_slot.cv;
-        let right_cv = top_slot.cv;
-        guard out_pairs.try_append(left_cv[..]) else { return false; }
-        guard out_pairs.try_append(right_cv[..]) else { return false; }
-        prev_slot.cv = bao_hash_parent(left_cv, right_cv, false);
-        prev_slot.chunk_count = prev_slot.chunk_count * 2;
-        b.stack_len = b.stack_len - 1;
-    }
-    guard b.stack_len >= 0 && b.stack_len < BAO_MAX_TREE_DEPTH else { return false; }
-    b.stack[b.stack_len] = BaoStackItem { cv: cv, chunk_count: 1 };
-    b.stack_len = b.stack_len + 1;
+    guard bao_collapse_stack_pairs(b, out_pairs) else { return false; }
+    let push_idx = b.stack_len;
+    guard push_idx >= 0 && push_idx < BAO_MAX_TREE_DEPTH else { return false; }
+    b.stack[push_idx] = BaoStackItem { cv: cv, chunk_count: 1 };
+    b.stack_len = push_idx + 1;
     b.total_chunks = b.total_chunks + 1;
     b.total_bytes = b.total_bytes + (chunk_data.len as u64);
     return true;
@@ -339,31 +373,16 @@ fn bao_builder_push_chunk(
 
 fn bao_builder_finish(b: BaoStreamBuilder&, out_pairs: u8[>..]&) -> BlobHash, bool {
     if b.total_chunks == 0 {
-        let empty_root = bao_hash_chunk(0, "", true);
-        return BlobHash { bytes: empty_root }, true;
+        return BlobHash { bytes: bao_hash_chunk(0, "", true) }, true;
     }
     if b.total_chunks == 1 {
         return BlobHash { bytes: b.single_chunk_root }, true;
     }
     while b.stack_len >= 2 {
-        guard b.stack_len <= b.stack.len else { return BlobHash { .. }, false; }
-        let top = b.stack_len - 1;
-        let prev = b.stack_len - 2;
-        let top_slot .= b.stack[top];
-        let prev_slot .= b.stack[prev];
-        let left_cv = prev_slot.cv;
-        let right_cv = top_slot.cv;
-        guard out_pairs.try_append(left_cv[..]) else { return BlobHash { .. }, false; }
-        guard out_pairs.try_append(right_cv[..]) else { return BlobHash { .. }, false; }
         let is_root = b.stack_len == 2;
-        let merged = bao_hash_parent(left_cv, right_cv, is_root);
-        if is_root {
-            b.stack_len = 0;
-            return BlobHash { bytes: merged }, true;
-        }
-        prev_slot.cv = merged;
-        prev_slot.chunk_count = prev_slot.chunk_count + top_slot.chunk_count;
-        b.stack_len = b.stack_len - 1;
+        let merged, ok_m = bao_merge_stack_top(b, is_root, out_pairs);
+        guard ok_m else { return BlobHash { .. }, false; }
+        if is_root { return BlobHash { bytes: merged }, true; }
     }
     return BlobHash { .. }, false;
 }
@@ -377,8 +396,10 @@ fn bao_feed_stream_slice(
     var pos: i64 = 0;
     if carry.len > 0 {
         let need = BAO_CHUNK_LEN - carry.len;
-        let take = if data.len < need { data.len } else { need };
-        guard carry.try_append(data[0..take]) else { return false; }
+        guard need > 0 else { return false; }
+        let take = min(data.len, need);
+        guard take >= 0 && take <= data.len else { return false; }
+        guard carry.try_append(data[..take]) else { return false; }
         pos = take;
         if carry.len == BAO_CHUNK_LEN {
             guard bao_builder_push_chunk(b, carry[..], out_pairs) else { return false; }
@@ -559,13 +580,14 @@ fn disk_finalize_staged_blob(
     var shard_dir:  u8[..384] = [];
     var blob_final: u8[..384] = [];
     var obao_final: u8[..384] = [];
-    guard disk_store_shard_dir(store, hash, shard_dir) else { return false; }
-    guard make_dir(shard_dir[..]) else { return false; }
-    guard disk_store_entry_path(store, hash, ".blob", blob_final) else { return false; }
-    guard disk_store_entry_path(store, hash, ".obao", obao_final) else { return false; }
-    guard rename_file(blob_part, blob_final[..]) else { return false; }
-    guard rename_file(obao_part, obao_final[..]) else { return false; }
-    return true;
+    guard disk_store_shard_dir(store, hash, shard_dir) && make_dir(shard_dir[..]) else {
+        return false;
+    }
+    guard disk_store_entry_path(store, hash, ".blob", blob_final) &&
+        disk_store_entry_path(store, hash, ".obao", obao_final) else {
+        return false;
+    }
+    return rename_file(blob_part, blob_final[..]) && rename_file(obao_part, obao_final[..]);
 }
 
 fn alloc_stage_triple(
@@ -576,11 +598,27 @@ fn alloc_stage_triple(
 ) -> bool {
     store.staging_seq = store.staging_seq + 1;
     let seq = store.staging_seq;
-    guard disk_store_stage_path(store, seq, ".blob.part", blob_part) else { return false; }
-    guard disk_store_stage_path(store, seq, ".obao.body.part", obao_body_part) else {
+    return disk_store_stage_path(store, seq, ".blob.part", blob_part) &&
+        disk_store_stage_path(store, seq, ".obao.body.part", obao_body_part) &&
+        disk_store_stage_path(store, seq, ".obao.part", obao_part);
+}
+
+fn disk_commit_staged_parts(
+    store:          const DiskBlobStore&,
+    hash:           const BlobHash&,
+    total_bytes:    u64,
+    blob_part:      const u8[:],
+    obao_body_part: const u8[:],
+    obao_part:      const u8[:],
+) -> bool {
+    guard disk_build_obao_with_header(obao_body_part, total_bytes, obao_part) else {
         return false;
     }
-    return disk_store_stage_path(store, seq, ".obao.part", obao_part);
+    delete_file(obao_body_part);
+    guard disk_verify_staged_parts(blob_part, obao_part, hash, total_bytes) else {
+        return false;
+    }
+    return disk_finalize_staged_blob(store, hash, blob_part, obao_part);
 }
 
 // Streams an arbitrary-size file into `store` using bounded 64 KiB buffers, builds and verifies
@@ -605,17 +643,10 @@ fn disk_store_put_from_file(
     let hash, total_bytes, ok_p1 = disk_stream_pass1_to_parts(
         src_path, blob_part[..], obao_body_part[..],
     );
-    guard ok_p1 else {
-        return BlobHash { .. }, 0, false;
-    }
-    guard disk_build_obao_with_header(obao_body_part[..], total_bytes, obao_part[..]) else {
-        return BlobHash { .. }, 0, false;
-    }
-    delete_file(obao_body_part[..]);
-    guard disk_verify_staged_parts(blob_part[..], obao_part[..], hash, total_bytes) else {
-        return BlobHash { .. }, 0, false;
-    }
-    guard disk_finalize_staged_blob(store, hash, blob_part[..], obao_part[..]) else {
+    guard ok_p1 else { return BlobHash { .. }, 0, false; }
+    guard disk_commit_staged_parts(
+        store, hash, total_bytes, blob_part[..], obao_body_part[..], obao_part[..],
+    ) else {
         return BlobHash { .. }, 0, false;
     }
     committed = true;
@@ -634,8 +665,9 @@ fn disk_store_put_bytes(store: DiskBlobStore&, data: const u8[:]) -> BlobHash, b
     defer if !committed {
         disk_cleanup_stage_files(blob_part[..], obao_body_part[..], obao_part[..]);
     };
-    guard write_file(blob_part[..], data) else { return BlobHash { .. }, false; }
-    guard write_file(obao_body_part[..], "") else { return BlobHash { .. }, false; }
+    guard write_file(blob_part[..], data) && write_file(obao_body_part[..], "") else {
+        return BlobHash { .. }, false;
+    }
     var b = BaoStreamBuilder { .. };
     var carry:     u8[..1024] = [];
     var pairs_buf: u8[>..]    = [];
@@ -645,14 +677,9 @@ fn disk_store_put_bytes(store: DiskBlobStore&, data: const u8[:]) -> BlobHash, b
     guard ok_fin && append_pairs_if_nonempty(obao_body_part[..], pairs_buf[..]) else {
         return BlobHash { .. }, false;
     }
-    guard disk_build_obao_with_header(obao_body_part[..], b.total_bytes, obao_part[..]) else {
-        return BlobHash { .. }, false;
-    }
-    delete_file(obao_body_part[..]);
-    guard disk_verify_staged_parts(blob_part[..], obao_part[..], hash, b.total_bytes) else {
-        return BlobHash { .. }, false;
-    }
-    guard disk_finalize_staged_blob(store, hash, blob_part[..], obao_part[..]) else {
+    guard disk_commit_staged_parts(
+        store, hash, b.total_bytes, blob_part[..], obao_body_part[..], obao_part[..],
+    ) else {
         return BlobHash { .. }, false;
     }
     committed = true;
@@ -893,9 +920,7 @@ fn disk_stage_append_verified_chunk(
     var pairs_buf: u8[>..] = [];
     guard bao_builder_push_chunk(staging.bao, chunk_data, pairs_buf) else { return false; }
     guard append_file(staging.blob_part[..], chunk_data) else { return false; }
-    if pairs_buf.len > 0 {
-        guard append_file(staging.obao_body_part[..], pairs_buf[..]) else { return false; }
-    }
+    guard append_pairs_if_nonempty(staging.obao_body_part[..], pairs_buf[..]) else { return false; }
     staging.bytes_written = staging.bytes_written + chunk_u64;
     staging.next_chunk = staging.next_chunk + 1;
     return true;
@@ -903,38 +928,30 @@ fn disk_stage_append_verified_chunk(
 
 // Finalizes staged `.part` files only after the computed root hash matches `staging.expected_hash`.
 fn disk_stage_finalize(store: const DiskBlobStore&, staging: DiskBlobStaging&) -> bool {
-    guard staging.active && staging.bytes_written == staging.expected_bytes else { return false; }
-    guard staging.next_chunk == bao_num_chunks(staging.expected_bytes) else { return false; }
+    guard staging.active else { return false; }
     var committed = false;
     defer if !committed { disk_stage_abort(staging); };
+    guard staging.bytes_written == staging.expected_bytes &&
+        staging.next_chunk == bao_num_chunks(staging.expected_bytes) else {
+        return false;
+    }
     var pairs_buf: u8[>..] = [];
     let computed_root, ok_fin = bao_builder_finish(staging.bao, pairs_buf);
     guard ok_fin else { return false; }
-    if pairs_buf.len > 0 {
-        guard append_file(staging.obao_body_part[..], pairs_buf[..]) else { return false; }
-    }
+    guard append_pairs_if_nonempty(staging.obao_body_part[..], pairs_buf[..]) else { return false; }
     guard core::ct_eq_bytes(computed_root.bytes[..], staging.expected_hash.bytes[..]) else {
         return false;
     }
-    guard disk_build_obao_with_header(
-        staging.obao_body_part[..], staging.expected_bytes, staging.obao_part[..],
-    ) else {
-        return false;
-    }
-    delete_file(staging.obao_body_part[..]);
-    guard disk_verify_staged_parts(
-        staging.blob_part[..], staging.obao_part[..], staging.expected_hash, staging.expected_bytes,
-    ) else {
-        return false;
-    }
-    guard disk_finalize_staged_blob(
-        store, staging.expected_hash, staging.blob_part[..], staging.obao_part[..],
-    ) else {
-        return false;
-    }
-    staging.active = false;
-    committed = true;
-    return true;
+    committed = disk_commit_staged_parts(
+        store,
+        staging.expected_hash,
+        staging.expected_bytes,
+        staging.blob_part[..],
+        staging.obao_body_part[..],
+        staging.obao_part[..],
+    );
+    if committed { staging.active = false; }
+    return committed;
 }
 
 // Appends a validated, unique named entry to a `BlobCollection` (`MAX_COLLECTION_ENTRIES = 64`).
@@ -946,8 +963,8 @@ fn collection_add_entry(
 ) -> bool {
     guard validate_safe_rel_name(name) else { return false; }
     guard bao_num_chunks(size_bytes) <= DISK_MAX_BLOB_CHUNKS else { return false; }
-    for i in col.entries.len {
-        if col.entries[i].name[..] == name { return false; }
+    for &entry in col.entries {
+        if entry.name[..] == name { return false; }
     }
     var entry = BlobCollectionEntry { hash: hash, size_bytes: size_bytes, .. };
     guard entry.name.try_append(name) else { return false; }
@@ -964,8 +981,7 @@ fn collection_serialize(col: const BlobCollection&, out: u8[>..]&) -> bool {
     core::put_u32(b, COLLECTION_WIRE_MAGIC);
     core::put_u8(b, COLLECTION_WIRE_VERSION);
     core::put_u16(b, col.entries.len as u16);
-    for i in col.entries.len {
-        let entry = col.entries[i];
+    for &entry in col.entries {
         guard validate_safe_rel_name(entry.name[..]) else { return false; }
         core::put_u16(b, entry.name.len as u16);
         core::put_bytes(b, entry.name[..]);
@@ -1093,8 +1109,7 @@ fn disk_store_tag_path(
     let mark = out.len;
     var committed = false;
     defer if !committed { out.resize(mark); };
-    guard disk_store_tags_dir(store, out) else { return false; }
-    guard out.try_push('/') else { return false; }
+    guard disk_store_tags_dir(store, out) && out.try_push('/') else { return false; }
     guard out.try_append(tag) && out.try_append(".pin") else { return false; }
     committed = true;
     return true;
@@ -1111,8 +1126,7 @@ fn encode_disk_pin_bytes(
     var b = core::builder_init();
     core::put_u32(b, TAG_PIN_WIRE_MAGIC);
     core::put_u8(b, TAG_PIN_WIRE_VERSION);
-    let fmt_byte: u8 = if format == BlobFormat.HashSeq { 1 } else { 0 };
-    core::put_u8(b, fmt_byte);
+    core::put_u8(b, if format == BlobFormat.HashSeq { 1 } else { 0 });
     core::put_bytes(b, hash.bytes[..]);
     guard b.buf.len == TAG_PIN_WIRE_LEN && out.try_append(b.buf[..]) else { return false; }
     committed = true;
@@ -1133,16 +1147,11 @@ fn parse_disk_pin_bytes(wire: const u8[:], tag: const u8[:]) -> DiskBlobTag, boo
     let fmt_b, ok_f = core::read_u8(c);
     let hbytes, ok_h = core::read_bytes(c, BLOB_HASH_LEN);
     guard ok_m && ok_v && ok_f && ok_h else { return DiskBlobTag { .. }, false; }
-    guard magic == TAG_PIN_WIRE_MAGIC && ver == TAG_PIN_WIRE_VERSION else {
+    guard magic == TAG_PIN_WIRE_MAGIC && ver == TAG_PIN_WIRE_VERSION && fmt_b <= 1 &&
+        core::cursor_len(c) == 0 else {
         return DiskBlobTag { .. }, false;
     }
-    var fmt = BlobFormat.Raw;
-    if fmt_b == 1 {
-        fmt = BlobFormat.HashSeq;
-    } else if fmt_b != 0 {
-        return DiskBlobTag { .. }, false;
-    }
-    guard core::cursor_len(c) == 0 else { return DiskBlobTag { .. }, false; }
+    let fmt = if fmt_b == 1 { BlobFormat.HashSeq } else { BlobFormat.Raw };
     var out = DiskBlobTag { format: fmt, .. };
     guard out.name.try_set(tag) else { return DiskBlobTag { .. }, false; }
     copy_32_bytes(hbytes, out.hash.bytes);
@@ -1163,13 +1172,12 @@ fn disk_store_pin_tag(
         guard ok_col else { return false; }
     }
     var tags_dir: u8[..384] = [];
-    guard disk_store_tags_dir(store, tags_dir) && make_dir(tags_dir[..]) else {
+    var pin_path: u8[..384] = [];
+    var wire:     u8[..64]  = [];
+    guard disk_store_tags_dir(store, tags_dir) && make_dir(tags_dir[..]) &&
+        disk_store_tag_path(store, tag, pin_path) && encode_disk_pin_bytes(hash, format, wire) else {
         return false;
     }
-    var pin_path: u8[..384] = [];
-    guard disk_store_tag_path(store, tag, pin_path) else { return false; }
-    var wire: u8[..64] = [];
-    guard encode_disk_pin_bytes(hash, format, wire) else { return false; }
     return write_file_atomic(pin_path[..], wire[..]);
 }
 
@@ -1340,24 +1348,20 @@ fn gc_process_shard_hash(
         stats.retained_pinned_count = stats.retained_pinned_count + 1;
         return true;
     }
-    var blob_path: u8[..384] = [];
-    var obao_path: u8[..384] = [];
-    guard disk_store_join_child(shard_path, hex_stem, blob_path) &&
-        blob_path.try_append(".blob") else {
-        return false;
-    }
-    guard disk_store_join_child(shard_path, hex_stem, obao_path) &&
-        obao_path.try_append(".obao") else {
-        return false;
-    }
+    var path: u8[..384] = [];
+    guard disk_store_join_child(shard_path, hex_stem, path) else { return false; }
+    let base_len = path.len;
     var reclaimed = stats.reclaimed_bytes;
     var removed_any = false;
-    if file_exists(blob_path[..]) {
-        guard gc_remove_file_counted(blob_path[..], dry_run, reclaimed) else { return false; }
+    guard path.try_append(".blob") else { return false; }
+    if file_exists(path[..]) {
+        guard gc_remove_file_counted(path[..], dry_run, reclaimed) else { return false; }
         removed_any = true;
     }
-    if file_exists(obao_path[..]) {
-        guard gc_remove_file_counted(obao_path[..], dry_run, reclaimed) else { return false; }
+    path.resize(base_len);
+    guard path.try_append(".obao") else { return false; }
+    if file_exists(path[..]) {
+        guard gc_remove_file_counted(path[..], dry_run, reclaimed) else { return false; }
         removed_any = true;
     }
     if removed_any {

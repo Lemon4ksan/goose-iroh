@@ -256,6 +256,46 @@ fn test_wire_codecs() {
     assert(iblob::decode_disk_chunk_frame(fwire[..], 2048, df));
     assert(df.chunk_idx == 1 && df.data[..] == "chunk-payload-ok" && df.proof.nodes.len == 1);
     assert(!iblob::decode_disk_chunk_frame(fwire[..fwire.len - 3], 2048, df));
+
+    // Additional wire codec rejection & roundtrip branches.
+    let bad_req_oob = iblob::DiskBlobRequest {
+        kind: iblob::DiskBlobReqKind.ChunkProof, hash: h, start_chunk: iblob::DISK_MAX_BLOB_CHUNKS, ..
+    };
+    var dummy_w: u8[>..] = [];
+    assert(!iblob::encode_disk_blob_req(bad_req_oob, dummy_w));
+    let r_eof = iblob::DiskBlobRequest { kind: iblob::DiskBlobReqKind.Range, hash: h, .. };
+    assert(iblob::encode_disk_blob_req(r_eof, dummy_w));
+    let dec_eof, ok_eof = iblob::decode_disk_blob_req(dummy_w[..]);
+    assert(ok_eof && dec_eof.chunk_count == 0);
+    dummy_w[0] ^= 0xFF;
+    let _, bad_magic = iblob::decode_disk_blob_req(dummy_w[..]);
+    assert(!bad_magic);
+
+    for st in [iblob::DISK_BLOB_RESP_NOT_FOUND, iblob::DISK_BLOB_RESP_BAD_REQUEST] {
+        var ehw: u8[>..] = [];
+        let ehdr = iblob::DiskBlobRespWireHeader { status: st, .. };
+        assert(iblob::encode_disk_resp_header(ehdr, ehw));
+        let eh_dec, eh_used, eh_ok = iblob::decode_disk_resp_header(ehw[..]);
+        assert(eh_ok && eh_used == 1 && eh_dec.status == st);
+    }
+    var bad_hw: u8[>..] = [];
+    let bad_st_hdr = iblob::DiskBlobRespWireHeader { status: 0x77, .. };
+    assert(!iblob::encode_disk_resp_header(bad_st_hdr, bad_hw));
+    let zero_cc_hdr = iblob::DiskBlobRespWireHeader {
+        status: iblob::DISK_BLOB_RESP_OK, total_bytes: 1024, chunk_count: 0, ..
+    };
+    assert(!iblob::encode_disk_resp_header(zero_cc_hdr, bad_hw));
+    let _, _, bad_empty_h = iblob::decode_disk_resp_header("");
+    assert(!bad_empty_h);
+    let _, _, bad_short_ok = iblob::decode_disk_resp_header(hwire[..10]);
+    assert(!bad_short_ok);
+
+    var big_chunk: u8[1025] = [0x11; 1025];
+    assert(!iblob::encode_disk_chunk_frame(0, big_chunk[..], proof, bad_hw));
+    var extra_fw: u8[>..] = [];
+    extra_fw.append(fwire[..]);
+    extra_fw.push(0x00);
+    assert(!iblob::decode_disk_chunk_frame(extra_fw[..], 2048, df));
 }
 fn step_until_connected(
     router:    ip::Router&,
@@ -559,6 +599,37 @@ fn test_live_quic_collection(base_dir: const u8[:]) {
     assert(iblob::disk_collection_download_start(dl_col2, cli_ep, cli_cid, parsed_tk.hash));
     assert(run_collection_download(router, srv, srv_store, cli_ep, cli_store2, dl_col2, now_ns, 300));
     assert(iblob::disk_store_has_blob(cli_store2, shard_hash));
+
+    // Verify resume skips already-verified entries and bad manifest/state errors fail cleanly.
+    var dl_resume = iblob::DiskCollectionDownload { .. };
+    assert(iblob::disk_collection_download_start(dl_resume, cli_ep, cli_cid, parsed_tk.hash));
+    assert(run_collection_download(router, srv, srv_store, cli_ep, cli_store2, dl_resume, now_ns, 120));
+
+    var dl_bad_col = iblob::DiskCollectionDownload { .. };
+    assert(iblob::disk_collection_download_start(dl_bad_col, cli_ep, cli_cid, cfg_hash));
+    assert(!run_collection_download(router, srv, srv_store, cli_ep, cli_store2, dl_bad_col, now_ns, 80));
+    assert(dl_bad_col.state == iblob::DiskCollectionState.Failed);
+
+    var dl_idle = iblob::DiskCollectionDownload { .. };
+    let dummy_ev = ie::IrohEndpointEvent { .. };
+    assert(!iblob::disk_collection_download_on_event(dl_idle, cli_store2, cli_ep, dummy_ev));
+    dl_idle.state = iblob::DiskCollectionState.Complete;
+    assert(iblob::disk_collection_download_on_event(dl_idle, cli_store2, cli_ep, dummy_ev));
+
+    var bad_rcli = iblob::DiskBlobTransfer { .. };
+    let zero_rreq = iblob::DiskRangeReq { hash: cfg_hash, start_chunk: 0, chunk_count: 0 };
+    assert(!iblob::disk_client_start_range(bad_rcli, cli_ep, cli_cid, zero_rreq));
+    var sized_cli = iblob::DiskBlobTransfer { .. };
+    assert(iblob::disk_client_start_blob_sized(sized_cli, cli_ep, cli_cid, cfg_hash, 999999));
+    assert(!run_store_transfer(router, srv, srv_store, cli_ep, cli_store2, sized_cli, now_ns, 80));
+    assert(sized_cli.failed);
+
+    var wrong_mode = iblob::DiskBlobTransfer { mode: iblob::DiskTransferMode.SingleChunk, .. };
+    assert(!iblob::disk_client_on_event(wrong_mode, cli_store2, cli_ep, dummy_ev));
+    var wrong_rmode = iblob::DiskBlobTransfer { mode: iblob::DiskTransferMode.ToStore, .. };
+    var rout: u8[>..] = [];
+    var rproof = iblob::DiskChunkProof { .. };
+    assert(!iblob::disk_client_range_on_event(wrong_rmode, cli_ep, dummy_ev, rout, rproof));
 }
 fn send_rogue_response(
     ep:          ie::Endpoint&,

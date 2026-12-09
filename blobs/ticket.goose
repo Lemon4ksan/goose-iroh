@@ -17,9 +17,6 @@ const BLOB_HASH_LEN:          i64         = 32;
 const BLOB_TICKET_PREFIX:     const u8[:] = "blob";
 const ENDPOINT_TICKET_PREFIX: const u8[:] = "endpoint";
 
-// RFC 4648 §6 lowercase base32 alphabet used by `iroh-tickets`.
-const BASE32_STD_LOWER: const u8[:] = "abcdefghijklmnopqrstuvwxyz234567";
-
 // Postcard discriminants matching `iroh-tickets` / `iroh-base::TransportAddr`.
 const TICKET_VARIANT_V0:     u64 = 0;
 const TRANSPORT_ADDR_RELAY:  u64 = 0;
@@ -68,10 +65,13 @@ fn format_blob_hash_hex<B>(hash: const BlobHash&, out: B&) -> bool {
 fn parse_blob_hash_hex(hex_str: const u8[:]) -> BlobHash, bool {
     guard hex_str.len == BLOB_HASH_LEN * 2 else { return BlobHash { .. }, false; }
     var out = BlobHash { .. };
+    var rem = hex_str;
     for i in BLOB_HASH_LEN {
-        let byte_val, ok = core::parse_u8_hex(hex_str[i * 2..i * 2 + 2]);
+        guard rem.len >= 2 else { return BlobHash { .. }, false; }
+        let byte_val, ok = core::parse_u8_hex(rem[..2]);
         guard ok else { return BlobHash { .. }, false; }
         out.bytes[i] = byte_val;
+        rem = rem[2..];
     }
     return out, true;
 }
@@ -87,6 +87,11 @@ fn base32_std_char_val(b: u8) -> i64 {
     return -1;
 }
 
+fn base32_std_char(val: u32) -> u8 {
+    let v = val & 31;
+    return if v < 26 { 'a' + (v as u8) } else { '2' + ((v - 26) as u8) };
+}
+
 // Encodes arbitrary bytes using unpadded lowercase RFC 4648 base32 (`a-z`, `2-7`).
 fn encode_base32_nopad<B>(src: const u8[:], out: B&) -> bool {
     let mark = out.len;
@@ -100,13 +105,11 @@ fn encode_base32_nopad<B>(src: const u8[:], out: B&) -> bool {
         bits += 8;
         while bits >= 5 {
             bits -= 5;
-            let idx = ((acc >> (bits as u32)) & 31) as i64;
-            guard out.try_push(BASE32_STD_LOWER[idx]) else { return false; }
+            guard out.try_push(base32_std_char(acc >> (bits as u32))) else { return false; }
         }
     }
     if bits > 0 {
-        let idx = ((acc << ((5 - bits) as u32)) & 31) as i64;
-        guard out.try_push(BASE32_STD_LOWER[idx]) else { return false; }
+        guard out.try_push(base32_std_char(acc << ((5 - bits) as u32))) else { return false; }
     }
     committed = true;
     return true;
@@ -162,17 +165,15 @@ fn decode_postcard_string_cursor(wire: const u8[:], idx: i64&) -> const u8[:], b
     defer if !committed { idx = saved; };
 
     let slen, ok_len = ir::decode_postcard_uvarint_cursor(wire, idx);
-    guard ok_len && slen <= (BLOB_TICKET_MAX_WIRE as u64) else {
-        return wire[..0], false;
-    }
+    guard ok_len && slen <= (BLOB_TICKET_MAX_WIRE as u64) else { return wire[..0], false; }
+    let cur = idx;
     let n = slen as i64;
-    guard idx >= 0 && n >= 0 && n <= wire.len - idx else {
-        return wire[..0], false;
-    }
-    let sub = wire[idx..idx + n];
-    idx += n;
+    guard cur >= 0 && cur <= wire.len else { return wire[..0], false; }
+    let tail = wire[cur..];
+    guard n >= 0 && n <= tail.len else { return wire[..0], false; }
+    idx = cur + n;
     committed = true;
-    return sub, true;
+    return tail[..n], true;
 }
 
 fn encode_ip_port_postcard<B>(addr: const ib::IpPortAddr&, out: B&) -> bool {
@@ -194,13 +195,15 @@ fn encode_endpoint_addr_postcard<B>(addr: const ib::EndpointAddr&, out: B&) -> b
     var committed = false;
     defer if !committed { out.resize(mark); };
 
-    guard out.try_append(addr.id.bytes[..]) else { return false; }
     let total_addrs = (addr.relay_urls.len + addr.ip_addrs.len) as u64;
-    guard ir::encode_postcard_uvarint(total_addrs, out) else { return false; }
-
+    guard out.try_append(addr.id.bytes[..]) && ir::encode_postcard_uvarint(total_addrs, out) else {
+        return false;
+    }
     for &rurl in addr.relay_urls {
-        guard ir::encode_postcard_uvarint(TRANSPORT_ADDR_RELAY, out) else { return false; }
-        guard encode_postcard_string(rurl.raw[..], out) else { return false; }
+        guard ir::encode_postcard_uvarint(TRANSPORT_ADDR_RELAY, out) &&
+            encode_postcard_string(rurl.raw[..], out) else {
+            return false;
+        }
     }
     for &ip_addr in addr.ip_addrs {
         guard encode_ip_port_postcard(ip_addr, out) else { return false; }
@@ -209,38 +212,71 @@ fn encode_endpoint_addr_postcard<B>(addr: const ib::EndpointAddr&, out: B&) -> b
     return true;
 }
 
-// Decodes a postcard `SocketAddr` (`V4`/`V6` + varint port) and appends to `addr`.
+// Decodes a postcard `IpAddr` (`0` = 4-byte IPv4, `1` = 16-byte IPv6), rolling back `idx` on error.
 //
 // Example:
-//   wire = [0x00, 127, 0, 0, 1, 0x90, 0x01], idx = 0 -> returns true, idx = 7
-fn decode_ip_port_postcard_cursor(
-    wire: const u8[:],
-    idx:  i64&,
-    addr: ib::EndpointAddr&,
-) -> bool {
+//   wire = [0x00, 127, 0, 0, 1], idx = 0 -> returns (IpAddr(127.0.0.1), true), idx = 5
+fn decode_postcard_ip_cursor(wire: const u8[:], idx: i64&) -> core::IpAddr, bool {
     let saved = idx;
     var committed = false;
     defer if !committed { idx = saved; };
 
     let fam, ok_fam = ir::decode_postcard_uvarint_cursor(wire, idx);
-    guard ok_fam else { return false; }
-    var ip = core::IpAddr { .. };
-    if fam == SOCKET_ADDR_V4 {
-        guard wire.len - idx >= 4 else { return false; }
-        ip.family = core::IpFamily.V4;
-        for i in 4 { ip.bytes[i] = wire[idx + i]; }
-        idx += 4;
-    } else if fam == SOCKET_ADDR_V6 {
-        guard wire.len - idx >= 16 else { return false; }
-        ip.family = core::IpFamily.V6;
-        for i in 16 { ip.bytes[i] = wire[idx + i]; }
-        idx += 16;
-    } else {
-        return false;
+    guard ok_fam && (fam == SOCKET_ADDR_V4 || fam == SOCKET_ADDR_V6) else {
+        return core::IpAddr { .. }, false;
     }
+    let is_v4 = fam == SOCKET_ADDR_V4;
+    let want: i64 = if is_v4 { 4 } else { 16 };
+    let cur = idx;
+    guard cur >= 0 && cur <= wire.len else { return core::IpAddr { .. }, false; }
+    let tail = wire[cur..];
+    guard want <= 16 && tail.len >= want else { return core::IpAddr { .. }, false; }
+    var ip = core::IpAddr {
+        family: if is_v4 { core::IpFamily.V4 } else { core::IpFamily.V6 }, ..
+    };
+    for i in want { ip.bytes[i] = tail[i]; }
+    idx = cur + want;
+    committed = true;
+    return ip, true;
+}
+
+// Decodes a postcard `SocketAddr` (`V4`/`V6` + varint port) and appends to `addr`.
+//
+// Example:
+//   wire = [0x00, 127, 0, 0, 1, 0x90, 0x01], idx = 0 -> returns true, idx = 7
+fn decode_ip_port_postcard_cursor(wire: const u8[:], idx: i64&, addr: ib::EndpointAddr&) -> bool {
+    let saved = idx;
+    var committed = false;
+    defer if !committed { idx = saved; };
+
+    let ip, ok_ip = decode_postcard_ip_cursor(wire, idx);
+    guard ok_ip else { return false; }
     let port_u64, ok_p = ir::decode_postcard_uvarint_cursor(wire, idx);
     guard ok_p && port_u64 >= 1 && port_u64 <= 65535 else { return false; }
     guard ib::endpoint_addr_add_ip(addr, ip, port_u64 as u16) else { return false; }
+    committed = true;
+    return true;
+}
+
+// Decodes one postcard `TransportAddr` entry and appends it to `addr`, rolling back `idx` on error.
+//
+// Example:
+//   decode_transport_addr_cursor(wire, idx, addr) -> true
+fn decode_transport_addr_cursor(wire: const u8[:], idx: i64&, addr: ib::EndpointAddr&) -> bool {
+    let saved = idx;
+    var committed = false;
+    defer if !committed { idx = saved; };
+
+    let kind, ok_k = ir::decode_postcard_uvarint_cursor(wire, idx);
+    guard ok_k else { return false; }
+    if kind == TRANSPORT_ADDR_RELAY {
+        let r_str, ok_rs = decode_postcard_string_cursor(wire, idx);
+        guard ok_rs && ib::endpoint_addr_add_relay(addr, r_str) else { return false; }
+    } else if kind == TRANSPORT_ADDR_IP {
+        guard decode_ip_port_postcard_cursor(wire, idx, addr) else { return false; }
+    } else {
+        return false;
+    }
     committed = true;
     return true;
 }
@@ -254,31 +290,19 @@ fn decode_endpoint_addr_postcard_cursor(wire: const u8[:], idx: i64&) -> ib::End
     var committed = false;
     defer if !committed { idx = saved; };
 
-    guard idx >= 0 && wire.len - idx >= ib::ENDPOINT_ID_LEN else {
-        return ib::EndpointAddr { .. }, false;
-    }
-    let id, ok_id = ib::parse_endpoint_id_bytes(wire[idx..idx + ib::ENDPOINT_ID_LEN]);
+    let cur = idx;
+    guard cur >= 0 && cur <= wire.len else { return ib::EndpointAddr { .. }, false; }
+    let tail = wire[cur..];
+    guard tail.len >= ib::ENDPOINT_ID_LEN else { return ib::EndpointAddr { .. }, false; }
+    let id, ok_id = ib::parse_endpoint_id_bytes(tail[..ib::ENDPOINT_ID_LEN]);
     guard ok_id else { return ib::EndpointAddr { .. }, false; }
-    idx += ib::ENDPOINT_ID_LEN;
+    idx = cur + ib::ENDPOINT_ID_LEN;
 
     let count, ok_cnt = ir::decode_postcard_uvarint_cursor(wire, idx);
-    guard ok_cnt && count <= BLOB_TICKET_MAX_ADDRS else {
-        return ib::EndpointAddr { .. }, false;
-    }
+    guard ok_cnt && count <= BLOB_TICKET_MAX_ADDRS else { return ib::EndpointAddr { .. }, false; }
     var addr = ib::EndpointAddr { id: id, .. };
     for _ in count as i64 {
-        let kind, ok_k = ir::decode_postcard_uvarint_cursor(wire, idx);
-        guard ok_k else { return ib::EndpointAddr { .. }, false; }
-        if kind == TRANSPORT_ADDR_RELAY {
-            let r_str, ok_rs = decode_postcard_string_cursor(wire, idx);
-            guard ok_rs && ib::endpoint_addr_add_relay(addr, r_str) else {
-                return ib::EndpointAddr { .. }, false;
-            }
-        } else if kind == TRANSPORT_ADDR_IP {
-            guard decode_ip_port_postcard_cursor(wire, idx, addr) else {
-                return ib::EndpointAddr { .. }, false;
-            }
-        } else {
+        guard decode_transport_addr_cursor(wire, idx, addr) else {
             return ib::EndpointAddr { .. }, false;
         }
     }
@@ -286,40 +310,49 @@ fn decode_endpoint_addr_postcard_cursor(wire: const u8[:], idx: i64&) -> ib::End
     return addr, true;
 }
 
-fn blob_format_to_tag(fmt: BlobFormat) -> u64 {
-    return match fmt {
-        Raw => 0,
-        HashSeq => 1,
-    };
+fn encode_ticket_header_wire(addr: const ib::EndpointAddr&, wire: u8[..2048]&) -> bool {
+    let _, ok_id = ib::parse_endpoint_id_bytes(addr.id.bytes[..]);
+    guard ok_id && ir::encode_postcard_uvarint(TICKET_VARIANT_V0, wire) else { return false; }
+    return encode_endpoint_addr_postcard(addr, wire);
 }
 
-fn blob_format_from_tag(tag: u64) -> BlobFormat, bool {
-    if tag == 0 { return BlobFormat.Raw, true; }
-    if tag == 1 { return BlobFormat.HashSeq, true; }
-    return BlobFormat.Raw, false;
+fn emit_ticket_wire<B>(prefix: const u8[:], wire: const u8[:], out: B&) -> bool {
+    let mark = out.len;
+    var committed = false;
+    defer if !committed { out.resize(mark); };
+    guard out.try_append(prefix) && encode_base32_nopad(wire, out) else { return false; }
+    committed = true;
+    return true;
+}
+
+// Strips `prefix`, decodes unpadded base32 into `wire`, and parses V0 `EndpointAddr`, returning `(addr, idx, ok)`.
+//
+// Example:
+//   decode_ticket_prefix_wire(raw, "endpoint", wire) -> EndpointAddr { .. }, idx, true
+fn decode_ticket_prefix_wire(
+    raw: const u8[:], prefix: const u8[:], wire: u8[..2048]&,
+) -> ib::EndpointAddr, i64, bool {
+    let b32, ok_pfx = raw.strip_prefix(prefix);
+    guard ok_pfx && b32.len > 0 && b32.len <= 4096 else { return ib::EndpointAddr { .. }, 0, false; }
+    wire.clear();
+    guard decode_base32_nopad(b32, wire) else { return ib::EndpointAddr { .. }, 0, false; }
+    var idx: i64 = 0;
+    let ver, ok_v = ir::decode_postcard_uvarint_cursor(wire[..], idx);
+    guard ok_v && ver == TICKET_VARIANT_V0 else { return ib::EndpointAddr { .. }, 0, false; }
+    let addr, ok_addr = decode_endpoint_addr_postcard_cursor(wire[..], idx);
+    guard ok_addr else { return ib::EndpointAddr { .. }, 0, false; }
+    return addr, idx, true;
 }
 
 // Encodes a `BlobTicket` into `<"blob"><base32_nopad(postcard(V0))>` into `out`.
 fn format_blob_ticket<B>(ticket: const BlobTicket&, out: B&) -> bool {
-    let _, ok_id = ib::parse_endpoint_id_bytes(ticket.addr.id.bytes[..]);
-    guard ok_id else { return false; }
-
-    let mark = out.len;
-    var committed = false;
-    defer if !committed { out.resize(mark); };
-
     var wire: u8[..2048] = [];
-    guard ir::encode_postcard_uvarint(TICKET_VARIANT_V0, wire) else { return false; }
-    guard encode_endpoint_addr_postcard(ticket.addr, wire) else { return false; }
-    guard ir::encode_postcard_uvarint(blob_format_to_tag(ticket.format), wire) else {
+    let fmt_tag: u64 = if ticket.format == BlobFormat.HashSeq { 1 } else { 0 };
+    guard encode_ticket_header_wire(ticket.addr, wire) &&
+        ir::encode_postcard_uvarint(fmt_tag, wire) && wire.try_append(ticket.hash.bytes[..]) else {
         return false;
     }
-    guard wire.try_append(ticket.hash.bytes[..]) else { return false; }
-    guard out.try_append(BLOB_TICKET_PREFIX) && encode_base32_nopad(wire[..], out) else {
-        return false;
-    }
-    committed = true;
-    return true;
+    return emit_ticket_wire(BLOB_TICKET_PREFIX, wire[..], out);
 }
 
 // Parses a serialized `blob...` ticket string into a validated `BlobTicket`.
@@ -327,48 +360,27 @@ fn format_blob_ticket<B>(ticket: const BlobTicket&, out: B&) -> bool {
 // Example:
 //   parse_blob_ticket("blobaa...") -> BlobTicket { .. }, true
 fn parse_blob_ticket(raw: const u8[:]) -> BlobTicket, bool {
-    let b32, ok_pfx = raw.strip_prefix(BLOB_TICKET_PREFIX);
-    guard ok_pfx && b32.len > 0 && b32.len <= 4096 else {
+    var wire: u8[..2048] = [];
+    let addr, idx, ok_addr = decode_ticket_prefix_wire(raw, BLOB_TICKET_PREFIX, wire);
+    guard ok_addr else { return BlobTicket { .. }, false; }
+    var cur = idx;
+    let fmt_tag, ok_ft = ir::decode_postcard_uvarint_cursor(wire[..], cur);
+    guard ok_ft && fmt_tag <= 1 && cur >= 0 && cur <= wire.len else {
         return BlobTicket { .. }, false;
     }
-    var wire: u8[..2048] = [];
-    guard decode_base32_nopad(b32, wire) else { return BlobTicket { .. }, false; }
-
-    var idx: i64 = 0;
-    let ver, ok_v = ir::decode_postcard_uvarint_cursor(wire[..], idx);
-    guard ok_v && ver == TICKET_VARIANT_V0 else { return BlobTicket { .. }, false; }
-
-    let addr, ok_addr = decode_endpoint_addr_postcard_cursor(wire[..], idx);
-    guard ok_addr else { return BlobTicket { .. }, false; }
-
-    let fmt_tag, ok_ft = ir::decode_postcard_uvarint_cursor(wire[..], idx);
-    let fmt, ok_fmt = blob_format_from_tag(fmt_tag);
-    guard ok_ft && ok_fmt else { return BlobTicket { .. }, false; }
-
-    guard wire.len - idx == BLOB_HASH_LEN else { return BlobTicket { .. }, false; }
+    let fmt = if fmt_tag == 1 { BlobFormat.HashSeq } else { BlobFormat.Raw };
+    let tail = wire[cur..];
+    guard tail.len == BLOB_HASH_LEN else { return BlobTicket { .. }, false; }
     var hash = BlobHash { .. };
-    for i in BLOB_HASH_LEN { hash.bytes[i] = wire[idx + i]; }
-
+    for i in BLOB_HASH_LEN { hash.bytes[i] = tail[i]; }
     return BlobTicket { addr: addr, format: fmt, hash: hash }, true;
 }
 
 // Encodes an `EndpointAddr` into `<"endpoint"><base32_nopad(postcard(V0))>` into `out`.
 fn format_endpoint_ticket<B>(addr: const ib::EndpointAddr&, out: B&) -> bool {
-    let _, ok_id = ib::parse_endpoint_id_bytes(addr.id.bytes[..]);
-    guard ok_id else { return false; }
-
-    let mark = out.len;
-    var committed = false;
-    defer if !committed { out.resize(mark); };
-
     var wire: u8[..2048] = [];
-    guard ir::encode_postcard_uvarint(TICKET_VARIANT_V0, wire) else { return false; }
-    guard encode_endpoint_addr_postcard(addr, wire) else { return false; }
-    guard out.try_append(ENDPOINT_TICKET_PREFIX) && encode_base32_nopad(wire[..], out) else {
-        return false;
-    }
-    committed = true;
-    return true;
+    guard encode_ticket_header_wire(addr, wire) else { return false; }
+    return emit_ticket_wire(ENDPOINT_TICKET_PREFIX, wire[..], out);
 }
 
 // Parses a serialized `endpoint...` ticket string into a validated `EndpointAddr`.
@@ -376,18 +388,8 @@ fn format_endpoint_ticket<B>(addr: const ib::EndpointAddr&, out: B&) -> bool {
 // Example:
 //   parse_endpoint_ticket("endpointaa...") -> EndpointAddr { .. }, true
 fn parse_endpoint_ticket(raw: const u8[:]) -> ib::EndpointAddr, bool {
-    let b32, ok_pfx = raw.strip_prefix(ENDPOINT_TICKET_PREFIX);
-    guard ok_pfx && b32.len > 0 && b32.len <= 4096 else {
-        return ib::EndpointAddr { .. }, false;
-    }
     var wire: u8[..2048] = [];
-    guard decode_base32_nopad(b32, wire) else { return ib::EndpointAddr { .. }, false; }
-
-    var idx: i64 = 0;
-    let ver, ok_v = ir::decode_postcard_uvarint_cursor(wire[..], idx);
-    guard ok_v && ver == TICKET_VARIANT_V0 else { return ib::EndpointAddr { .. }, false; }
-
-    let addr, ok_addr = decode_endpoint_addr_postcard_cursor(wire[..], idx);
+    let addr, idx, ok_addr = decode_ticket_prefix_wire(raw, ENDPOINT_TICKET_PREFIX, wire);
     guard ok_addr && idx == wire.len else { return ib::EndpointAddr { .. }, false; }
     return addr, true;
 }

@@ -393,26 +393,18 @@ fn find_disk_req_slot(srv: const DiskBlobServer&, conn_id: u64, stream_id: u64) 
 fn alloc_disk_req_slot(srv: DiskBlobServer&, conn_id: u64, stream_id: u64) -> i64 {
     let existing = find_disk_req_slot(srv, conn_id, stream_id);
     if existing >= 0 { return existing; }
-    for i in srv.reqs.len {
-        if !srv.reqs[i].active {
-            srv.reqs[i] = DiskBlobServerReqSlot {
-                active:    true,
-                conn_id:   conn_id,
-                stream_id: stream_id,
-                ..
-            };
+    let fresh = DiskBlobServerReqSlot {
+        active: true, conn_id: conn_id, stream_id: stream_id, ..
+    };
+    for &r, i in srv.reqs {
+        if !r.active {
+            r = fresh;
             return i;
         }
     }
     guard srv.reqs.len < DISK_BLOB_MAX_SESSIONS else { return -1; }
     let idx = srv.reqs.len;
-    let ok = srv.reqs.try_push(DiskBlobServerReqSlot {
-        active:    true,
-        conn_id:   conn_id,
-        stream_id: stream_id,
-        ..
-    });
-    return if ok { idx } else { -1 };
+    return if srv.reqs.try_push(fresh) { idx } else { -1 };
 }
 
 fn send_disk_error_status(ep: ie::Endpoint&, conn_id: u64, stream_id: u64, code: u8) {
@@ -449,9 +441,9 @@ fn queue_disk_tx_slot(
         chunk_count: end_chunk - start_chunk,
     };
     guard encode_disk_resp_header(hdr, slot.tx_buf) else { return false; }
-    for i in srv.txs.len {
-        if !srv.txs[i].active {
-            srv.txs[i] = slot;
+    for &t in srv.txs {
+        if !t.active {
+            t = slot;
             return true;
         }
     }
@@ -460,15 +452,17 @@ fn queue_disk_tx_slot(
 }
 
 fn flush_disk_tx_buf(slot: DiskBlobServerTxSlot&, ep: ie::Endpoint&) -> bool {
-    if slot.tx_off >= slot.tx_buf.len { return true; }
+    let off = slot.tx_off;
+    guard off >= 0 else { slot.active = false; return false; }
+    if off >= slot.tx_buf.len { return true; }
     let fin = slot.sent_hdr && slot.next_chunk >= slot.end_chunk;
     let nw, ok_w = ie::endpoint_stream_write(
-        ep, slot.conn_id, slot.stream_id, slot.tx_buf[slot.tx_off..], fin,
+        ep, slot.conn_id, slot.stream_id, slot.tx_buf[off..], fin,
     );
     guard ok_w else { slot.active = false; return false; }
-    slot.tx_off += nw;
+    slot.tx_off = off + nw;
     if slot.tx_off < slot.tx_buf.len { return false; }
-    if !slot.sent_hdr { slot.sent_hdr = true; }
+    slot.sent_hdr = true;
     return true;
 }
 
@@ -644,8 +638,8 @@ fn disk_blob_server_on_event(
 
 // Pumps queued disk-to-stream chunk transfers across active QUIC streams.
 fn disk_blob_server_step(srv: DiskBlobServer&, store: const DiskBlobStore&, ep: ie::Endpoint&) {
-    for i in srv.txs.len {
-        if srv.txs[i].active && pump_disk_tx_slot(srv.txs[i], store, ep) {
+    for &t in srv.txs {
+        if t.active && pump_disk_tx_slot(t, store, ep) {
             srv.completed_txs += 1;
         }
     }
@@ -659,19 +653,22 @@ fn fail_disk_transfer(cli: DiskBlobTransfer&) -> bool {
     return false;
 }
 
-fn compact_rx_buf(rx_buf: u8[>..]&, rx_off: i64&) {
-    if rx_off <= 0 { return; }
-    let rem = rx_buf.len - rx_off;
-    if rem <= 0 {
-        rx_buf.clear();
-        rx_off = 0;
-        return;
+fn append_disk_client_rx(cli: DiskBlobTransfer&, tail: const u8[:]) -> i64, bool {
+    if cli.rx_off > 0 {
+        core::compact_wire_buffer(cli.rx_buf, cli.rx_off);
+        cli.rx_off = 0;
     }
-    for i in rem {
-        rx_buf[i] = rx_buf[rx_off + i];
-    }
-    rx_buf.resize(rem);
-    rx_off = 0;
+    let room = DISK_BLOB_MAX_CLIENT_RX - cli.rx_buf.len;
+    guard room > 0 else { return 0, false; }
+    let take = min(tail.len, room);
+    guard take >= 0 && take <= tail.len else { return 0, false; }
+    guard cli.rx_buf.try_append(tail[..take]) else { return 0, false; }
+    return take, true;
+}
+
+fn finish_disk_client_eof(cli: DiskBlobTransfer&) -> bool {
+    guard cli.got_header && cli.resp_status == DISK_BLOB_RESP_OK else { return false; }
+    return cli.chunks_received == cli.hdr.chunk_count && cli.rx_off == cli.rx_buf.len;
 }
 
 fn disk_client_start_req(
@@ -800,25 +797,27 @@ fn validate_client_resp_header(
     return true;
 }
 
-fn drain_one_disk_frame(cli: DiskBlobTransfer&, out_frame: DiskChunkFrame&) -> i64 {
-    guard cli.rx_off >= 0 && cli.rx_off <= cli.rx_buf.len else { return DISK_DRAIN_ERROR; }
-    let rem = cli.rx_buf[cli.rx_off..];
-    if !cli.got_header {
-        if rem.len == 0 { return DISK_DRAIN_NEED_MORE; }
-        if rem[0] == DISK_BLOB_RESP_OK && rem.len < DISK_BLOB_HDR_WIRE_LEN {
-            return DISK_DRAIN_NEED_MORE;
-        }
-        let hdr, used, ok_h = decode_disk_resp_header(rem);
-        guard ok_h else { return DISK_DRAIN_ERROR; }
-        cli.resp_status = hdr.status;
-        cli.rx_off += used;
-        guard hdr.status == DISK_BLOB_RESP_OK else { return DISK_DRAIN_ERROR; }
-        guard validate_client_resp_header(cli, hdr) else { return DISK_DRAIN_ERROR; }
-        cli.hdr = hdr;
-        cli.got_header = true;
-        return DISK_DRAIN_GOT_HEADER;
+fn drain_disk_resp_header(cli: DiskBlobTransfer&, rem: const u8[:]) -> i64 {
+    guard rem.len > 0 else { return DISK_DRAIN_NEED_MORE; }
+    if rem[0] == DISK_BLOB_RESP_OK && rem.len < DISK_BLOB_HDR_WIRE_LEN {
+        return DISK_DRAIN_NEED_MORE;
     }
-    if rem.len == 0 { return DISK_DRAIN_NEED_MORE; }
+    let hdr, used, ok_h = decode_disk_resp_header(rem);
+    guard ok_h else { return DISK_DRAIN_ERROR; }
+    cli.resp_status = hdr.status;
+    cli.rx_off += used;
+    guard hdr.status == DISK_BLOB_RESP_OK else { return DISK_DRAIN_ERROR; }
+    guard validate_client_resp_header(cli, hdr) else { return DISK_DRAIN_ERROR; }
+    cli.hdr = hdr;
+    cli.got_header = true;
+    return DISK_DRAIN_GOT_HEADER;
+}
+
+fn drain_disk_chunk_body(
+    cli:       DiskBlobTransfer&,
+    rem:       const u8[:],
+    out_frame: DiskChunkFrame&,
+) -> i64 {
     guard cli.chunks_received < cli.hdr.chunk_count else { return DISK_DRAIN_ERROR; }
     let wire_len, ok_len = peek_disk_chunk_frame_len(rem);
     guard ok_len else { return DISK_DRAIN_ERROR; }
@@ -832,6 +831,15 @@ fn drain_one_disk_frame(cli: DiskBlobTransfer&, out_frame: DiskChunkFrame&) -> i
     cli.chunks_received += 1;
     cli.next_chunk_idx += 1;
     return DISK_DRAIN_GOT_FRAME;
+}
+
+fn drain_one_disk_frame(cli: DiskBlobTransfer&, out_frame: DiskChunkFrame&) -> i64 {
+    let off = cli.rx_off;
+    guard off >= 0 && off <= cli.rx_buf.len else { return DISK_DRAIN_ERROR; }
+    let rem = cli.rx_buf[off..];
+    if rem.len == 0 { return DISK_DRAIN_NEED_MORE; }
+    if !cli.got_header { return drain_disk_resp_header(cli, rem); }
+    return drain_disk_chunk_body(cli, rem, out_frame);
 }
 
 fn drain_store_client_rx(cli: DiskBlobTransfer&, store: DiskBlobStore&) -> bool {
@@ -853,15 +861,8 @@ fn drain_store_client_rx(cli: DiskBlobTransfer&, store: DiskBlobStore&) -> bool 
     return true;
 }
 fn finalize_store_client_stream(cli: DiskBlobTransfer&, store: DiskBlobStore&) -> bool {
-    guard cli.got_header && cli.resp_status == DISK_BLOB_RESP_OK else {
-        return fail_disk_transfer(cli);
-    }
-    guard cli.chunks_received == cli.hdr.chunk_count && cli.rx_off == cli.rx_buf.len else {
-        return fail_disk_transfer(cli);
-    }
-    guard disk_stage_finalize(store, cli.staging) else {
-        return fail_disk_transfer(cli);
-    }
+    guard finish_disk_client_eof(cli) else { return fail_disk_transfer(cli); }
+    guard disk_stage_finalize(store, cli.staging) else { return fail_disk_transfer(cli); }
     cli.rx_buf.clear();
     cli.rx_off = 0;
     cli.done = true;
@@ -877,13 +878,9 @@ fn feed_store_client_bytes(
     let total = bytes.len;
     var pos: i64 = 0;
     while pos < total {
-        compact_rx_buf(cli.rx_buf, cli.rx_off);
-        let room = DISK_BLOB_MAX_CLIENT_RX - cli.rx_buf.len;
-        guard room > 0 else { return fail_disk_transfer(cli); }
-        let take = min(total - pos, room);
-        guard cli.rx_buf.try_append(bytes[pos..pos + take]) else {
-            return fail_disk_transfer(cli);
-        }
+        guard pos >= 0 && pos <= total else { return fail_disk_transfer(cli); }
+        let take, ok_rx = append_disk_client_rx(cli, bytes[pos..]);
+        guard ok_rx && take > 0 else { return fail_disk_transfer(cli); }
         pos += take;
         guard drain_store_client_rx(cli, store) else { return false; }
     }
@@ -984,23 +981,14 @@ fn feed_range_client_bytes(
     let total = bytes.len;
     var pos: i64 = 0;
     while pos < total {
-        compact_rx_buf(cli.rx_buf, cli.rx_off);
-        let room = DISK_BLOB_MAX_CLIENT_RX - cli.rx_buf.len;
-        guard room > 0 else { return fail_disk_transfer(cli); }
-        let take = min(total - pos, room);
-        guard cli.rx_buf.try_append(bytes[pos..pos + take]) else {
-            return fail_disk_transfer(cli);
-        }
+        guard pos >= 0 && pos <= total else { return fail_disk_transfer(cli); }
+        let take, ok_rx = append_disk_client_rx(cli, bytes[pos..]);
+        guard ok_rx && take > 0 else { return fail_disk_transfer(cli); }
         pos += take;
         guard drain_range_client_rx(cli, out_bytes, out_proof) else { return false; }
     }
     if fin {
-        guard cli.got_header && cli.resp_status == DISK_BLOB_RESP_OK else {
-            return fail_disk_transfer(cli);
-        }
-        guard cli.chunks_received == cli.hdr.chunk_count && cli.rx_off == cli.rx_buf.len else {
-            return fail_disk_transfer(cli);
-        }
+        guard finish_disk_client_eof(cli) else { return fail_disk_transfer(cli); }
         cli.rx_buf.clear();
         cli.rx_off = 0;
         cli.done = true;
@@ -1055,13 +1043,16 @@ fn advance_collection_download(
     store: const DiskBlobStore&,
     ep:    ie::Endpoint&,
 ) -> bool {
+    let start_idx = dl.next_entry;
     let n_entries = dl.col.entries.len;
-    while dl.next_entry >= 0 && dl.next_entry < n_entries {
-        let entry .= dl.col.entries[dl.next_entry];
+    guard start_idx >= 0 else { return false; }
+    for idx in start_idx..n_entries {
+        guard idx < dl.col.entries.len else { break; }
+        let entry .= dl.col.entries[idx];
         if has_verified_blob_with_size(store, entry.hash, entry.size_bytes) {
-            dl.next_entry += 1;
             continue;
         }
+        dl.next_entry = idx;
         guard disk_client_start_blob_sized(
             dl.xfer, ep, dl.conn_id, entry.hash, entry.size_bytes,
         ) else {
@@ -1070,6 +1061,7 @@ fn advance_collection_download(
         }
         return true;
     }
+    dl.next_entry = n_entries;
     dl.state = DiskCollectionState.Complete;
     return true;
 }

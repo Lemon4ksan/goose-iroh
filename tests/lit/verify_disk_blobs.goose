@@ -145,6 +145,13 @@ fn test_path_safety(base_dir: const u8[:]) {
     assert(!iblob::validate_disk_root(over_root[..]));
     assert(iblob::validate_disk_root("tmp/blobs"));
     assert(iblob::validate_disk_root("C:/tmp/blobs"));
+    assert(iblob::validate_disk_root("C:\\tmp\\blobs"));
+    assert(iblob::validate_disk_root("C:/"));
+    assert(!iblob::validate_disk_root("a//b"));
+    assert(!iblob::validate_disk_root("a?b"));
+    assert(!iblob::validate_disk_root("a*b"));
+    assert(!iblob::validate_disk_root("a|b"));
+    assert(!iblob::validate_disk_root(".\\bad"));
 
     assert(!iblob::validate_safe_rel_name(""));
     assert(!iblob::validate_safe_rel_name("."));
@@ -584,6 +591,88 @@ fn test_collection_gc_and_parts(base_dir: const u8[:]) {
     assert(iblob::disk_store_has_blob(reopened, h_shared));
 }
 
+fn test_disk_store_edge_cases(base_dir: const u8[:]) {
+    var raw_root: u8[>..] = [];
+    join_path(base_dir, "edge_store", raw_root);
+    raw_root.push('/');
+    var store, ok_init = iblob::disk_store_init(raw_root[..]);
+    assert(ok_init && store.root[store.root.len - 1] != '/');
+
+    var empty_tags: iblob::DiskBlobTag[>..] = [];
+    assert(iblob::disk_store_list_tags(store, empty_tags) && empty_tags.len == 0);
+    var empty_gc = iblob::DiskGcStats { .. };
+    assert(iblob::disk_store_gc_sweep(store, false, empty_gc) && empty_gc.removed_blobs == 0);
+    let empty_store = iblob::DiskBlobStore { .. };
+    assert(!iblob::disk_store_gc_sweep(empty_store, false, empty_gc));
+
+    let eh, ok_eh = iblob::disk_store_put_bytes(store, "");
+    assert(ok_eh);
+    var empty_out: u8[>..] = [];
+    let req_e = iblob::DiskRangeReq { hash: eh, start_chunk: 0, chunk_count: 1 };
+    assert(iblob::disk_store_read_verified_range(store, req_e, empty_out));
+    assert(empty_out.len == 0);
+    var eproof = iblob::DiskChunkProof { .. };
+    assert(iblob::disk_store_extract_chunk_proof(store, eh, 0, eproof));
+    assert(!iblob::disk_store_extract_chunk_proof(store, eh, 1, eproof));
+    assert(eproof.nodes.len == 0);
+    assert(iblob::disk_verify_chunk_with_proof(eh, 0, "", eproof));
+    assert(!iblob::disk_verify_chunk_with_proof(eh, 0, "x", eproof));
+
+    var data: u8[>..] = [];
+    fill_pattern_slice(data, 0, 3000);
+    let h3, ok_h3 = iblob::disk_store_put_bytes(store, data[..]);
+    assert(ok_h3);
+    var r_out: u8[>..] = [];
+    let r_zero = iblob::DiskRangeReq { hash: h3, start_chunk: 0, chunk_count: 0 };
+    assert(!iblob::disk_store_read_verified_range(store, r_zero, r_out));
+    let r_big = iblob::DiskRangeReq {
+        hash: h3, start_chunk: 0, chunk_count: iblob::DISK_MAX_RANGE_CHUNKS + 1,
+    };
+    assert(!iblob::disk_store_read_verified_range(store, r_big, r_out));
+    let r_oob_s = iblob::DiskRangeReq { hash: h3, start_chunk: 3, chunk_count: 1 };
+    assert(!iblob::disk_store_read_verified_range(store, r_oob_s, r_out));
+    let r_oob_e = iblob::DiskRangeReq { hash: h3, start_chunk: 2, chunk_count: 2 };
+    assert(!iblob::disk_store_read_verified_range(store, r_oob_e, r_out));
+
+    var p0 = iblob::DiskChunkProof { .. };
+    assert(iblob::disk_store_extract_chunk_proof(store, h3, 0, p0) && p0.nodes.len > 0);
+    p0.nodes[0].left_cv[0] ^= 0xFF;
+    assert(!iblob::disk_verify_chunk_with_proof(h3, 0, data[..1024], p0));
+
+    let _, bad_open = iblob::disk_stage_open(store, eh, (iblob::DISK_MAX_BLOB_CHUNKS + 1) * 1024);
+    assert(!bad_open);
+    var stg_inc, ok_si = iblob::disk_stage_open(store, h3, 3000);
+    assert(ok_si);
+    assert(!iblob::disk_stage_finalize(store, stg_inc));
+    assert(!stg_inc.active);
+
+    var stg_emp, ok_se = iblob::disk_stage_open(store, eh, 0);
+    assert(ok_se);
+    assert(iblob::disk_stage_append_verified_chunk(stg_emp, "", eproof));
+    assert(!iblob::disk_stage_append_verified_chunk(stg_emp, "", eproof));
+    assert(iblob::disk_stage_finalize(store, stg_emp));
+
+    var empty_col = iblob::BlobCollection { .. };
+    var col_wire: u8[>..] = [];
+    assert(iblob::collection_serialize(empty_col, col_wire));
+    let ec_parsed, ok_ec = iblob::collection_parse_bytes(col_wire[..]);
+    assert(ok_ec && ec_parsed.entries.len == 0);
+    col_wire[4] = 99;
+    let _, bad_ver = iblob::collection_parse_bytes(col_wire[..]);
+    assert(!bad_ver);
+    let _, bad_cl = iblob::collection_store_load(store, eh);
+    assert(!bad_cl);
+
+    var pin_wire: u8[..64] = [];
+    assert(iblob::encode_disk_pin_bytes(eh, iblob::BlobFormat.Raw, pin_wire));
+    pin_wire[5] = 0x09;
+    let _, bad_pf = iblob::parse_disk_pin_bytes(pin_wire[..], "tag1");
+    assert(!bad_pf);
+    pin_wire[0] ^= 0xFF;
+    let _, bad_pm = iblob::parse_disk_pin_bytes(pin_wire[..], "tag1");
+    assert(!bad_pm);
+}
+
 fn prep_cli_store(cli_root: const u8[:]) {
     let _ = make_dir(".lit");
     let _ = make_dir(".lit/cache");
@@ -706,6 +795,7 @@ fn main() {
     test_tag_name_validation();
     test_persistent_tags_and_reopen(base_dir[..]);
     test_collection_gc_and_parts(base_dir[..]);
+    test_disk_store_edge_cases(base_dir[..]);
 
     if arg_count() >= 3 {
         var mode: u8[>..] = [];
