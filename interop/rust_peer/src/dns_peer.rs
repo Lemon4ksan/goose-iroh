@@ -22,7 +22,7 @@ use iroh_dns::{
 };
 use n0_error::{Result, StdResultExt, anyerr};
 use simple_dns::{
-    CLASS, Name, Packet, QCLASS, QTYPE, Question, ResourceRecord, ResponseCode, TYPE,
+    CLASS, Name, Packet, QCLASS, QTYPE, Question, RCODE, ResourceRecord, TYPE,
     rdata::{RData, TXT},
 };
 use tokio::{
@@ -59,7 +59,7 @@ fn build_txt_query_wire(qname: &str, tx_id: u16) -> Result<Vec<u8>> {
     pkt.build_bytes_vec_compressed().anyerr()
 }
 
-fn parse_txt_answer_strings(wire: &[u8]) -> Result<(ResponseCode, Vec<String>)> {
+fn parse_txt_answer_strings(wire: &[u8]) -> Result<(RCODE, Vec<String>)> {
     let pkt = Packet::parse(wire).anyerr()?;
     let rcode = pkt.rcode();
     let mut out = Vec::new();
@@ -206,7 +206,8 @@ async fn verify_peer_via_pkarr_udp_doh(
     let unk_qname = format!("_iroh.{}.{origin}", unk_id.to_z32());
     match resolver.lookup_txt(&unk_qname, timeout).await {
         Err(DnsError::NxDomain { .. }) => {}
-        other => return Err(anyerr!("expected NXDOMAIN for unknown key, got {other:?}")),
+        Err(err) => return Err(anyerr!("expected NXDOMAIN for unknown key, got {err:?}")),
+        Ok(_) => return Err(anyerr!("expected NXDOMAIN for unknown key, got Ok")),
     }
 
     let wire = build_txt_query_wire(&qname, 0x1234)?;
@@ -220,7 +221,7 @@ async fn verify_peer_via_pkarr_udp_doh(
         return Err(anyerr!("doh POST returned {doh_st}"));
     }
     let (rc, post_txts) = parse_txt_answer_strings(&doh_body)?;
-    if rc != ResponseCode::NoError {
+    if rc != RCODE::NoError {
         return Err(anyerr!("doh POST rcode={rc:?}"));
     }
     let post_info = EndpointInfo::from_txt_lookup(qname.clone(), post_txts.into_iter()).anyerr()?;
@@ -237,7 +238,7 @@ async fn verify_peer_via_pkarr_udp_doh(
         return Err(anyerr!("doh GET returned {get_st}"));
     }
     let (rc2, get_txts) = parse_txt_answer_strings(&get_body)?;
-    if rc2 != ResponseCode::NoError {
+    if rc2 != RCODE::NoError {
         return Err(anyerr!("doh GET rcode={rc2:?}"));
     }
     let get_info = EndpointInfo::from_txt_lookup(qname, get_txts.into_iter()).anyerr()?;
@@ -263,7 +264,7 @@ async fn answer_dns_wire(
         resp.set_flags(simple_dns::PacketFlag::RECURSION_DESIRED);
     }
     let Some(q) = req.questions.first() else {
-        *resp.rcode_mut() = ResponseCode::FormErr;
+        *resp.rcode_mut() = RCODE::FormatError;
         return resp.build_bytes_vec_compressed();
     };
     resp.questions.push(q.clone());
@@ -273,12 +274,12 @@ async fn answer_dns_wire(
         .strip_prefix("_iroh.")
         .and_then(|rest| rest.strip_suffix(&suffix));
     let Some(z32) = z32_opt else {
-        *resp.rcode_mut() = ResponseCode::NameError;
+        *resp.rcode_mut() = RCODE::NameError;
         return resp.build_bytes_vec_compressed();
     };
     let guard = store.packets.read().await;
     let Some(pkt) = guard.get(z32) else {
-        *resp.rcode_mut() = ResponseCode::NameError;
+        *resp.rcode_mut() = RCODE::NameError;
         return resp.build_bytes_vec_compressed();
     };
     for val in pkt.txt_records("_iroh") {
