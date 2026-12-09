@@ -1,19 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
+mod blobs_peer;
+mod dns_peer;
 mod node_peer;
 mod pkarr_srv;
 mod relay_peer;
 
-use std::{net::IpAddr, path::PathBuf};
+use std::{
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+};
 
-use iroh_base::EndpointId;
+use iroh_base::{EndpointId, RelayUrl};
 use iroh_relay::http::ProtocolVersion;
 use n0_error::{Result, StdResultExt, anyerr};
 
 use crate::{
+    blobs_peer::{BlobsClientArgs, BlobsServerArgs, run_blobs_client_mode, run_blobs_server_mode},
+    dns_peer::{DnsCheckArgs, DnsServerArgs, run_dns_check_mode, run_dns_server_mode},
     node_peer::{NodeArgs, run_iroh_node_mode},
-    relay_peer::{RelayArgs, run_relay_server_mode},
+    relay_peer::{RelayArgs, RelayClientArgs, run_relay_client_mode, run_relay_server_mode},
 };
 
 fn decode_hex32(s: &str) -> Result<[u8; 32]> {
@@ -59,6 +66,16 @@ async fn main() -> Result<()> {
     let mut reply_msg = String::from("pong");
     let mut require_qad = false;
     let mut reject_wait = false;
+    let mut relay_url: Option<RelayUrl> = None;
+    let mut auth_token: Option<String> = None;
+    let mut pkarr_url = String::new();
+    let mut doh_url = String::new();
+    let mut dns_addr: Option<SocketAddr> = None;
+    let mut origin = String::from("dns.iroh.local");
+    let mut blob_hash: Option<[u8; 32]> = None;
+    let mut blob_len: usize = 12345;
+    let mut blob_seed: u8 = 7;
+    let mut tamper_bao = false;
     let mut timeout_ms: u64 = 15000;
 
     let mut i = 1;
@@ -92,6 +109,16 @@ async fn main() -> Result<()> {
             "--reply-msg" => reply_msg = take_val(&args, &mut i)?,
             "--require-qad" => require_qad = take_val(&args, &mut i)? == "1",
             "--reject-wait" => reject_wait = take_val(&args, &mut i)? == "1",
+            "--relay-url" => relay_url = Some(take_val(&args, &mut i)?.parse().anyerr()?),
+            "--auth-token" => auth_token = Some(take_val(&args, &mut i)?),
+            "--pkarr-url" => pkarr_url = take_val(&args, &mut i)?,
+            "--doh-url" => doh_url = take_val(&args, &mut i)?,
+            "--dns-addr" => dns_addr = Some(take_val(&args, &mut i)?.parse().anyerr()?),
+            "--origin" => origin = take_val(&args, &mut i)?,
+            "--blob-hash-hex" => blob_hash = Some(decode_hex32(&take_val(&args, &mut i)?)?),
+            "--blob-len" => blob_len = take_val(&args, &mut i)?.parse().anyerr()?,
+            "--blob-seed" => blob_seed = take_val(&args, &mut i)?.parse().anyerr()?,
+            "--tamper-bao" => tamper_bao = take_val(&args, &mut i)? == "1",
             "--timeout-ms" => timeout_ms = take_val(&args, &mut i)?.parse().anyerr()?,
             other => return Err(anyerr!("unknown flag: {other}")),
         }
@@ -130,6 +157,56 @@ async fn main() -> Result<()> {
                 reply_prefix,
                 expect_reply,
                 require_qad,
+                timeout_ms,
+            })
+            .await
+        }
+        "relay-client" => {
+            run_relay_client_mode(RelayClientArgs {
+                relay_url: relay_url.ok_or_else(|| anyerr!("--relay-url required"))?,
+                min_ver,
+                auth_token,
+                seed_bytes,
+                expect_peer: peer_id.ok_or_else(|| anyerr!("--peer-id-hex required"))?,
+                expect_msg: msg,
+                reply_msg,
+                timeout_ms,
+            })
+            .await
+        }
+        "dns-check" => {
+            run_dns_check_mode(DnsCheckArgs {
+                pkarr_url,
+                doh_url,
+                dns_addr: dns_addr.ok_or_else(|| anyerr!("--dns-addr required"))?,
+                origin,
+                seed_bytes,
+                peer_id: peer_id.ok_or_else(|| anyerr!("--peer-id-hex required"))?,
+                relay_url: relay_url.ok_or_else(|| anyerr!("--relay-url required"))?,
+                timeout_ms,
+            })
+            .await
+        }
+        "dns-server" => run_dns_server_mode(DnsServerArgs { origin, timeout_ms }).await,
+        "blobs-server" => {
+            run_blobs_server_mode(BlobsServerArgs {
+                seed_bytes,
+                peer_id,
+                blob_len,
+                blob_seed,
+                tamper_bao,
+                timeout_ms,
+            })
+            .await
+        }
+        "blobs-client" => {
+            run_blobs_client_mode(BlobsClientArgs {
+                seed_bytes,
+                peer_id: peer_id.ok_or_else(|| anyerr!("--peer-id-hex required"))?,
+                peer_port,
+                expected_hash: blob_hash.ok_or_else(|| anyerr!("--blob-hash-hex required"))?,
+                expect_len: blob_len,
+                expect_seed: blob_seed,
                 timeout_ms,
             })
             .await

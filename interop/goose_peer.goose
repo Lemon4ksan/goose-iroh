@@ -9,30 +9,41 @@ import wing from "github.com/Lemon4ksan/goose-wing@main";
 import iroh from "..";
 
 namespace core = wing_core;
+namespace tls = wing_tls;
 namespace ib = iroh_base;
+namespace iblob = iroh_blobs;
 namespace ie = iroh_endpoint;
 namespace il = iroh_lookup;
+namespace ip = iroh_protocol;
 namespace ir = iroh_relay;
 
 struct PeerArgs {
-    mode:         u8[..32]  = [],
-    seed_hex:     u8[..64]  = [],
-    peer_id_hex:  u8[..64]  = [],
-    peer_ip:      u8[..64]  = [],
-    peer_port:    u16       = 0,
-    relay_url:    u8[..256] = [],
-    pkarr_url:    u8[..256] = [],
-    ca_der_path:  u8[..256] = [],
-    alpn:         u8[..128] = "iroh-interop/1",
-    msg:          u8[..512] = "hello",
-    reply_prefix: u8[..128] = "echo:",
-    expect_reply: u8[..512] = "echo:hello",
-    min_ver:      u8[..16]  = "v2",
-    expect_ver:   u8[..16]  = "",
-    expect_auth:  u8[..32]  = "",
-    require_qad:  bool      = false,
-    expect_rej:   bool      = false,
-    timeout_ms:   i64       = 15000,
+    mode:          u8[..32]  = [],
+    seed_hex:      u8[..64]  = [],
+    peer_id_hex:   u8[..64]  = [],
+    peer_ip:       u8[..64]  = [],
+    peer_port:     u16       = 0,
+    relay_url:     u8[..256] = [],
+    pkarr_url:     u8[..256] = [],
+    doh_url:       u8[..256] = [],
+    dns_port:      u16       = 0,
+    origin:        u8[..256] = "dns.iroh.local",
+    ca_der_path:   u8[..256] = [],
+    cert_out:      u8[..256] = [],
+    key_out:       u8[..256] = [],
+    blob_hash_hex: u8[..64]  = [],
+    blob_len:      i64       = 12345,
+    blob_seed:     u8        = 7,
+    alpn:          u8[..128] = "iroh-interop/1",
+    msg:           u8[..512] = "hello",
+    reply_prefix:  u8[..128] = "echo:",
+    expect_reply:  u8[..512] = "echo:hello",
+    min_ver:       u8[..16]  = "v2",
+    expect_ver:    u8[..16]  = "",
+    expect_auth:   u8[..32]  = "",
+    require_qad:   bool      = false,
+    expect_rej:    bool      = false,
+    timeout_ms:    i64       = 15000,
 }
 
 // Parses a 64-character lowercase/uppercase hex string into a 32-byte buffer.
@@ -93,7 +104,12 @@ fn apply_target_arg(flag: const u8[:], val: const u8[:], out: PeerArgs&) -> bool
     if flag == "--peer-ip" { return true, out.peer_ip.try_set(val); }
     if flag == "--relay-url" { return true, out.relay_url.try_set(val); }
     if flag == "--pkarr-url" { return true, out.pkarr_url.try_set(val); }
+    if flag == "--doh-url" { return true, out.doh_url.try_set(val); }
+    if flag == "--origin" { return true, out.origin.try_set(val); }
     if flag == "--ca-der" { return true, out.ca_der_path.try_set(val); }
+    if flag == "--cert-out" { return true, out.cert_out.try_set(val); }
+    if flag == "--key-out" { return true, out.key_out.try_set(val); }
+    if flag == "--blob-hash-hex" { return true, out.blob_hash_hex.try_set(val); }
     return false, true;
 }
 
@@ -113,6 +129,24 @@ fn apply_num_arg(flag: const u8[:], val: const u8[:], out: PeerArgs&) -> bool {
         let p, ok_p = core::parse_i64_dec(val);
         guard ok_p && p >= 0 && p <= 65535 else { return false; }
         out.peer_port = p as u16;
+        return true;
+    }
+    if flag == "--dns-port" {
+        let p, ok_p = core::parse_i64_dec(val);
+        guard ok_p && p >= 0 && p <= 65535 else { return false; }
+        out.dns_port = p as u16;
+        return true;
+    }
+    if flag == "--blob-len" {
+        let n, ok_n = core::parse_i64_dec(val);
+        guard ok_n && n >= 0 && n <= 16777216 else { return false; }
+        out.blob_len = n;
+        return true;
+    }
+    if flag == "--blob-seed" {
+        let s, ok_s = core::parse_i64_dec(val);
+        guard ok_s && s >= 0 && s <= 255 else { return false; }
+        out.blob_seed = s as u8;
         return true;
     }
     if flag == "--require-qad" {
@@ -617,6 +651,294 @@ fn run_accept_mode(args: const PeerArgs&, use_pkarr: bool) {
     flush_stdout();
 }
 
+fn append_pem_block(label: const u8[:], der: const u8[:], out: u8[..4096]&) {
+    if !out.try_append("-----BEGIN ") || !out.try_append(label) || !out.try_append("-----\n") {
+        fail_msg("pem header overflow");
+    }
+    var b64: u8[..4096] = [];
+    core::base64_encode(der, b64);
+    var pos: i64 = 0;
+    while pos < b64.len {
+        let end = min(pos + 64, b64.len);
+        if !out.try_append(b64[pos..end]) || !out.try_push('\n') { fail_msg("pem body overflow"); }
+        pos = end;
+    }
+    if !out.try_append("-----END ") || !out.try_append(label) || !out.try_append("-----\n") {
+        fail_msg("pem footer overflow");
+    }
+}
+
+fn run_write_test_pem_mode(args: const PeerArgs&) {
+    if args.cert_out.len == 0 || args.key_out.len == 0 {
+        fail_msg("--cert-out and --key-out required");
+    }
+    let seed: u8[32] = [0x35; 32];
+    var cert_der: u8[..2048] = [];
+    if !tls::build_test_ed25519_cert_der(
+        seed, "127.0.0.1", "localhost", "127.0.0.1", cert_der,
+    ) {
+        fail_msg("build_test_ed25519_cert_der failed");
+    }
+    var cert_pem: u8[..4096] = [];
+    append_pem_block("CERTIFICATE", cert_der[..], cert_pem);
+    let pkcs8_hdr: u8[16] = [
+        0x30, 0x2E, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06,
+        0x03, 0x2B, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+    ];
+    var pkcs8_der: u8[..64] = [];
+    defer core::secure_zeroize_slice(pkcs8_der[..]);
+    if !pkcs8_der.try_append(pkcs8_hdr[..]) || !pkcs8_der.try_append(seed[..]) {
+        fail_msg("pkcs8 buffer overflow");
+    }
+    var key_pem: u8[..4096] = [];
+    defer core::secure_zeroize_slice(key_pem[..]);
+    append_pem_block("PRIVATE KEY", pkcs8_der[..], key_pem);
+    if !write_file_atomic(args.cert_out[..], cert_pem[..]) ||
+        !write_file_atomic(args.key_out[..], key_pem[..]) {
+        fail_msg("failed writing PEM files");
+    }
+    if args.ca_der_path.len > 0 && !write_file_atomic(args.ca_der_path[..], cert_der[..]) {
+        fail_msg("failed writing --ca-der");
+    }
+    print("GOOSE_PEM_OK\n");
+    flush_stdout();
+}
+
+fn check_resolved_info_relay(info: const il::EndpointInfo&, expect_relay: const u8[:]) {
+    if expect_relay.len == 0 { return; }
+    if info.relay_urls.len == 0 || info.relay_urls[0].raw[..] != expect_relay {
+        fail_msg("resolved EndpointInfo relay mismatch");
+    }
+}
+
+fn verify_dns_peer_lookups(
+    args:   const PeerArgs&,
+    pcfg:   const il::PkarrRelayConfig&,
+    unk_id: const ib::EndpointId&,
+) {
+    var peer_id = ib::EndpointId { .. };
+    if !parse_peer_id_hex(args.peer_id_hex[..], peer_id) { fail_msg("invalid --peer-id-hex"); }
+    if args.pkarr_url.len > 0 {
+        var res_pkt = il::PkarrSignedPacket { .. };
+        var st: i32 = 0;
+        if !il::pkarr_relay_resolve(pcfg, peer_id, res_pkt, st) || st != 200 {
+            fail_msg("pkarr_relay_resolve failed");
+        }
+        var pinfo = il::EndpointInfo { .. };
+        if !il::pkarr_extract_endpoint_info(res_pkt, pinfo) {
+            fail_msg("pkarr_extract_endpoint_info failed");
+        }
+        check_resolved_info_relay(pinfo, args.relay_url[..]);
+    }
+    var dcfg = il::DnsLookupConfig {
+        udp_server_port:     args.dns_port,
+        allow_loopback_ssrf: true,
+        timeout_ms:          args.timeout_ms as u32,
+        ..
+    };
+    if !dcfg.udp_server_ip.try_set("127.0.0.1") || !dcfg.doh_url.try_set(args.doh_url[..]) {
+        fail_msg("invalid dns config");
+    }
+    var info_out = il::EndpointInfo { .. };
+    if args.dns_port > 0 {
+        if !il::lookup_endpoint_by_id_udp(dcfg, peer_id, args.origin[..], info_out) {
+            fail_msg("lookup_endpoint_by_id_udp failed");
+        }
+        check_resolved_info_relay(info_out, args.relay_url[..]);
+        if il::lookup_endpoint_by_id_udp(dcfg, unk_id, args.origin[..], info_out) {
+            fail_msg("expected NXDOMAIN on UDP DNS");
+        }
+    }
+    if args.doh_url.len > 0 {
+        if !il::lookup_endpoint_by_id_doh(dcfg, peer_id, args.origin[..], info_out) {
+            fail_msg("lookup_endpoint_by_id_doh failed");
+        }
+        check_resolved_info_relay(info_out, args.relay_url[..]);
+        if il::lookup_endpoint_by_id_doh(dcfg, unk_id, args.origin[..], info_out) {
+            fail_msg("expected NXDOMAIN on DoH");
+        }
+    }
+}
+
+fn run_dns_interop_mode(args: const PeerArgs&) {
+    var sk, ok_sk = build_secret_key(args.seed_hex[..]);
+    if !ok_sk { fail_msg("invalid --seed-hex"); }
+    defer ib::zeroize_secret_key(sk);
+    let my_id = ib::secret_key_public(sk);
+
+    var pcfg = il::PkarrRelayConfig {
+        allow_loopback_ssrf: true,
+        timeout_ms:          args.timeout_ms as u32,
+        ..
+    };
+    if args.pkarr_url.len > 0 && !pcfg.relay_url.try_set(args.pkarr_url[..]) {
+        fail_msg("invalid --pkarr-url");
+    }
+    if args.pkarr_url.len > 0 && args.relay_url.len > 0 {
+        var my_info = il::EndpointInfo { endpoint_id: my_id, .. };
+        if !il::endpoint_info_add_relay(my_info, args.relay_url[..]) {
+            fail_msg("endpoint_info_add_relay failed");
+        }
+        var spkt = il::PkarrSignedPacket { .. };
+        if !il::pkarr_sign_endpoint_info(sk, my_info, 30, il::pkarr_timestamp_now_us(), spkt) {
+            fail_msg("pkarr_sign_endpoint_info failed");
+        }
+        var st: i32 = 0;
+        if !il::pkarr_relay_publish(pcfg, spkt, st) || st != 204 {
+            fail_msg("pkarr_relay_publish failed");
+        }
+    }
+    if args.peer_id_hex.len > 0 {
+        let unk_sk, _ = ib::secret_key_from_bytes([0xEE; 32]);
+        let unk_id = ib::secret_key_public(unk_sk);
+        verify_dns_peer_lookups(args, pcfg, unk_id);
+    }
+    print("GOOSE_DNS_OK\n");
+    flush_stdout();
+}
+
+fn make_det_blob(len: i64, seed: u8, out: u8[>..]&) {
+    out.clear();
+    for i in len {
+        let _ = out.try_push((((i * 131) + (seed as i64) * 17) & 0xFF) as u8);
+    }
+}
+
+fn pump_blobs_server_until_done(
+    router:     ip::Router&,
+    store:      const iblob::BlobStore&,
+    blob_srv:   iblob::BlobServer&,
+    timeout_ms: i64,
+    now_ns:     u64&,
+) -> bool {
+    var saw_closed = false;
+    let deadline_ns = clock_ns() + timeout_ms * 1000000;
+    while clock_ns() < deadline_ns {
+        let _ = ip::router_step(router, now_ns) { hid, ep, rev =>
+            if hid == iblob::IROH_BLOBS_HANDLER_ID {
+                iblob::blob_server_on_event(blob_srv, store, ep, rev);
+            }
+            if rev.kind == ie::IrohEndpointEventKind.ConnectionClosed {
+                saw_closed = true;
+            }
+        };
+        iblob::blob_server_step(blob_srv, store, router.ep);
+        if blob_srv.completed_txs >= 1 && saw_closed { return true; }
+        now_ns += 5000000;
+        sleep_ms(2);
+    }
+    return false;
+}
+
+fn run_blobs_server_mode(args: const PeerArgs&) {
+    let sk, ok_sk = build_secret_key(args.seed_hex[..]);
+    if !ok_sk { fail_msg("invalid --seed-hex"); }
+    var store = iblob::BlobStore { .. };
+    var blob_data: u8[>..] = [];
+    make_det_blob(args.blob_len, args.blob_seed, blob_data);
+    var blob_hash = iblob::BlobHash { .. };
+    if !iblob::blob_store_add(store, blob_data[..], iblob::BlobFormat.Raw, blob_hash) {
+        fail_msg("blob_store_add failed");
+    }
+
+    var rb = ip::RouterBuilder { .. };
+    if !ip::router_builder_accept(rb, iblob::IROH_BLOBS_ALPN, iblob::IROH_BLOBS_HANDLER_ID) {
+        fail_msg("router_builder_accept failed");
+    }
+    let srv_cfg = ie::EndpointConfig {
+        secret_key:      sk,
+        has_secret_key:  true,
+        bind_ip:         "127.0.0.1",
+        bind_port:       0,
+        bind_udp:        true,
+        idle_timeout_ms: 15000,
+        ..
+    };
+    var router, err_r = ip::router_spawn(rb, srv_cfg);
+    if err_r != ie::IrohEndpointError.None { fail_msg("router_spawn failed"); }
+    var now_ns: u64 = 1000000000;
+    defer ip::router_shutdown(router, now_ns);
+
+    var id_hex:   u8[..64] = [];
+    var hash_hex: u8[..64] = [];
+    format_hex32(router.ep.local_id.bytes, id_hex);
+    format_hex32(blob_hash.bytes, hash_hex);
+    print("READY id=", id_hex[..], " udp_port=", router.ep.local_port, " hash=", hash_hex[..], "\n");
+    flush_stdout();
+
+    var blob_srv = iblob::BlobServer { .. };
+    if !pump_blobs_server_until_done(router, store, blob_srv, args.timeout_ms, now_ns) {
+        fail_msg("blobs server transfer timed out");
+    }
+    print("GOOSE_BLOBS_SERVER_OK\n");
+    flush_stdout();
+}
+
+fn pump_blobs_client_transfer(
+    ep:         ie::Endpoint&,
+    cli:        iblob::BlobClientTransfer&,
+    out_data:   u8[>..]&,
+    timeout_ms: i64,
+) -> bool {
+    var ev = ie::IrohEndpointEvent { .. };
+    let deadline_ns = clock_ns() + timeout_ms * 1000000;
+    while clock_ns() < deadline_ns {
+        step_ep_now(ep);
+        while ie::endpoint_poll_event(ep, ev) {
+            let _ = iblob::blob_client_on_event(cli, ep, ev, out_data);
+        }
+        if cli.done || cli.failed { return true; }
+        sleep_ms(2);
+    }
+    return false;
+}
+
+fn run_blobs_client_mode(args: const PeerArgs&) {
+    var peer_id = ib::EndpointId { .. };
+    if !parse_peer_id_hex(args.peer_id_hex[..], peer_id) { fail_msg("invalid --peer-id-hex"); }
+    let exp_hash, ok_h = iblob::parse_blob_hash_hex(args.blob_hash_hex[..]);
+    if !ok_h { fail_msg("invalid --blob-hash-hex"); }
+    var ep = bind_ep_from_args(args, EpBindRole.DirectDial);
+    defer ie::endpoint_close(ep);
+
+    let ip, ok_ip = core::parse_ip_addr(args.peer_ip[..]);
+    if !ok_ip { fail_msg("invalid --peer-ip"); }
+    var addr = ib::EndpointAddr { id: peer_id, .. };
+    if !ib::endpoint_addr_add_ip(addr, ip, args.peer_port) { fail_msg("bad peer addr"); }
+    let cid, err_d = ie::endpoint_dial(ep, addr, iblob::IROH_BLOBS_ALPN, clock_ns() as u64);
+    if err_d != ie::IrohEndpointError.None || cid == 0 { fail_msg("blobs dial failed"); }
+
+    var st = PeerState { .. };
+    var chunk: u8[>..] = [];
+    if !pump_until_dial_connected(ep, st, chunk, args.timeout_ms) {
+        fail_msg("blobs quic handshake failed");
+    }
+    var blob_cli = iblob::BlobClientTransfer { .. };
+    var out_data: u8[>..] = [];
+    let req = iblob::BlobGetRequest { format: iblob::BlobFormat.Raw, hash: exp_hash };
+    if !iblob::blob_client_start(blob_cli, ep, cid, req) { fail_msg("blob_client_start failed"); }
+    if !pump_blobs_client_transfer(ep, blob_cli, out_data, args.timeout_ms) {
+        fail_msg("blobs client transfer timed out");
+    }
+    if args.expect_rej {
+        if !blob_cli.failed || blob_cli.done { fail_msg("expected corrupted bao rejection"); }
+        ie::endpoint_close_conn(ep, cid, 0, "done");
+        flush_ep_ticks(ep, 6);
+        print("GOOSE_BLOBS_REJECT_OK\n");
+        flush_stdout();
+        return;
+    }
+    var expected: u8[>..] = [];
+    make_det_blob(args.blob_len, args.blob_seed, expected);
+    if !blob_cli.done || blob_cli.failed || out_data[..] != expected[..] {
+        fail_msg("blobs verification or payload mismatch");
+    }
+    ie::endpoint_close_conn(ep, cid, 0, "done");
+    flush_ep_ticks(ep, 6);
+    print("GOOSE_BLOBS_CLIENT_OK\n");
+    flush_stdout();
+}
+
 fn run_pubkey_mode(args: const PeerArgs&) {
     let sk, ok_sk = build_secret_key(args.seed_hex[..]);
     if !ok_sk { fail_msg("invalid --seed-hex"); }
@@ -634,8 +956,16 @@ fn main() {
 
     if parsed.mode[..] == "pubkey" {
         run_pubkey_mode(parsed);
+    } else if parsed.mode[..] == "write-test-pem" {
+        run_write_test_pem_mode(parsed);
     } else if parsed.mode[..] == "relay-client" {
         run_relay_client_mode(parsed);
+    } else if parsed.mode[..] == "dns-interop" {
+        run_dns_interop_mode(parsed);
+    } else if parsed.mode[..] == "blobs-server" {
+        run_blobs_server_mode(parsed);
+    } else if parsed.mode[..] == "blobs-client" {
+        run_blobs_client_mode(parsed);
     } else if parsed.mode[..] == "quic-dial" {
         run_dial_mode(parsed, false);
     } else if parsed.mode[..] == "pkarr-dial" {

@@ -199,6 +199,69 @@ async fn wait_endpoint_gone(rx: &mut ClientStream, expect_peer: EndpointId) {
     }
 }
 
+pub struct RelayClientArgs {
+    pub relay_url: RelayUrl,
+    pub min_ver: ProtocolVersion,
+    pub auth_token: Option<String>,
+    pub seed_bytes: [u8; 32],
+    pub expect_peer: EndpointId,
+    pub expect_msg: String,
+    pub reply_msg: String,
+    pub timeout_ms: u64,
+}
+
+pub async fn run_relay_client_mode(args: RelayClientArgs) -> Result<()> {
+    let timeout = Duration::from_millis(args.timeout_ms);
+    let rust_sk = SecretKey::from_bytes(&args.seed_bytes);
+    let rust_id = rust_sk.public();
+    let tls_cfg = CaTlsConfig::insecure_skip_verify()
+        .client_config(default_provider())
+        .anyerr()?;
+    let mut builder = ClientBuilder::new(args.relay_url, rust_sk, DnsResolver::new())
+        .tls_client_config(tls_cfg)
+        .min_protocol_version(args.min_ver);
+    if let Some(tok) = args.auth_token {
+        builder = builder.auth_token(tok);
+    }
+    let client = tokio::time::timeout(timeout, builder.connect())
+        .await
+        .map_err(|_| anyerr!("rust relay client connect timeout"))?
+        .anyerr()?;
+    let (mut rx, mut tx) = client.split();
+    println!(
+        "READY rust_id={}",
+        data_encoding::HEXLOWER.encode(rust_id.as_bytes()),
+    );
+    let got_msg = tokio::time::timeout(timeout, recv_expected_datagram(&mut rx, args.expect_peer))
+        .await
+        .map_err(|_| anyerr!("rust relay client recv timeout"))??;
+    if got_msg != args.expect_msg.as_bytes() {
+        return Err(anyerr!(
+            "relay payload mismatch: expected {:?}, got {:?}",
+            args.expect_msg,
+            String::from_utf8_lossy(&got_msg),
+        ));
+    }
+    tokio::time::timeout(
+        timeout,
+        tx.send(ClientToRelayMsg::Datagrams {
+            dst_endpoint_id: args.expect_peer,
+            datagrams: Datagrams::from(args.reply_msg.as_bytes()),
+        }),
+    )
+    .await
+    .map_err(|_| anyerr!("rust relay client send timeout"))?
+    .anyerr()?;
+    let _ = tokio::time::timeout(
+        Duration::from_millis(2000),
+        wait_endpoint_gone(&mut rx, args.expect_peer),
+    )
+    .await;
+    let _ = tx.close().await;
+    println!("RUST_RELAY_CLIENT_OK");
+    Ok(())
+}
+
 pub async fn wait_for_stdin_stop(timeout: Duration) -> bool {
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     matches!(
