@@ -154,23 +154,6 @@ fn agent_frame_kind_from_byte(tag: u8) -> AgentFrameKind, bool {
     return AgentFrameKind.InvokeReq, false;
 }
 
-fn put_u64_be(b: core::ByteBuilder&, v: u64) {
-    core::put_u32(b, ((v >> 32) & 0xFFFFFFFF) as u32);
-    core::put_u32(b, (v & 0xFFFFFFFF) as u32);
-}
-
-// Reads a big-endian `u64` from `cur`, returning `false` on EOF.
-//
-// Example:
-//   read_u64_be(cur) -> 42, true
-fn read_u64_be(cur: core::ByteCursor&) -> u64, bool {
-    let hi, ok_hi = core::read_u32(cur);
-    guard ok_hi else { return 0, false; }
-    let lo, ok_lo = core::read_u32(cur);
-    guard ok_lo else { return 0, false; }
-    return ((hi as u64) << 32) | lo, true;
-}
-
 // Reads `len` bytes from `cur` after enforcing `0 <= len <= max_len`.
 //
 // Example:
@@ -213,7 +196,7 @@ fn encode_agent_frame<B>(frame: const AgentFrame&, out: B&) -> bool {
     core::put_u8(b, AGENT_RPC_WIRE_MAGIC);
     core::put_u8(b, AGENT_RPC_WIRE_VER);
     core::put_u8(b, agent_frame_kind_to_byte(frame.kind));
-    put_u64_be(b, frame.req_id);
+    core::append_u64_be(b.buf, frame.req_id);
     core::put_u32(b, frame.seq);
     core::put_u8(b, if frame.is_final { 1 } else { 0 });
     core::put_u16(b, frame.method.len as u16);
@@ -249,8 +232,9 @@ fn decode_agent_frame_header(body: const u8[:], idx: i64&, out: AgentFrame&) -> 
     var committed = false;
     defer if !committed { idx = saved_idx; };
 
-    guard idx >= 0 && idx <= body.len else { return false; }
-    var cur = core::cursor_from(body[idx..]);
+    guard saved_idx >= 0 && saved_idx <= body.len else { return false; }
+    let rest = body[saved_idx..];
+    var cur = core::cursor_from(rest);
     let magic, ok_m = core::read_u8(cur);
     let ver, ok_v = core::read_u8(cur);
     let kind_tag, ok_kt = core::read_u8(cur);
@@ -260,16 +244,16 @@ fn decode_agent_frame_header(body: const u8[:], idx: i64&, out: AgentFrame&) -> 
     let kind, ok_k = agent_frame_kind_from_byte(kind_tag);
     guard ok_k else { return false; }
 
-    let req_id, ok_req = read_u64_be(cur);
+    let req_raw, ok_req = core::read_bytes(cur, 8);
     let seq, ok_seq = core::read_u32(cur);
     let fin_b, ok_fin = core::read_u8(cur);
     guard ok_req && ok_seq && ok_fin && fin_b <= 1 else { return false; }
 
     out.kind = kind;
-    out.req_id = req_id;
+    out.req_id = core::read_be_u64(req_raw, 0);
     out.seq = seq;
     out.is_final = fin_b == 1;
-    idx += body[saved_idx..].len - core::cursor_len(cur);
+    idx = saved_idx + (rest.len - core::cursor_len(cur));
     committed = true;
     return true;
 }
@@ -283,8 +267,9 @@ fn decode_agent_frame_ticket(body: const u8[:], idx: i64&, out: AgentFrame&) -> 
     var committed = false;
     defer if !committed { idx = saved_idx; };
 
-    guard idx >= 0 && idx <= body.len else { return false; }
-    var cur = core::cursor_from(body[idx..]);
+    guard saved_idx >= 0 && saved_idx <= body.len else { return false; }
+    let rest = body[saved_idx..];
+    var cur = core::cursor_from(rest);
     let has_t_b, ok_ht = core::read_u8(cur);
     guard ok_ht && has_t_b <= 1 else { return false; }
     if has_t_b == 0 {
@@ -318,8 +303,9 @@ fn decode_agent_frame_fields(body: const u8[:], idx: i64&, out: AgentFrame&) -> 
     var committed = false;
     defer if !committed { idx = saved_idx; };
 
-    guard idx >= 0 && idx <= body.len else { return false; }
-    var cur = core::cursor_from(body[idx..]);
+    guard saved_idx >= 0 && saved_idx <= body.len else { return false; }
+    let rest = body[saved_idx..];
+    var cur = core::cursor_from(rest);
     let m_len, ok_ml = core::read_u16(cur);
     guard ok_ml else { return false; }
     let m_slice, ok_ms = read_bounded_slice(cur, m_len, AGENT_RPC_MAX_METHOD);
@@ -341,7 +327,7 @@ fn decode_agent_frame_fields(body: const u8[:], idx: i64&, out: AgentFrame&) -> 
     guard out.method.try_set(m_slice) else { return false; }
     guard out.cap_token.try_set(c_slice) else { return false; }
     guard out.payload.try_set(p_slice) else { return false; }
-    idx += body[saved_idx..].len - core::cursor_len(cur);
+    idx = saved_idx + (rest.len - core::cursor_len(cur));
     guard decode_agent_frame_ticket(body, idx, out) else { return false; }
     committed = true;
     return true;
@@ -379,17 +365,15 @@ fn decode_agent_frame_cursor(wire: const u8[:], idx: i64&, out: AgentFrame&) -> 
         out = AgentFrame { .. };
     };
 
-    guard idx >= 0 && idx <= wire.len && wire.len - idx >= 4 else { return false; }
-    var len_cur = core::cursor_from(wire[idx..idx + 4]);
-    let blen_u32, ok_len = core::read_u32(len_cur);
-    let blen = blen_u32 as i64;
-    guard ok_len && blen >= AGENT_RPC_MIN_BODY_LEN && blen <= AGENT_RPC_MAX_BODY_LEN else {
-        return false;
-    }
-    guard wire.len - idx - 4 >= blen else { return false; }
-    guard decode_agent_frame_body(wire[idx + 4..idx + 4 + blen], out) else { return false; }
+    guard saved_idx >= 0 && saved_idx <= wire.len else { return false; }
+    let rest = wire[saved_idx..];
+    let blen, ok_len = peek_frame_body_len(rest);
+    guard ok_len && rest.len >= 4 else { return false; }
+    let body_tail = rest[4..];
+    guard blen >= AGENT_RPC_MIN_BODY_LEN && blen <= body_tail.len else { return false; }
+    guard decode_agent_frame_body(body_tail[..blen], out) else { return false; }
 
-    idx += 4 + blen;
+    idx = saved_idx + 4 + blen;
     committed = true;
     return true;
 }
@@ -408,20 +392,15 @@ fn decode_agent_frame(wire: const u8[:]) -> AgentFrame, bool {
 }
 
 fn find_inflight_slot(peer: const AgentRpcPeer&, conn_id: u64, req_id: u64) -> i64 {
-    for i in peer.inflight.len {
-        let s = peer.inflight[i];
-        if s.active && s.conn_id == conn_id && s.req_id == req_id {
-            return i;
-        }
+    for &s, i in peer.inflight {
+        if s.active && s.conn_id == conn_id && s.req_id == req_id { return i; }
     }
     return -1;
 }
 
 fn alloc_inflight_slot(peer: AgentRpcPeer&) -> i64 {
-    for i in peer.inflight.len {
-        if !peer.inflight[i].active {
-            return i;
-        }
+    for &s, i in peer.inflight {
+        if !s.active { return i; }
     }
     guard peer.inflight.len < AGENT_RPC_MAX_INFLIGHT else { return -1; }
     guard peer.inflight.try_push(AgentInflightSlot { .. }) else { return -1; }
@@ -429,11 +408,8 @@ fn alloc_inflight_slot(peer: AgentRpcPeer&) -> i64 {
 }
 
 fn find_stream_rx_slot(peer: const AgentRpcPeer&, conn_id: u64, stream_id: u64) -> i64 {
-    for i in peer.streams.len {
-        let s = peer.streams[i];
-        if s.active && s.conn_id == conn_id && s.stream_id == stream_id {
-            return i;
-        }
+    for &s, i in peer.streams {
+        if s.active && s.conn_id == conn_id && s.stream_id == stream_id { return i; }
     }
     return -1;
 }
@@ -442,45 +418,28 @@ fn get_or_alloc_stream_rx_slot(peer: AgentRpcPeer&, conn_id: u64, stream_id: u64
     let existing = find_stream_rx_slot(peer, conn_id, stream_id);
     if existing >= 0 { return existing; }
 
-    var free_idx: i64 = -1;
-    for i in peer.streams.len {
-        if !peer.streams[i].active {
-            free_idx = i;
-            break;
+    let entry = AgentStreamRxSlot { active: true, conn_id: conn_id, stream_id: stream_id, .. };
+    for &s, i in peer.streams {
+        if !s.active {
+            s = entry;
+            return i;
         }
     }
-    if free_idx >= 0 {
-        peer.streams[free_idx] = AgentStreamRxSlot {
-            active:    true,
-            conn_id:   conn_id,
-            stream_id: stream_id,
-            fin_seen:  false,
-            rx_len:    0,
-        };
-        return free_idx;
-    }
     guard peer.streams.len < AGENT_RPC_MAX_INFLIGHT else { return -1; }
-    guard peer.streams.try_push(AgentStreamRxSlot {
-        active:    true,
-        conn_id:   conn_id,
-        stream_id: stream_id,
-        ..
-    }) else {
-        return -1;
-    }
+    guard peer.streams.try_push(entry) else { return -1; }
     let sidx = peer.streams.len - 1;
     let needed = (sidx + 1) * AGENT_RPC_MAX_STREAM_RX;
-    if peer.rx_arena.len < needed {
-        peer.rx_arena.resize(needed, 0);
-    }
+    if peer.rx_arena.len < needed { peer.rx_arena.resize(needed, 0); }
     return sidx;
 }
 
 fn scrub_and_clear_rx_slot(peer: AgentRpcPeer&, sidx: i64) {
+    guard sidx >= 0 && sidx < peer.streams.len && sidx < AGENT_RPC_MAX_INFLIGHT else { return; }
     let base = sidx * AGENT_RPC_MAX_STREAM_RX;
     let rlen = peer.streams[sidx].rx_len;
-    if rlen > 0 && base + rlen <= peer.rx_arena.len {
-        core::secure_zeroize_slice(peer.rx_arena[base..base + rlen]);
+    if rlen > 0 && rlen <= AGENT_RPC_MAX_STREAM_RX && base >= 0 && base <= peer.rx_arena.len {
+        let tail = peer.rx_arena[base..];
+        if rlen <= tail.len { core::secure_zeroize_slice(tail[..rlen]); }
     }
     peer.streams[sidx] = AgentStreamRxSlot { .. };
 }
@@ -488,17 +447,15 @@ fn scrub_and_clear_rx_slot(peer: AgentRpcPeer&, sidx: i64) {
 // Releases stream RX buffers and inflight slots bound to `(conn_id, stream_id)`.
 fn peer_cleanup_stream(peer: AgentRpcPeer&, conn_id: u64, stream_id: u64) {
     for i in peer.streams.len {
-        if peer.streams[i].active &&
-            peer.streams[i].conn_id == conn_id &&
-            peer.streams[i].stream_id == stream_id {
+        guard i < peer.streams.len else { break; }
+        let s .= peer.streams[i];
+        if s.active && s.conn_id == conn_id && s.stream_id == stream_id {
             scrub_and_clear_rx_slot(peer, i);
         }
     }
-    for j in peer.inflight.len {
-        if peer.inflight[j].active &&
-            peer.inflight[j].conn_id == conn_id &&
-            peer.inflight[j].stream_id == stream_id {
-            peer.inflight[j] = AgentInflightSlot { .. };
+    for &slot in peer.inflight {
+        if slot.active && slot.conn_id == conn_id && slot.stream_id == stream_id {
+            slot = AgentInflightSlot { .. };
         }
     }
 }
@@ -506,26 +463,28 @@ fn peer_cleanup_stream(peer: AgentRpcPeer&, conn_id: u64, stream_id: u64) {
 // Releases all stream RX buffers and inflight slots belonging to `conn_id`.
 fn peer_cleanup_conn(peer: AgentRpcPeer&, conn_id: u64) {
     for i in peer.streams.len {
-        if peer.streams[i].active && peer.streams[i].conn_id == conn_id {
-            scrub_and_clear_rx_slot(peer, i);
-        }
+        guard i < peer.streams.len else { break; }
+        let s .= peer.streams[i];
+        if s.active && s.conn_id == conn_id { scrub_and_clear_rx_slot(peer, i); }
     }
-    for j in peer.inflight.len {
-        if peer.inflight[j].active && peer.inflight[j].conn_id == conn_id {
-            peer.inflight[j] = AgentInflightSlot { .. };
-        }
+    for &slot in peer.inflight {
+        if slot.active && slot.conn_id == conn_id { slot = AgentInflightSlot { .. }; }
     }
 }
 
 fn consume_stream_rx_prefix(peer: AgentRpcPeer&, sidx: i64, consumed: i64) {
+    guard sidx >= 0 && sidx < peer.streams.len && sidx < AGENT_RPC_MAX_INFLIGHT else { return; }
+    let slot .= peer.streams[sidx];
+    let rlen = slot.rx_len;
+    guard consumed > 0 && consumed <= rlen && rlen <= AGENT_RPC_MAX_STREAM_RX else { return; }
     let base = sidx * AGENT_RPC_MAX_STREAM_RX;
-    let rlen = peer.streams[sidx].rx_len;
-    guard consumed > 0 && consumed <= rlen else { return; }
+    guard base >= 0 && base <= peer.rx_arena.len else { return; }
+    let tail = peer.rx_arena[base..];
+    guard rlen <= tail.len else { return; }
+    let win = tail[..rlen];
     let rem = rlen - consumed;
-    for i in rem {
-        peer.rx_arena[base + i] = peer.rx_arena[base + consumed + i];
-    }
-    peer.streams[sidx].rx_len = rem;
+    for i in rem { win[i] = win[consumed + i]; }
+    slot.rx_len = rem;
 }
 
 // Reads the 4-byte frame body length prefix without advancing `buf`.
@@ -559,41 +518,37 @@ fn apply_rx_invoke_req(
         return false;
     }
     let idx = alloc_inflight_slot(peer);
-    guard idx >= 0 else {
+    guard idx >= 0 && idx < peer.inflight.len else {
         peer.rejected_frames += 1;
         return false;
     }
-    peer.inflight[idx] = AgentInflightSlot {
-        active:      true,
-        is_outbound: false,
-        conn_id:     conn_id,
-        stream_id:   stream_id,
-        req_id:      frame.req_id,
-        next_rx_seq: 1,
-        next_tx_seq: 0,
-        cancelled:   false,
-        ..
+    var slot = AgentInflightSlot {
+        active: true, conn_id: conn_id, stream_id: stream_id,
+        req_id: frame.req_id, next_rx_seq: 1, ..
     };
-    guard peer.inflight[idx].method.try_set(frame.method[..]) else {
-        peer.inflight[idx] = AgentInflightSlot { .. };
-        return false;
-    }
+    guard slot.method.try_set(frame.method[..]) else { return false; }
+    peer.inflight[idx] = slot;
     return true;
 }
 
 fn apply_rx_cancel_req(peer: AgentRpcPeer&, conn_id: u64, frame: const AgentFrame&) -> bool {
     let idx = find_inflight_slot(peer, conn_id, frame.req_id);
-    guard idx >= 0 && !peer.inflight[idx].is_outbound else {
+    guard idx >= 0 && idx < peer.inflight.len else {
         peer.rejected_frames += 1;
         return false;
     }
-    if frame.seq != peer.inflight[idx].next_rx_seq {
+    let slot .= peer.inflight[idx];
+    guard !slot.is_outbound else {
+        peer.rejected_frames += 1;
+        return false;
+    }
+    if frame.seq != slot.next_rx_seq {
         peer.seq_errors += 1;
         return false;
     }
-    guard peer.inflight[idx].next_rx_seq < AGENT_RPC_MAX_SEQ else { return false; }
-    peer.inflight[idx].next_rx_seq += 1;
-    peer.inflight[idx].cancelled = true;
+    guard slot.next_rx_seq < AGENT_RPC_MAX_SEQ else { return false; }
+    slot.next_rx_seq += 1;
+    slot.cancelled = true;
     return true;
 }
 
@@ -604,26 +559,28 @@ fn apply_rx_server_reply(
     frame:     const AgentFrame&,
 ) -> bool {
     let idx = find_inflight_slot(peer, conn_id, frame.req_id);
-    guard idx >= 0 &&
-        peer.inflight[idx].is_outbound &&
-        peer.inflight[idx].stream_id == stream_id else {
+    guard idx >= 0 && idx < peer.inflight.len else {
         peer.rejected_frames += 1;
         return false;
     }
-    if frame.seq != peer.inflight[idx].next_rx_seq {
+    let slot .= peer.inflight[idx];
+    guard slot.is_outbound && slot.stream_id == stream_id else {
+        peer.rejected_frames += 1;
+        return false;
+    }
+    if frame.seq != slot.next_rx_seq {
         peer.seq_errors += 1;
         peer_cleanup_stream(peer, conn_id, stream_id);
         return false;
     }
-    if frame.kind == AgentFrameKind.InvokeResp || frame.kind == AgentFrameKind.ErrorResp {
-        if !frame.is_final {
-            peer.rejected_frames += 1;
-            peer_cleanup_stream(peer, conn_id, stream_id);
-            return false;
-        }
+    if (frame.kind == AgentFrameKind.InvokeResp || frame.kind == AgentFrameKind.ErrorResp)
+        && !frame.is_final {
+        peer.rejected_frames += 1;
+        peer_cleanup_stream(peer, conn_id, stream_id);
+        return false;
     }
-    guard peer.inflight[idx].next_rx_seq < AGENT_RPC_MAX_SEQ else { return false; }
-    peer.inflight[idx].next_rx_seq += 1;
+    guard slot.next_rx_seq < AGENT_RPC_MAX_SEQ else { return false; }
+    slot.next_rx_seq += 1;
     if frame.is_final {
         peer.inflight[idx] = AgentInflightSlot { .. };
     }
@@ -647,6 +604,37 @@ fn validate_and_apply_rx_frame(
     };
 }
 
+fn finish_slot_rx_append(
+    peer:    AgentRpcPeer&,
+    sidx:    i64,
+    new_len: i64,
+    fin:     bool,
+) -> bool {
+    guard sidx >= 0 && sidx < peer.streams.len && sidx < AGENT_RPC_MAX_INFLIGHT else {
+        return false;
+    }
+    let slot .= peer.streams[sidx];
+    let conn_id = slot.conn_id;
+    let stream_id = slot.stream_id;
+    slot.rx_len = new_len;
+    if fin { slot.fin_seen = true; }
+    guard new_len >= 4 else { return true; }
+    guard new_len <= AGENT_RPC_MAX_STREAM_RX else {
+        reject_stream_slot(peer, conn_id, stream_id);
+        return false;
+    }
+    let base = sidx * AGENT_RPC_MAX_STREAM_RX;
+    guard base >= 0 && base <= peer.rx_arena.len else { return false; }
+    let tail = peer.rx_arena[base..];
+    guard new_len <= tail.len else { return false; }
+    let _, ok_len = peek_frame_body_len(tail[..new_len]);
+    if !ok_len {
+        reject_stream_slot(peer, conn_id, stream_id);
+        return false;
+    }
+    return true;
+}
+
 fn peer_feed_rx_chunk(
     peer:      AgentRpcPeer&,
     conn_id:   u64,
@@ -656,30 +644,33 @@ fn peer_feed_rx_chunk(
 ) -> bool {
     if data.len == 0 && !fin { return true; }
     let sidx = get_or_alloc_stream_rx_slot(peer, conn_id, stream_id);
-    if sidx < 0 {
+    guard sidx >= 0 && sidx < peer.streams.len && sidx < AGENT_RPC_MAX_INFLIGHT else {
         peer.rejected_frames += 1;
         return false;
     }
     let rlen = peer.streams[sidx].rx_len;
-    if rlen + data.len > AGENT_RPC_MAX_STREAM_RX {
+    if rlen < 0 || data.len > AGENT_RPC_MAX_STREAM_RX - rlen {
         reject_stream_slot(peer, conn_id, stream_id);
         return false;
     }
     let base = sidx * AGENT_RPC_MAX_STREAM_RX;
-    for i in data.len {
-        peer.rx_arena[base + rlen + i] = data[i];
+    guard base >= 0 && base <= peer.rx_arena.len else {
+        reject_stream_slot(peer, conn_id, stream_id);
+        return false;
     }
-    peer.streams[sidx].rx_len = rlen + data.len;
-    if fin { peer.streams[sidx].fin_seen = true; }
-    if peer.streams[sidx].rx_len >= 4 {
-        let end = base + peer.streams[sidx].rx_len;
-        let _, ok_len = peek_frame_body_len(peer.rx_arena[base..end]);
-        if !ok_len {
-            reject_stream_slot(peer, conn_id, stream_id);
-            return false;
-        }
+    let arena_tail = peer.rx_arena[base..];
+    guard arena_tail.len >= AGENT_RPC_MAX_STREAM_RX else {
+        reject_stream_slot(peer, conn_id, stream_id);
+        return false;
     }
-    return true;
+    let win = arena_tail[..AGENT_RPC_MAX_STREAM_RX];
+    let new_len = rlen + data.len;
+    guard rlen >= 0 && rlen <= win.len else { return false; }
+    let dst_tail = win[rlen..];
+    guard data.len >= 0 && data.len <= dst_tail.len else { return false; }
+    let dst = dst_tail[..data.len];
+    for i in data.len { dst[i] = data[i]; }
+    return finish_slot_rx_append(peer, sidx, new_len, fin);
 }
 
 fn copy_arena_tail_to_slot(
@@ -689,10 +680,17 @@ fn copy_arena_tail_to_slot(
     n:       i64,
     fin:     bool,
 ) -> bool {
-    let conn_id = peer.streams[sidx].conn_id;
-    let stream_id = peer.streams[sidx].stream_id;
-    let rlen = peer.streams[sidx].rx_len;
-    if rlen + n > AGENT_RPC_MAX_STREAM_RX {
+    guard sidx >= 0 && sidx < peer.streams.len && sidx < AGENT_RPC_MAX_INFLIGHT
+        && old_len >= 0 && n >= 0 else {
+        return false;
+    }
+    let slot .= peer.streams[sidx];
+    let conn_id = slot.conn_id;
+    let stream_id = slot.stream_id;
+    let rlen = slot.rx_len;
+    let base = sidx * AGENT_RPC_MAX_STREAM_RX;
+    if rlen < 0 || n > AGENT_RPC_MAX_STREAM_RX - rlen || old_len > peer.rx_arena.len - n
+        || base < 0 || base > old_len - AGENT_RPC_MAX_STREAM_RX {
         if peer.rx_arena.len > old_len {
             core::secure_zeroize_slice(peer.rx_arena[old_len..]);
             peer.rx_arena.resize(old_len);
@@ -700,25 +698,27 @@ fn copy_arena_tail_to_slot(
         reject_stream_slot(peer, conn_id, stream_id);
         return false;
     }
-    let base = sidx * AGENT_RPC_MAX_STREAM_RX;
-    for i in n {
-        peer.rx_arena[base + rlen + i] = peer.rx_arena[old_len + i];
+    guard base <= peer.rx_arena.len && old_len <= peer.rx_arena.len else { return false; }
+    let new_len = rlen + n;
+    var copy_ok = false;
+    if rlen >= 0 && new_len <= AGENT_RPC_MAX_STREAM_RX {
+        let arena_tail = peer.rx_arena[base..];
+        let src_tail = peer.rx_arena[old_len..];
+        let win_ok = arena_tail.len >= AGENT_RPC_MAX_STREAM_RX && n <= src_tail.len;
+        let win = if win_ok { arena_tail[..AGENT_RPC_MAX_STREAM_RX] } else { arena_tail[..0] };
+        let src = if win_ok { src_tail[..n] } else { src_tail[..0] };
+        let dst_tail = if win_ok && rlen <= win.len { win[rlen..] } else { win[..0] };
+        if win_ok && n <= dst_tail.len {
+            for i in n { dst_tail[i] = src[i]; }
+            copy_ok = true;
+        }
     }
     if peer.rx_arena.len > old_len {
         core::secure_zeroize_slice(peer.rx_arena[old_len..]);
         peer.rx_arena.resize(old_len);
     }
-    peer.streams[sidx].rx_len = rlen + n;
-    if fin { peer.streams[sidx].fin_seen = true; }
-    if peer.streams[sidx].rx_len >= 4 {
-        let end = base + peer.streams[sidx].rx_len;
-        let _, ok_len = peek_frame_body_len(peer.rx_arena[base..end]);
-        if !ok_len {
-            reject_stream_slot(peer, conn_id, stream_id);
-            return false;
-        }
-    }
-    return true;
+    guard copy_ok else { return false; }
+    return finish_slot_rx_append(peer, sidx, new_len, fin);
 }
 
 fn peer_ingest_stream_rx(
@@ -757,17 +757,26 @@ fn reject_stream_slot(peer: AgentRpcPeer&, conn_id: u64, stream_id: u64) {
 }
 
 fn check_stream_frame_ready(peer: AgentRpcPeer&, sidx: i64) -> bool {
-    let conn_id = peer.streams[sidx].conn_id;
-    let stream_id = peer.streams[sidx].stream_id;
-    let rx_len = peer.streams[sidx].rx_len;
-    let fin = peer.streams[sidx].fin_seen;
+    guard sidx >= 0 && sidx < peer.streams.len && sidx < AGENT_RPC_MAX_INFLIGHT else {
+        return false;
+    }
+    let slot .= peer.streams[sidx];
+    let conn_id = slot.conn_id;
+    let stream_id = slot.stream_id;
+    let rx_len = slot.rx_len;
+    let fin = slot.fin_seen;
     let base = sidx * AGENT_RPC_MAX_STREAM_RX;
     if rx_len < 4 {
         if fin && rx_len > 0 { reject_stream_slot(peer, conn_id, stream_id); }
         if fin && rx_len == 0 { scrub_and_clear_rx_slot(peer, sidx); }
         return false;
     }
-    let blen, ok_blen = peek_frame_body_len(peer.rx_arena[base..base + rx_len]);
+    guard rx_len <= AGENT_RPC_MAX_STREAM_RX && base >= 0 && base <= peer.rx_arena.len else {
+        return false;
+    }
+    let tail = peer.rx_arena[base..];
+    guard rx_len <= tail.len else { return false; }
+    let blen, ok_blen = peek_frame_body_len(tail[..rx_len]);
     if !ok_blen {
         reject_stream_slot(peer, conn_id, stream_id);
         return false;
@@ -780,23 +789,35 @@ fn check_stream_frame_ready(peer: AgentRpcPeer&, sidx: i64) -> bool {
 }
 
 fn try_pop_stream_frame(peer: AgentRpcPeer&, sidx: i64, out_frame: AgentFrame&) -> bool {
-    guard sidx >= 0 && peer.streams[sidx].active else { return false; }
+    guard sidx >= 0 && sidx < peer.streams.len && sidx < AGENT_RPC_MAX_INFLIGHT
+        && peer.streams[sidx].active else {
+        return false;
+    }
     guard check_stream_frame_ready(peer, sidx) else { return false; }
+    guard sidx < peer.streams.len else { return false; }
 
-    let conn_id = peer.streams[sidx].conn_id;
-    let stream_id = peer.streams[sidx].stream_id;
+    let slot .= peer.streams[sidx];
+    let conn_id = slot.conn_id;
+    let stream_id = slot.stream_id;
+    let rlen = slot.rx_len;
     let base = sidx * AGENT_RPC_MAX_STREAM_RX;
-    let end = base + peer.streams[sidx].rx_len;
+    guard rlen >= 0 && rlen <= AGENT_RPC_MAX_STREAM_RX
+        && base >= 0 && base <= peer.rx_arena.len else {
+        return false;
+    }
+    let tail = peer.rx_arena[base..];
+    guard rlen <= tail.len else { return false; }
     var idx: i64 = 0;
-    let ok_dec = decode_agent_frame_cursor(peer.rx_arena[base..end], idx, out_frame);
+    let ok_dec = decode_agent_frame_cursor(tail[..rlen], idx, out_frame);
     if !ok_dec {
         reject_stream_slot(peer, conn_id, stream_id);
         out_frame = AgentFrame { .. };
         return false;
     }
     consume_stream_rx_prefix(peer, sidx, idx);
-    if peer.streams[sidx].rx_len == 0 && peer.streams[sidx].fin_seen {
-        scrub_and_clear_rx_slot(peer, sidx);
+    if sidx < peer.streams.len {
+        let post .= peer.streams[sidx];
+        if post.rx_len == 0 && post.fin_seen { scrub_and_clear_rx_slot(peer, sidx); }
     }
     guard validate_and_apply_rx_frame(peer, conn_id, stream_id, out_frame) else {
         out_frame = AgentFrame { .. };
@@ -845,9 +866,11 @@ fn peer_drain_frame(
     out_stream_id = 0;
     out_frame = AgentFrame { .. };
     for i in peer.streams.len {
-        if peer.streams[i].active && peer.streams[i].rx_len >= 4 {
-            let cid = peer.streams[i].conn_id;
-            let sid = peer.streams[i].stream_id;
+        guard i < peer.streams.len else { break; }
+        let s .= peer.streams[i];
+        if s.active && s.rx_len >= 4 {
+            let cid = s.conn_id;
+            let sid = s.stream_id;
             if try_pop_stream_frame(peer, i, out_frame) {
                 out_conn_id = cid;
                 out_stream_id = sid;
@@ -895,7 +918,7 @@ fn client_invoke(
         guard iblob::format_blob_ticket(ticket, tkt_chk) else { return 0, 0, false; }
     }
     let sidx = alloc_inflight_slot(peer);
-    guard sidx >= 0 else { return 0, 0, false; }
+    guard sidx >= 0 && sidx < peer.inflight.len else { return 0, 0, false; }
 
     let req_id = peer.next_req_id;
     var frame = AgentFrame {
@@ -918,18 +941,12 @@ fn client_invoke(
     guard write_frame_to_stream(peer, ep, conn_id, stream_id, frame, false) else {
         return 0, 0, false;
     }
+    guard sidx < peer.inflight.len else { return 0, 0, false; }
 
     peer.next_req_id += 1;
     peer.inflight[sidx] = AgentInflightSlot {
-        active:      true,
-        is_outbound: true,
-        conn_id:     conn_id,
-        stream_id:   stream_id,
-        req_id:      req_id,
-        next_rx_seq: 0,
-        next_tx_seq: 1,
-        cancelled:   false,
-        method:      frame.method,
+        active: true, is_outbound: true, conn_id: conn_id, stream_id: stream_id,
+        req_id: req_id, next_tx_seq: 1, method: frame.method, ..
     };
     return req_id, stream_id, true;
 }
@@ -942,105 +959,96 @@ fn send_inbound_slot_frame(
     frame:   AgentFrame&,
 ) -> bool {
     let idx = find_inflight_slot(peer, conn_id, req_id);
-    guard idx >= 0 && !peer.inflight[idx].is_outbound else { return false; }
-    if frame.kind == AgentFrameKind.StreamChunk && peer.inflight[idx].cancelled {
+    guard idx >= 0 && idx < peer.inflight.len else { return false; }
+    let slot .= peer.inflight[idx];
+    guard !slot.is_outbound else { return false; }
+    if frame.kind == AgentFrameKind.StreamChunk && slot.cancelled {
         return false;
     }
-    guard peer.inflight[idx].next_tx_seq < AGENT_RPC_MAX_SEQ else { return false; }
+    guard slot.next_tx_seq < AGENT_RPC_MAX_SEQ else { return false; }
 
     frame.req_id = req_id;
-    frame.seq = peer.inflight[idx].next_tx_seq;
-    guard frame.method.try_set(peer.inflight[idx].method[..]) else { return false; }
-    let sid = peer.inflight[idx].stream_id;
+    frame.seq = slot.next_tx_seq;
+    guard frame.method.try_set(slot.method[..]) else { return false; }
+    let sid = slot.stream_id;
     guard write_frame_to_stream(peer, ep, conn_id, sid, frame, frame.is_final) else {
         return false;
     }
-    peer.inflight[idx].next_tx_seq += 1;
+    guard idx < peer.inflight.len else { return false; }
     if frame.is_final {
         peer.inflight[idx] = AgentInflightSlot { .. };
+    } else {
+        peer.inflight[idx].next_tx_seq += 1;
     }
     return true;
 }
 
-// Sends one server `StreamChunk` frame on the stream bound to `(conn_id, req_id)`.
-fn send_stream_chunk(
-    peer:     AgentRpcPeer&,
-    ep:       ie::Endpoint&,
-    conn_id:  u64,
-    req_id:   u64,
-    payload:  const u8[:],
-    is_final: bool,
-) -> bool {
-    guard payload.len <= AGENT_RPC_MAX_PAYLOAD else { return false; }
-    var frame = AgentFrame {
-        kind:     AgentFrameKind.StreamChunk,
-        is_final: is_final,
-        ..
-    };
-    guard frame.payload.try_set(payload) else { return false; }
-    return send_inbound_slot_frame(peer, ep, conn_id, req_id, frame);
-}
-
-// Sends a final `InvokeResp` frame (with optional `BlobTicket`) for `(conn_id, req_id)`.
-fn send_resp(
+fn send_inbound_payload_frame(
     peer:       AgentRpcPeer&,
     ep:         ie::Endpoint&,
     conn_id:    u64,
     req_id:     u64,
+    kind:       AgentFrameKind,
+    is_final:   bool,
     payload:    const u8[:],
     has_ticket: bool,
     ticket:     const iblob::BlobTicket&,
 ) -> bool {
     guard payload.len <= AGENT_RPC_MAX_PAYLOAD else { return false; }
     var frame = AgentFrame {
-        kind:       AgentFrameKind.InvokeResp,
-        is_final:   true,
-        has_ticket: has_ticket,
-        ticket:     ticket,
-        ..
+        kind: kind, is_final: is_final, has_ticket: has_ticket, ticket: ticket, ..
     };
     guard frame.payload.try_set(payload) else { return false; }
     return send_inbound_slot_frame(peer, ep, conn_id, req_id, frame);
 }
 
+// Sends one server `StreamChunk` frame on the stream bound to `(conn_id, req_id)`.
+fn send_stream_chunk(
+    peer:    AgentRpcPeer&, ep: ie::Endpoint&, conn_id: u64, req_id: u64,
+    payload: const u8[:], is_final: bool,
+) -> bool {
+    let no_tkt = iblob::BlobTicket { .. };
+    return send_inbound_payload_frame(
+        peer, ep, conn_id, req_id, AgentFrameKind.StreamChunk, is_final, payload, false, no_tkt,
+    );
+}
+
+// Sends a final `InvokeResp` frame (with optional `BlobTicket`) for `(conn_id, req_id)`.
+fn send_resp(
+    peer:    AgentRpcPeer&, ep: ie::Endpoint&, conn_id: u64, req_id: u64,
+    payload: const u8[:], has_ticket: bool, ticket: const iblob::BlobTicket&,
+) -> bool {
+    return send_inbound_payload_frame(
+        peer, ep, conn_id, req_id, AgentFrameKind.InvokeResp, true, payload, has_ticket, ticket,
+    );
+}
+
 // Sends a terminal `ErrorResp` frame for `(conn_id, req_id)`.
 fn send_error_resp(
-    peer:    AgentRpcPeer&,
-    ep:      ie::Endpoint&,
-    conn_id: u64,
-    req_id:  u64,
-    err_msg: const u8[:],
+    peer: AgentRpcPeer&, ep: ie::Endpoint&, conn_id: u64, req_id: u64, err_msg: const u8[:],
 ) -> bool {
-    guard err_msg.len <= AGENT_RPC_MAX_PAYLOAD else { return false; }
-    var frame = AgentFrame {
-        kind:     AgentFrameKind.ErrorResp,
-        is_final: true,
-        ..
-    };
-    guard frame.payload.try_set(err_msg) else { return false; }
-    return send_inbound_slot_frame(peer, ep, conn_id, req_id, frame);
+    let no_tkt = iblob::BlobTicket { .. };
+    return send_inbound_payload_frame(
+        peer, ep, conn_id, req_id, AgentFrameKind.ErrorResp, true, err_msg, false, no_tkt,
+    );
 }
 
 // Sends `CancelReq` on an active outbound request stream and marks it cancelled.
 fn cancel_req(peer: AgentRpcPeer&, ep: ie::Endpoint&, conn_id: u64, req_id: u64) -> bool {
     let idx = find_inflight_slot(peer, conn_id, req_id);
-    guard idx >= 0 &&
-        peer.inflight[idx].is_outbound &&
-        !peer.inflight[idx].cancelled else {
+    guard idx >= 0 && idx < peer.inflight.len else { return false; }
+    let slot .= peer.inflight[idx];
+    guard slot.is_outbound && !slot.cancelled && slot.next_tx_seq < AGENT_RPC_MAX_SEQ else {
         return false;
     }
-    guard peer.inflight[idx].next_tx_seq < AGENT_RPC_MAX_SEQ else { return false; }
 
     var frame = AgentFrame {
-        kind:     AgentFrameKind.CancelReq,
-        req_id:   req_id,
-        seq:      peer.inflight[idx].next_tx_seq,
-        is_final: true,
-        ..
+        kind: AgentFrameKind.CancelReq, req_id: req_id, seq: slot.next_tx_seq, is_final: true, ..
     };
-    guard frame.method.try_set(peer.inflight[idx].method[..]) else { return false; }
-    let sid = peer.inflight[idx].stream_id;
+    guard frame.method.try_set(slot.method[..]) else { return false; }
+    let sid = slot.stream_id;
     guard write_frame_to_stream(peer, ep, conn_id, sid, frame, true) else { return false; }
+    guard idx < peer.inflight.len else { return false; }
 
     peer.inflight[idx].next_tx_seq += 1;
     peer.inflight[idx].cancelled = true;

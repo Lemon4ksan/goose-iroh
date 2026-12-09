@@ -89,17 +89,19 @@ fn decode_app_datagram_cursor(raw: const u8[:], idx: i64&) -> AppDatagram, bool 
     let saved_idx = idx;
     var committed = false;
     defer if !committed { idx = saved_idx; };
-    let hdr_end = core::add_sat_i64(idx, IROH_MP_CHAN_HEADER_LEN);
-    guard idx >= 0 && hdr_end <= raw.len else { return AppDatagram { .. }, false; }
-    let tag = raw[idx];
-    let plen = core::read_be_u16(raw, idx + 1) as i64;
-    let end = core::add_sat_i64(hdr_end, plen);
-    guard tag != 0 && plen <= IROH_MP_CHAN_MAX_PAYLOAD && end <= raw.len else {
+    guard saved_idx >= 0 && saved_idx <= raw.len else { return AppDatagram { .. }, false; }
+    let rest = raw[saved_idx..];
+    var cur = core::cursor_from(rest);
+    let tag, ok_t = core::read_u8(cur);
+    let plen, ok_l = core::read_u16(cur);
+    guard ok_t && ok_l && tag != 0 && plen <= IROH_MP_CHAN_MAX_PAYLOAD else {
         return AppDatagram { .. }, false;
     }
+    let payload, ok_p = core::read_bytes(cur, plen);
+    guard ok_p else { return AppDatagram { .. }, false; }
     var dg = AppDatagram { channel_tag: tag, .. };
-    guard dg.payload.try_set(raw[hdr_end..end]) else { return AppDatagram { .. }, false; }
-    idx = end;
+    guard dg.payload.try_set(payload) else { return AppDatagram { .. }, false; }
+    idx = saved_idx + (rest.len - core::cursor_len(cur));
     committed = true;
     return dg, true;
 }
@@ -175,9 +177,8 @@ fn classify_path_transport(peer_ip: const u8[:], peer_port: u16) -> MultipathTra
 
 fn find_mp_conn_idx(coord: const MultipathEndpointCoord&, conn_id: u64) -> i64 {
     for i in coord.conns.len {
-        if coord.conns[i].active && coord.conns[i].conn_id == conn_id {
-            return i;
-        }
+        let c .= coord.conns[i];
+        if c.active && c.conn_id == conn_id { return i; }
     }
     return -1;
 }
@@ -185,45 +186,35 @@ fn find_mp_conn_idx(coord: const MultipathEndpointCoord&, conn_id: u64) -> i64 {
 fn ensure_mp_conn_idx(coord: MultipathEndpointCoord&, conn_id: u64) -> i64 {
     let existing = find_mp_conn_idx(coord, conn_id);
     if existing >= 0 { return existing; }
-    for i in coord.conns.len {
-        if !coord.conns[i].active {
-            coord.conns[i] = MultipathConnState { active: true, conn_id: conn_id, .. };
+    let fresh = MultipathConnState { active: true, conn_id: conn_id, .. };
+    for &c, i in coord.conns {
+        if !c.active {
+            c = fresh;
             return i;
         }
     }
     guard coord.conns.len < IROH_MP_MAX_CONNS else { return -1; }
     let idx = coord.conns.len;
-    guard coord.conns.try_push(MultipathConnState {
-        active:  true,
-        conn_id: conn_id,
-        ..
-    }) else {
-        return -1;
-    }
-    return idx;
+    return if coord.conns.try_push(fresh) { idx } else { -1 };
 }
 
 fn find_mp_path_idx(conn: const MultipathConnState&, path_id: u64) -> i64 {
     for i in conn.paths.len {
-        if conn.paths[i].active && conn.paths[i].path_id == path_id {
-            return i;
-        }
+        let p .= conn.paths[i];
+        if p.active && p.path_id == path_id { return i; }
     }
     return -1;
 }
 
-fn upsert_mp_path_entry(
-    conn:  MultipathConnState&,
-    entry: const MultipathPathEntry&,
-) -> bool {
+fn upsert_mp_path_entry(conn: MultipathConnState&, entry: const MultipathPathEntry&) -> bool {
     let idx = find_mp_path_idx(conn, entry.path_id);
-    if idx >= 0 {
+    if idx >= 0 && idx < conn.paths.len {
         conn.paths[idx] = entry;
         return true;
     }
-    for i in conn.paths.len {
-        if !conn.paths[i].active || conn.paths[i].abandoned {
-            conn.paths[i] = entry;
+    for &p in conn.paths {
+        if !p.active || p.abandoned {
+            p = entry;
             return true;
         }
     }
@@ -241,7 +232,7 @@ fn mp_coord_register_conn(
 ) -> bool {
     guard conn_id > 0 && peer_ip.len <= 64 else { return false; }
     let c_idx = ensure_mp_conn_idx(coord, conn_id);
-    guard c_idx >= 0 else { return false; }
+    guard c_idx >= 0 && c_idx < coord.conns.len else { return false; }
     let conn .= coord.conns[c_idx];
     conn.peer_id = peer_id;
     let resolved = if transport == MultipathTransport.Unknown {
@@ -265,6 +256,32 @@ fn mp_coord_register_conn(
     return upsert_mp_path_entry(conn, p0);
 }
 
+fn open_and_track_mp_path(
+    coord:     MultipathEndpointCoord&,
+    ep:        Endpoint&,
+    conn_id:   u64,
+    transport: MultipathTransport,
+    peer_ip:   const u8[:],
+    peer_port: u16,
+) -> u64, bool {
+    let c_idx = ensure_mp_conn_idx(coord, conn_id);
+    guard c_idx >= 0 else { return 0, false; }
+    let pid, ok_open = quic::quic_endpoint_open_path(ep.quic, conn_id, peer_ip, peer_port);
+    guard ok_open else { return 0, false; }
+    var entry = MultipathPathEntry {
+        active:          true, path_id: pid, transport: transport,
+        local_available: true, remote_available: true, peer_port: peer_port, ..
+    };
+    guard c_idx >= 0 && c_idx < coord.conns.len else { return 0, false; }
+    if entry.peer_ip.try_set(peer_ip) {
+        if upsert_mp_path_entry(coord.conns[c_idx], entry) { return pid, true; }
+    }
+    let _ = quic::quic_endpoint_abandon_path(
+        ep.quic, conn_id, pid, rfc::QUIC_MP_ERR_RESOURCE_LIMIT_REACHED,
+    );
+    return 0, false;
+}
+
 // Opens a non-blocking parallel direct UDP path alongside active paths on `conn_id`.
 fn mp_coord_open_direct_path(
     coord:     MultipathEndpointCoord&,
@@ -282,27 +299,9 @@ fn mp_coord_open_direct_path(
     }
     let parsed_ip, ok_ip = core::parse_ip_addr(peer_ip);
     guard ok_ip && is_compatible_target_ip(ep, parsed_ip) else { return 0, false; }
-    let c_idx = ensure_mp_conn_idx(coord, conn_id);
-    guard c_idx >= 0 else { return 0, false; }
-    let pid, ok_open = quic::quic_endpoint_open_path(ep.quic, conn_id, peer_ip, peer_port);
-    guard ok_open else { return 0, false; }
-    var entry = MultipathPathEntry {
-        active:           true,
-        path_id:          pid,
-        transport:        MultipathTransport.DirectUdp,
-        validated:        false,
-        local_available:  true,
-        remote_available: true,
-        peer_port:        peer_port,
-        ..
-    };
-    if !entry.peer_ip.try_set(peer_ip) || !upsert_mp_path_entry(coord.conns[c_idx], entry) {
-        let _ = quic::quic_endpoint_abandon_path(
-            ep.quic, conn_id, pid, rfc::QUIC_MP_ERR_RESOURCE_LIMIT_REACHED,
-        );
-        return 0, false;
-    }
-    return pid, true;
+    return open_and_track_mp_path(
+        coord, ep, conn_id, MultipathTransport.DirectUdp, peer_ip, peer_port,
+    );
 }
 
 // Opens a non-blocking parallel relay path toward `peer_id` on `conn_id`.
@@ -322,29 +321,9 @@ fn mp_coord_open_relay_path(
     }
     var vloc_ip: u8[..64] = [];
     guard alloc_or_get_relay_route(ep.relay_routes, peer_id, vloc_ip) else { return 0, false; }
-    let c_idx = ensure_mp_conn_idx(coord, conn_id);
-    guard c_idx >= 0 else { return 0, false; }
-    let pid, ok_open = quic::quic_endpoint_open_path(
-        ep.quic, conn_id, vloc_ip[..], IROH_RELAY_VLOC_PORT,
+    return open_and_track_mp_path(
+        coord, ep, conn_id, MultipathTransport.Relay, vloc_ip[..], IROH_RELAY_VLOC_PORT,
     );
-    guard ok_open else { return 0, false; }
-    var entry = MultipathPathEntry {
-        active:           true,
-        path_id:          pid,
-        transport:        MultipathTransport.Relay,
-        validated:        false,
-        local_available:  true,
-        remote_available: true,
-        peer_port:        IROH_RELAY_VLOC_PORT,
-        ..
-    };
-    if !entry.peer_ip.try_set(vloc_ip[..]) || !upsert_mp_path_entry(coord.conns[c_idx], entry) {
-        let _ = quic::quic_endpoint_abandon_path(
-            ep.quic, conn_id, pid, rfc::QUIC_MP_ERR_RESOURCE_LIMIT_REACHED,
-        );
-        return 0, false;
-    }
-    return pid, true;
 }
 // Updates scheduling status (`Available` or `Backup`) for `path_id` and records local state.
 fn mp_coord_set_path_status(
@@ -364,10 +343,11 @@ fn mp_coord_set_path_status(
         return false;
     }
     let c_idx = find_mp_conn_idx(coord, conn_id);
-    if c_idx >= 0 {
-        let p_idx = find_mp_path_idx(coord.conns[c_idx], path_id);
-        if p_idx >= 0 {
-            coord.conns[c_idx].paths[p_idx].local_available = available;
+    if c_idx >= 0 && c_idx < coord.conns.len {
+        let conn .= coord.conns[c_idx];
+        let p_idx = find_mp_path_idx(conn, path_id);
+        if p_idx >= 0 && p_idx < conn.paths.len {
+            conn.paths[p_idx].local_available = available;
         }
     }
     return true;
@@ -388,12 +368,14 @@ fn mp_coord_abandon_path(
         return false;
     }
     let c_idx = find_mp_conn_idx(coord, conn_id);
-    if c_idx >= 0 {
-        let p_idx = find_mp_path_idx(coord.conns[c_idx], path_id);
-        if p_idx >= 0 {
-            coord.conns[c_idx].paths[p_idx].abandoned = true;
-            coord.conns[c_idx].paths[p_idx].local_available = false;
-            coord.conns[c_idx].paths[p_idx].abandon_error = error_code;
+    if c_idx >= 0 && c_idx < coord.conns.len {
+        let conn .= coord.conns[c_idx];
+        let p_idx = find_mp_path_idx(conn, path_id);
+        if p_idx >= 0 && p_idx < conn.paths.len {
+            let p .= conn.paths[p_idx];
+            p.abandoned = true;
+            p.local_available = false;
+            p.abandon_error = error_code;
         }
     }
     return true;
@@ -413,7 +395,7 @@ fn mp_coord_set_max_path_id(
         return false;
     }
     let c_idx = find_mp_conn_idx(coord, conn_id);
-    if c_idx >= 0 {
+    if c_idx >= 0 && c_idx < coord.conns.len {
         coord.conns[c_idx].local_max_pid = max_path_id;
     }
     return true;
@@ -436,10 +418,12 @@ fn mp_coord_query_path(
         return false;
     }
     let c_idx = find_mp_conn_idx(coord, conn_id);
-    if c_idx >= 0 {
-        let p_idx = find_mp_path_idx(coord.conns[c_idx], path_id);
-        if p_idx >= 0 && coord.conns[c_idx].paths[p_idx].transport != MultipathTransport.Unknown {
-            out_trans = coord.conns[c_idx].paths[p_idx].transport;
+    if c_idx >= 0 && c_idx < coord.conns.len {
+        let conn .= coord.conns[c_idx];
+        let p_idx = find_mp_path_idx(conn, path_id);
+        if p_idx >= 0 && p_idx < conn.paths.len
+            && conn.paths[p_idx].transport != MultipathTransport.Unknown {
+            out_trans = conn.paths[p_idx].transport;
             return true;
         }
     }
@@ -451,10 +435,10 @@ fn handle_mp_path_opened_ev(
     ev:    const IrohEndpointEvent&,
 ) {
     let c_idx = ensure_mp_conn_idx(coord, ev.conn_id);
-    guard c_idx >= 0 else { return; }
+    guard c_idx >= 0 && c_idx < coord.conns.len else { return; }
     let conn .= coord.conns[c_idx];
     let p_idx = find_mp_path_idx(conn, ev.path_id);
-    if p_idx >= 0 {
+    if p_idx >= 0 && p_idx < conn.paths.len {
         let slot .= conn.paths[p_idx];
         guard !slot.abandoned else { return; }
         slot.validated = true;
@@ -489,10 +473,10 @@ fn handle_mp_path_status_ev(
     ev:    const IrohEndpointEvent&,
 ) {
     let c_idx = ensure_mp_conn_idx(coord, ev.conn_id);
-    guard c_idx >= 0 else { return; }
+    guard c_idx >= 0 && c_idx < coord.conns.len else { return; }
     let conn .= coord.conns[c_idx];
     let p_idx = find_mp_path_idx(conn, ev.path_id);
-    if p_idx >= 0 {
+    if p_idx >= 0 && p_idx < conn.paths.len {
         conn.paths[p_idx].remote_available = ev.path_status_available;
         return;
     }
@@ -512,10 +496,11 @@ fn handle_mp_path_abandoned_ev(
     ev:    const IrohEndpointEvent&,
 ) {
     let c_idx = find_mp_conn_idx(coord, ev.conn_id);
-    guard c_idx >= 0 else { return; }
-    let p_idx = find_mp_path_idx(coord.conns[c_idx], ev.path_id);
-    guard p_idx >= 0 else { return; }
-    let slot .= coord.conns[c_idx].paths[p_idx];
+    guard c_idx >= 0 && c_idx < coord.conns.len else { return; }
+    let conn .= coord.conns[c_idx];
+    let p_idx = find_mp_path_idx(conn, ev.path_id);
+    guard p_idx >= 0 && p_idx < conn.paths.len else { return; }
+    let slot .= conn.paths[p_idx];
     slot.abandoned = true;
     slot.local_available = false;
     slot.abandon_error = ev.error_code;
@@ -529,9 +514,10 @@ fn mp_coord_on_event(
     if ev.kind == IrohEndpointEventKind.Connected ||
         ev.kind == IrohEndpointEventKind.IncomingReady {
         let c_idx = ensure_mp_conn_idx(coord, ev.conn_id);
-        guard c_idx >= 0 else { return false; }
-        coord.conns[c_idx].peer_id = ev.remote_id;
-        if find_mp_path_idx(coord.conns[c_idx], 0) < 0 {
+        guard c_idx >= 0 && c_idx < coord.conns.len else { return false; }
+        let conn .= coord.conns[c_idx];
+        conn.peer_id = ev.remote_id;
+        if find_mp_path_idx(conn, 0) < 0 {
             let p0 = MultipathPathEntry {
                 active:           true,
                 path_id:          0,
@@ -540,7 +526,7 @@ fn mp_coord_on_event(
                 remote_available: true,
                 ..
             };
-            let _ = upsert_mp_path_entry(coord.conns[c_idx], p0);
+            let _ = upsert_mp_path_entry(conn, p0);
         }
         return true;
     }
@@ -559,7 +545,9 @@ fn mp_coord_on_event(
     if ev.kind == IrohEndpointEventKind.ConnectionClosed ||
         ev.kind == IrohEndpointEventKind.AuthRejected {
         let c_idx = find_mp_conn_idx(coord, ev.conn_id);
-        if c_idx >= 0 { coord.conns[c_idx] = MultipathConnState { .. }; }
+        if c_idx >= 0 && c_idx < coord.conns.len {
+            coord.conns[c_idx] = MultipathConnState { .. };
+        }
         return true;
     }
     return false;
@@ -589,7 +577,7 @@ fn mp_coord_find_best_path(
 ) -> u64, bool {
     guard ep.quic.generation != 0 && conn_id > 0 else { return 0, false; }
     let c_idx = find_mp_conn_idx(coord, conn_id);
-    guard c_idx >= 0 else { return 0, false; }
+    guard c_idx >= 0 && c_idx < coord.conns.len else { return 0, false; }
     let conn .= coord.conns[c_idx];
     let target = if prefer_direct {
         MultipathTransport.DirectUdp
@@ -603,6 +591,8 @@ fn mp_coord_find_best_path(
         if slot.transport == target { return slot.path_id, true; }
         if fallback_idx < 0 { fallback_idx = i; }
     }
-    if fallback_idx >= 0 { return conn.paths[fallback_idx].path_id, true; }
+    if fallback_idx >= 0 && fallback_idx < conn.paths.len {
+        return conn.paths[fallback_idx].path_id, true;
+    }
     return 0, false;
 }

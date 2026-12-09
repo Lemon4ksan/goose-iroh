@@ -154,17 +154,16 @@ fn is_hysteresis_ready(peer: const MagicSockPeer&, now_ns: u64, hyst_ns: u64) ->
 fn find_magicsock_peer_by_conn(ms: const MagicSockState&, conn_id: u64) -> i64 {
     guard conn_id > 0 else { return -1; }
     for i in ms.peers.len {
-        if ms.peers[i].active && ms.peers[i].conn_id == conn_id {
-            return i;
-        }
+        let p .= ms.peers[i];
+        if p.active && p.conn_id == conn_id { return i; }
     }
     return -1;
 }
 
 fn find_magicsock_peer_by_id(ms: const MagicSockState&, peer_id: const ib::EndpointId&) -> i64 {
     for i in ms.peers.len {
-        if ms.peers[i].active &&
-            core::ct_eq_bytes(ms.peers[i].peer_id.bytes[..], peer_id.bytes[..]) {
+        let p .= ms.peers[i];
+        if p.active && core::ct_eq_bytes(p.peer_id.bytes[..], peer_id.bytes[..]) {
             return i;
         }
     }
@@ -177,9 +176,8 @@ fn find_candidate_idx(
     port:   u16,
 ) -> i64 {
     for i in cands.len {
-        if cands[i].active && cands[i].port == port && cands[i].ip_str[..] == ip_str {
-            return i;
-        }
+        let c .= cands[i];
+        if c.active && c.port == port && c.ip_str[..] == ip_str { return i; }
     }
     return -1;
 }
@@ -190,9 +188,8 @@ fn find_local_addr_slot_any(
     port:   u16,
 ) -> i64 {
     for i in addrs.len {
-        if addrs[i].port == port && addrs[i].ip_str[..] == ip_str {
-            return i;
-        }
+        let a .= addrs[i];
+        if a.port == port && a.ip_str[..] == ip_str { return i; }
     }
     return -1;
 }
@@ -203,23 +200,24 @@ fn find_local_addr_idx(
     port:   u16,
 ) -> i64 {
     for i in addrs.len {
-        if addrs[i].active && addrs[i].port == port && addrs[i].ip_str[..] == ip_str {
-            return i;
-        }
+        let a .= addrs[i];
+        if a.active && a.port == port && a.ip_str[..] == ip_str { return i; }
     }
     return -1;
 }
 
 fn compact_magicsock_events(ms: MagicSockState&) {
-    guard ms.ev_head > 0 else { return; }
+    let head = ms.ev_head;
+    let total = ms.pending_events.len;
+    guard head > 0 && head <= total else { return; }
     var tmp: IrohEndpointEvent[..64] = [];
-    for i in ms.ev_head..ms.pending_events.len {
-        let _ = tmp.try_push(ms.pending_events[i]);
+    for i in total - head {
+        let _ = tmp.try_push(ms.pending_events[head + i]);
     }
     ms.pending_events.clear();
     ms.ev_head = 0;
-    for i in tmp.len {
-        let _ = ms.pending_events.try_push(tmp[i]);
+    for &ev in tmp {
+        let _ = ms.pending_events.try_push(ev);
     }
 }
 
@@ -235,13 +233,14 @@ fn push_magicsock_event(ms: MagicSockState&, ev: const IrohEndpointEvent&) {
 // Dequeues the next buffered `IrohEndpointEvent` captured during `magicsock_step`.
 fn magicsock_poll_event(ms: MagicSockState&, out_ev: IrohEndpointEvent&) -> bool {
     out_ev = IrohEndpointEvent { .. };
-    guard ms.ev_head < ms.pending_events.len else {
+    let head = ms.ev_head;
+    guard head >= 0 && head < ms.pending_events.len else {
         ms.pending_events.clear();
         ms.ev_head = 0;
         return false;
     }
-    out_ev = ms.pending_events[ms.ev_head];
-    ms.ev_head += 1;
+    out_ev = ms.pending_events[head];
+    ms.ev_head = head + 1;
     if ms.ev_head >= ms.pending_events.len {
         ms.pending_events.clear();
         ms.ev_head = 0;
@@ -270,12 +269,14 @@ fn candidate_evict_score(peer: const MagicSockPeer&, cand: const MagicCandidate&
 fn pick_candidate_evict_idx(peer: const MagicSockPeer&) -> i64 {
     var best_idx:   i64 = 0;
     var best_score: i64 = 0;
+    var best_seen = core::U64_MAX;
     for i in peer.candidates.len {
-        if !peer.candidates[i].active { return i; }
-        let sc = candidate_evict_score(peer, peer.candidates[i]);
-        let older = peer.candidates[i].last_seen_ns < peer.candidates[best_idx].last_seen_ns;
-        if sc > best_score || (sc == best_score && older) {
+        let c .= peer.candidates[i];
+        if !c.active { return i; }
+        let sc = candidate_evict_score(peer, c);
+        if sc > best_score || (sc == best_score && c.last_seen_ns < best_seen) {
             best_score = sc;
+            best_seen = c.last_seen_ns;
             best_idx = i;
         }
     }
@@ -290,13 +291,14 @@ fn upsert_peer_candidate(
     now_ns: u64,
 ) -> bool {
     let idx = find_candidate_idx(peer.candidates, ip_str, port);
-    if idx >= 0 {
-        if seq > 0 && peer.candidates[idx].seq != seq {
-            peer.candidates[idx].seq = seq;
-            peer.candidates[idx].probe_attempts = 0;
-            peer.candidates[idx].cooldown_until_ns = 0;
+    if idx >= 0 && idx < peer.candidates.len {
+        let c .= peer.candidates[idx];
+        if seq > 0 && c.seq != seq {
+            c.seq = seq;
+            c.probe_attempts = 0;
+            c.cooldown_until_ns = 0;
         }
-        peer.candidates[idx].last_seen_ns = now_ns;
+        c.last_seen_ns = now_ns;
         return true;
     }
     var entry = MagicCandidate {
@@ -307,21 +309,17 @@ fn upsert_peer_candidate(
         ..
     };
     guard entry.ip_str.try_set(ip_str) else { return false; }
-    var inactive_idx: i64 = -1;
-    for i in peer.candidates.len {
-        if !peer.candidates[i].active {
-            inactive_idx = i;
-            break;
+    for &c in peer.candidates {
+        if !c.active {
+            c = entry;
+            return true;
         }
-    }
-    if inactive_idx >= 0 {
-        peer.candidates[inactive_idx] = entry;
-        return true;
     }
     if peer.candidates.len < MAGICSOCK_MAX_CANDIDATES {
         return peer.candidates.try_push(entry);
     }
     let evict_idx = pick_candidate_evict_idx(peer);
+    guard evict_idx >= 0 && evict_idx < peer.candidates.len else { return false; }
     peer.candidates[evict_idx] = entry;
     return true;
 }
@@ -329,13 +327,14 @@ fn upsert_peer_candidate(
 fn remove_peer_candidate_by_seq(peer: MagicSockPeer&, seq: u64) -> bool {
     var removed_active = false;
     for i in peer.candidates.len {
-        if peer.candidates[i].active && peer.candidates[i].seq == seq {
-            if is_active_direct_candidate(peer, peer.candidates[i]) {
+        let c .= peer.candidates[i];
+        if c.active && c.seq == seq {
+            if is_active_direct_candidate(peer, c) {
                 peer.direct_withdrawn = true;
                 removed_active = true;
             }
-            peer.candidates[i].active = false;
-            peer.candidates[i].validated = false;
+            c.active = false;
+            c.validated = false;
         }
     }
     return removed_active;
@@ -348,16 +347,15 @@ fn upsert_local_addr(
     from_qad: bool,
 ) -> u64, bool {
     let any_idx = find_local_addr_slot_any(ms.local_addrs, ip_str, port);
-    if any_idx >= 0 {
-        if ms.local_addrs[any_idx].active {
-            return ms.local_addrs[any_idx].seq, true;
-        }
+    if any_idx >= 0 && any_idx < ms.local_addrs.len {
+        let a .= ms.local_addrs[any_idx];
+        if a.active { return a.seq, true; }
         ms.next_local_seq = core::add_sat_u64(ms.next_local_seq, 1);
-        ms.local_addrs[any_idx].active = true;
-        ms.local_addrs[any_idx].withdrawn = false;
-        ms.local_addrs[any_idx].seq = ms.next_local_seq;
-        ms.local_addrs[any_idx].from_qad = from_qad;
-        return ms.local_addrs[any_idx].seq, true;
+        a.active = true;
+        a.withdrawn = false;
+        a.seq = ms.next_local_seq;
+        a.from_qad = from_qad;
+        return a.seq, true;
     }
     ms.next_local_seq = core::add_sat_u64(ms.next_local_seq, 1);
     var entry = MagicLocalAddr {
@@ -374,12 +372,14 @@ fn upsert_local_addr(
     }
     var evict_idx: i64 = 0;
     for i in ms.local_addrs.len {
-        if !ms.local_addrs[i].active {
+        let a .= ms.local_addrs[i];
+        if !a.active {
             evict_idx = i;
             break;
         }
-        if ms.local_addrs[i].from_qad { evict_idx = i; }
+        if a.from_qad { evict_idx = i; }
     }
+    guard evict_idx >= 0 && evict_idx < ms.local_addrs.len else { return 0, false; }
     ms.local_addrs[evict_idx] = entry;
     return entry.seq, true;
 }
@@ -391,7 +391,7 @@ fn sync_local_addrs_from_ep(ms: MagicSockState&, ep: const Endpoint&) {
     var ip_buf: u8[..64] = [];
     if core::format_ip_addr(ep.bind_addr, ip_buf) {
         let idx = find_local_addr_slot_any(ms.local_addrs, ip_buf[..], ep.local_port);
-        if idx >= 0 && ms.local_addrs[idx].withdrawn {
+        if idx >= 0 && idx < ms.local_addrs.len && ms.local_addrs[idx].withdrawn {
             return;
         }
         let _, _ = upsert_local_addr(ms, ip_buf[..], ep.local_port, false);
@@ -427,17 +427,17 @@ fn magicsock_remove_local_addr(
     port:   u16,
 ) -> bool {
     let idx = find_local_addr_idx(ms.local_addrs, ip_str, port);
-    guard idx >= 0 else { return false; }
-    let seq = ms.local_addrs[idx].seq;
-    ms.local_addrs[idx].active = false;
-    ms.local_addrs[idx].withdrawn = true;
+    guard idx >= 0 && idx < ms.local_addrs.len else { return false; }
+    let a .= ms.local_addrs[idx];
+    let seq = a.seq;
+    a.active = false;
+    a.withdrawn = true;
     var sent_cnt: i64 = 0;
-    for i in ms.peers.len {
-        if ms.peers[i].active {
-            ms.peers[i].punch_requested = false;
-            ms.peers[i].recip_probes_left = 0;
-            if ms.peers[i].connected && ms.peers[i].conn_id > 0 &&
-                endpoint_send_remove_address(ep, ms.peers[i].conn_id, seq) {
+    for &p in ms.peers {
+        if p.active {
+            p.punch_requested = false;
+            p.recip_probes_left = 0;
+            if p.connected && p.conn_id > 0 && endpoint_send_remove_address(ep, p.conn_id, seq) {
                 sent_cnt += 1;
             }
         }
@@ -456,39 +456,22 @@ fn alloc_or_update_magicsock_peer(
 ) -> i64 {
     let by_conn = find_magicsock_peer_by_conn(ms, conn_id);
     if by_conn >= 0 { return by_conn; }
+    let fresh = MagicSockPeer {
+        active: true, conn_id: conn_id, peer_id: peer_id, path_kind: init_kind, ..
+    };
     var slot = find_magicsock_peer_by_id(ms, peer_id);
-    if slot >= 0 {
-        ms.peers[slot] = MagicSockPeer {
-            active:    true,
-            conn_id:   conn_id,
-            peer_id:   peer_id,
-            path_kind: init_kind,
-            ..
-        };
+    if slot >= 0 && slot < ms.peers.len {
+        ms.peers[slot] = fresh;
         return slot;
     }
-    for i in ms.peers.len {
-        if !ms.peers[i].active {
-            ms.peers[i] = MagicSockPeer {
-                active:    true,
-                conn_id:   conn_id,
-                peer_id:   peer_id,
-                path_kind: init_kind,
-                ..
-            };
+    for &p, i in ms.peers {
+        if !p.active {
+            p = fresh;
             return i;
         }
     }
     guard ms.peers.len < MAGICSOCK_MAX_PEERS else { return -1; }
-    let entry = MagicSockPeer {
-        active:    true,
-        conn_id:   conn_id,
-        peer_id:   peer_id,
-        path_kind: init_kind,
-        ..
-    };
-    if !ms.peers.try_push(entry) { return -1; }
-    return ms.peers.len - 1;
+    return if ms.peers.try_push(fresh) { ms.peers.len - 1 } else { -1 };
 }
 
 fn has_relay_route_for_peer(ep: const Endpoint&, peer_id: const ib::EndpointId&) -> bool {
@@ -531,22 +514,23 @@ fn magicsock_dial(
     let direct, has_ip = find_first_direct_ip(ep, addr);
     let init_kind = if has_ip { MagicPathKind.DirectUdp } else { MagicPathKind.Relay };
     let idx = alloc_or_update_magicsock_peer(ms, cid, addr.id, init_kind);
-    guard idx >= 0 else { return cid, IrohEndpointError.None; }
-    ms.peers[idx].is_initiator = true;
-    seed_peer_candidates_from_addr(ep, ms.peers[idx], addr, now_ns);
+    guard idx >= 0 && idx < ms.peers.len else { return cid, IrohEndpointError.None; }
+    let p .= ms.peers[idx];
+    p.is_initiator = true;
+    seed_peer_candidates_from_addr(ep, p, addr, now_ns);
     if addr.relay_urls.len > 0 {
-        ms.peers[idx].relay_url = addr.relay_urls[0];
-        ms.peers[idx].has_relay_url = true;
+        p.relay_url = addr.relay_urls[0];
+        p.has_relay_url = true;
     }
     if has_ip {
         var ip_buf: u8[..64] = [];
         if core::format_ip_addr(direct.ip, ip_buf) {
-            let _ = ms.peers[idx].active_ip.try_set(ip_buf[..]);
-            ms.peers[idx].active_port = direct.port;
-            let _ = ms.peers[idx].observed_ip.try_set(ip_buf[..]);
-            ms.peers[idx].observed_port = direct.port;
-            ms.peers[idx].has_observed_peer = true;
-            ms.peers[idx].last_direct_activity_ns = now_ns;
+            let _ = p.active_ip.try_set(ip_buf[..]);
+            p.active_port = direct.port;
+            let _ = p.observed_ip.try_set(ip_buf[..]);
+            p.observed_port = direct.port;
+            p.has_observed_peer = true;
+            p.last_direct_activity_ns = now_ns;
         }
     }
     return cid, IrohEndpointError.None;
@@ -588,11 +572,12 @@ fn magicsock_observe_peer_udp(
 ) -> bool {
     guard is_valid_udp_candidate(ep, ip_str, port) else { return false; }
     let idx = find_magicsock_peer_by_conn(ms, conn_id);
-    guard idx >= 0 else { return false; }
-    guard ms.peers[idx].observed_ip.try_set(ip_str) else { return false; }
-    ms.peers[idx].observed_port = port;
-    ms.peers[idx].has_observed_peer = true;
-    return upsert_peer_candidate(ms.peers[idx], ip_str, port, 0, now_ns);
+    guard idx >= 0 && idx < ms.peers.len else { return false; }
+    let p .= ms.peers[idx];
+    guard p.observed_ip.try_set(ip_str) else { return false; }
+    p.observed_port = port;
+    p.has_observed_peer = true;
+    return upsert_peer_candidate(p, ip_str, port, 0, now_ns);
 }
 
 // Copies the tracked `MagicSockPeer` matching `peer_id` into `out_peer`.
@@ -603,7 +588,7 @@ fn magicsock_peer_by_id(
 ) -> bool {
     out_peer = MagicSockPeer { .. };
     let idx = find_magicsock_peer_by_id(ms, peer_id);
-    guard idx >= 0 else { return false; }
+    guard idx >= 0 && idx < ms.peers.len else { return false; }
     out_peer = ms.peers[idx];
     return true;
 }
@@ -616,35 +601,35 @@ fn magicsock_peer_by_conn(
 ) -> bool {
     out_peer = MagicSockPeer { .. };
     let idx = find_magicsock_peer_by_conn(ms, conn_id);
-    guard idx >= 0 else { return false; }
+    guard idx >= 0 && idx < ms.peers.len else { return false; }
     out_peer = ms.peers[idx];
     return true;
 }
 
-fn mark_candidate_validated(
-    peer:   MagicSockPeer&,
-    ip_str: const u8[:],
-    port:   u16,
-    now_ns: u64,
-) {
-    let _ = upsert_peer_candidate(peer, ip_str, port, 0, now_ns);
+fn reset_candidate_validated(peer: MagicSockPeer&, ip_str: const u8[:], port: u16) {
     let idx = find_candidate_idx(peer.candidates, ip_str, port);
-    if idx >= 0 {
-        peer.candidates[idx].validated = true;
-        peer.candidates[idx].probe_attempts = 0;
-        peer.candidates[idx].fail_count = 0;
-        peer.candidates[idx].cooldown_until_ns = 0;
-    }
+    guard idx >= 0 && idx < peer.candidates.len else { return; }
+    let c .= peer.candidates[idx];
+    c.validated = true;
+    c.probe_attempts = 0;
+    c.fail_count = 0;
+    c.cooldown_until_ns = 0;
+}
+
+fn mark_candidate_validated(peer: MagicSockPeer&, ip_str: const u8[:], port: u16, now_ns: u64) {
+    let _ = upsert_peer_candidate(peer, ip_str, port, 0, now_ns);
+    reset_candidate_validated(peer, ip_str, port);
 }
 
 fn cooldown_active_direct_candidate(peer: MagicSockPeer&, now_ns: u64, cooldown_ns: u64) {
     guard peer.active_port > 0 && peer.active_ip.len > 0 else { return; }
     let idx = find_candidate_idx(peer.candidates, peer.active_ip[..], peer.active_port);
-    if idx >= 0 {
-        peer.candidates[idx].validated = false;
-        peer.candidates[idx].probe_attempts = 0;
-        peer.candidates[idx].fail_count += 1;
-        peer.candidates[idx].cooldown_until_ns = core::add_sat_u64(now_ns, cooldown_ns);
+    if idx >= 0 && idx < peer.candidates.len {
+        let c .= peer.candidates[idx];
+        c.validated = false;
+        c.probe_attempts = 0;
+        c.fail_count += 1;
+        c.cooldown_until_ns = core::add_sat_u64(now_ns, cooldown_ns);
     }
 }
 
@@ -676,9 +661,8 @@ fn fallback_peer_to_relay(
 
 fn pick_first_local_addr(ms: const MagicSockState&) -> i64 {
     for i in ms.local_addrs.len {
-        if ms.local_addrs[i].active && ms.local_addrs[i].port > 0 {
-            return i;
-        }
+        let a .= ms.local_addrs[i];
+        if a.active && a.port > 0 { return i; }
     }
     return -1;
 }
@@ -692,17 +676,18 @@ fn pick_next_probe_candidate(
     var best_idx:      i64 = -1;
     var best_attempts: u32 = max_attempts;
     for i in peer.candidates.len {
-        if !peer.candidates[i].active || peer.candidates[i].port == 0 { continue; }
-        let cd = peer.candidates[i].cooldown_until_ns;
+        let c .= peer.candidates[i];
+        if !c.active || c.port == 0 { continue; }
+        let cd = c.cooldown_until_ns;
         if cd > 0 && now_ns < cd { continue; }
-        if peer.candidates[i].probe_attempts == 0 &&
-            peer.candidates[i].last_probe_ns == 0 &&
-            peer.candidates[i].last_seen_ns > 0 &&
-            elapsed_ns(now_ns, peer.candidates[i].last_seen_ns) < ms_probe_wait {
+        if c.probe_attempts == 0 &&
+            c.last_probe_ns == 0 &&
+            c.last_seen_ns > 0 &&
+            elapsed_ns(now_ns, c.last_seen_ns) < ms_probe_wait {
             continue;
         }
-        if peer.candidates[i].probe_attempts < best_attempts {
-            best_attempts = peer.candidates[i].probe_attempts;
+        if c.probe_attempts < best_attempts {
+            best_attempts = c.probe_attempts;
             best_idx = i;
         }
     }
@@ -718,31 +703,26 @@ fn send_candidate_probe_for_peer(
 ) -> bool {
     guard cand_idx >= 0 && cand_idx < peer.candidates.len else { return false; }
     let local_idx = pick_first_local_addr(ms);
-    if peer.is_initiator && local_idx >= 0 {
+    if peer.is_initiator && local_idx >= 0 && local_idx < ms.local_addrs.len {
         peer.reach_round = core::add_sat_u64(peer.reach_round, 1);
-        let lport = ms.local_addrs[local_idx].port;
-        if endpoint_send_reach_out(
-            ep, peer.conn_id, peer.reach_round, ms.local_addrs[local_idx].ip_str[..], lport,
-        ) {
+        let la .= ms.local_addrs[local_idx];
+        if endpoint_send_reach_out(ep, peer.conn_id, peer.reach_round, la.ip_str[..], la.port) {
             ms.reach_out_sent = core::add_sat_u64(ms.reach_out_sent, 1);
         }
     }
-    let cport = peer.candidates[cand_idx].port;
-    guard endpoint_probe_path(
-        ep, peer.conn_id, peer.candidates[cand_idx].ip_str[..], cport,
-    ) else {
+    guard cand_idx >= 0 && cand_idx < peer.candidates.len else { return false; }
+    let c .= peer.candidates[cand_idx];
+    guard endpoint_probe_path(ep, peer.conn_id, c.ip_str[..], c.port) else {
         return false;
     }
     ms.probes_sent = core::add_sat_u64(ms.probes_sent, 1);
     peer.last_probe_sent_ns = now_ns;
-    peer.candidates[cand_idx].last_probe_ns = now_ns;
-    peer.candidates[cand_idx].probe_attempts += 1;
-    if peer.candidates[cand_idx].probe_attempts >= ms.cfg.max_probe_attempts {
-        peer.candidates[cand_idx].cooldown_until_ns = core::add_sat_u64(
-            now_ns, ms.cfg.probe_cooldown_ns,
-        );
-        peer.candidates[cand_idx].fail_count += 1;
-        peer.candidates[cand_idx].probe_attempts = 0;
+    c.last_probe_ns = now_ns;
+    c.probe_attempts += 1;
+    if c.probe_attempts >= ms.cfg.max_probe_attempts {
+        c.cooldown_until_ns = core::add_sat_u64(now_ns, ms.cfg.probe_cooldown_ns);
+        c.fail_count += 1;
+        c.probe_attempts = 0;
     }
     if peer.path_kind == MagicPathKind.Relay {
         peer.path_kind = MagicPathKind.Probing;
@@ -797,36 +777,36 @@ fn handle_peer_nat_reach_ev(
     ev:       const IrohEndpointEvent&,
     now_ns:   u64,
 ) {
+    guard peer_idx >= 0 && peer_idx < ms.peers.len else { return; }
     guard is_valid_udp_candidate(ep, ev.peer_ip[..], ev.peer_port) else { return; }
-    let _ = upsert_peer_candidate(ms.peers[peer_idx], ev.peer_ip[..], ev.peer_port, 0, now_ns);
-    let _ = ms.peers[peer_idx].observed_ip.try_set(ev.peer_ip[..]);
-    ms.peers[peer_idx].observed_port = ev.peer_port;
-    ms.peers[peer_idx].has_observed_peer = true;
-    guard ms.cfg.auto_upgrade_direct && ms.peers[peer_idx].connected else { return; }
-    ms.peers[peer_idx].punch_requested = true;
-    if !ms.peers[peer_idx].is_initiator {
-        ms.peers[peer_idx].last_obs_sent_ns = now_ns;
-        ms.peers[peer_idx].last_add_sent_ns = now_ns;
+    let p .= ms.peers[peer_idx];
+    let _ = upsert_peer_candidate(p, ev.peer_ip[..], ev.peer_port, 0, now_ns);
+    let _ = p.observed_ip.try_set(ev.peer_ip[..]);
+    p.observed_port = ev.peer_port;
+    p.has_observed_peer = true;
+    guard ms.cfg.auto_upgrade_direct && p.connected else { return; }
+    p.punch_requested = true;
+    if !p.is_initiator {
+        p.last_obs_sent_ns = now_ns;
+        p.last_add_sent_ns = now_ns;
     }
-    guard ms.peers[peer_idx].path_kind != MagicPathKind.DirectUdp else { return; }
-    if !ms.peers[peer_idx].is_initiator {
-        ms.peers[peer_idx].recip_probes_left = 2;
+    guard p.path_kind != MagicPathKind.DirectUdp else { return; }
+    if !p.is_initiator {
+        p.recip_probes_left = 2;
     }
-    guard is_hysteresis_ready(ms.peers[peer_idx], now_ns, ms.cfg.switch_hysteresis_ns) else {
-        return;
-    }
-    let ready = ms.peers[peer_idx].last_probe_sent_ns == 0 ||
-        elapsed_ns(now_ns, ms.peers[peer_idx].last_probe_sent_ns) >= ms.cfg.probe_interval_ns;
+    guard is_hysteresis_ready(p, now_ns, ms.cfg.switch_hysteresis_ns) else { return; }
+    let ready = p.last_probe_sent_ns == 0 ||
+        elapsed_ns(now_ns, p.last_probe_sent_ns) >= ms.cfg.probe_interval_ns;
     guard ready else { return; }
-    if !ms.peers[peer_idx].is_initiator {
-        if endpoint_probe_path(ep, ms.peers[peer_idx].conn_id, ev.peer_ip[..], ev.peer_port) {
+    if !p.is_initiator {
+        if endpoint_probe_path(ep, p.conn_id, ev.peer_ip[..], ev.peer_port) {
             ms.probes_sent = core::add_sat_u64(ms.probes_sent, 1);
-            ms.peers[peer_idx].last_probe_sent_ns = now_ns;
+            p.last_probe_sent_ns = now_ns;
         }
         return;
     }
-    let cidx = find_candidate_idx(ms.peers[peer_idx].candidates, ev.peer_ip[..], ev.peer_port);
-    let _ = send_candidate_probe_for_peer(ms, ep, ms.peers[peer_idx], cidx, now_ns);
+    let cidx = find_candidate_idx(p.candidates, ev.peer_ip[..], ev.peer_port);
+    let _ = send_candidate_probe_for_peer(ms, ep, p, cidx, now_ns);
 }
 
 fn handle_peer_nat_ev(
@@ -836,15 +816,15 @@ fn handle_peer_nat_ev(
     ev:       const IrohEndpointEvent&,
     now_ns:   u64,
 ) {
+    guard peer_idx >= 0 && peer_idx < ms.peers.len else { return; }
+    let p .= ms.peers[peer_idx];
     if ev.kind == IrohEndpointEventKind.NatAddAddress {
         guard is_valid_udp_candidate(ep, ev.peer_ip[..], ev.peer_port) else { return; }
-        let _ = upsert_peer_candidate(
-            ms.peers[peer_idx], ev.peer_ip[..], ev.peer_port, ev.stream_id, now_ns,
-        );
-        if !ms.peers[peer_idx].has_observed_peer {
-            let _ = ms.peers[peer_idx].observed_ip.try_set(ev.peer_ip[..]);
-            ms.peers[peer_idx].observed_port = ev.peer_port;
-            ms.peers[peer_idx].has_observed_peer = true;
+        let _ = upsert_peer_candidate(p, ev.peer_ip[..], ev.peer_port, ev.stream_id, now_ns);
+        if !p.has_observed_peer {
+            let _ = p.observed_ip.try_set(ev.peer_ip[..]);
+            p.observed_port = ev.peer_port;
+            p.has_observed_peer = true;
         }
         return;
     }
@@ -853,13 +833,13 @@ fn handle_peer_nat_ev(
         return;
     }
     if ev.kind == IrohEndpointEventKind.NatRemoveAddress {
-        if remove_peer_candidate_by_seq(ms.peers[peer_idx], ev.stream_id) {
-            let _ = fallback_peer_to_relay(ms, ep, ms.peers[peer_idx], now_ns);
+        if remove_peer_candidate_by_seq(p, ev.stream_id) {
+            let _ = fallback_peer_to_relay(ms, ep, p, now_ns);
         }
         return;
     }
     if ev.kind == IrohEndpointEventKind.PathMigrated {
-        handle_peer_path_migrated_ev(ep, ms.peers[peer_idx], ev, now_ns);
+        handle_peer_path_migrated_ev(ep, p, ev, now_ns);
     }
 }
 
@@ -867,13 +847,7 @@ fn record_direct_activity(peer: MagicSockPeer&, now_ns: u64) {
     guard peer.path_kind == MagicPathKind.DirectUdp else { return; }
     peer.last_direct_activity_ns = now_ns;
     guard peer.active_port > 0 && peer.active_ip.len > 0 else { return; }
-    let cidx = find_candidate_idx(peer.candidates, peer.active_ip[..], peer.active_port);
-    if cidx >= 0 {
-        peer.candidates[cidx].validated = true;
-        peer.candidates[cidx].probe_attempts = 0;
-        peer.candidates[cidx].fail_count = 0;
-        peer.candidates[cidx].cooldown_until_ns = 0;
-    }
+    reset_candidate_validated(peer, peer.active_ip[..], peer.active_port);
 }
 
 fn handle_peer_connected_ev(
@@ -888,11 +862,11 @@ fn handle_peer_connected_ev(
         MagicPathKind.DirectUdp
     };
     let idx = alloc_or_update_magicsock_peer(ms, ev.conn_id, ev.remote_id, init_kind);
-    guard idx >= 0 else { return; }
-    ms.peers[idx].connected = true;
-    if ms.peers[idx].path_kind == MagicPathKind.DirectUdp &&
-        ms.peers[idx].last_direct_activity_ns == 0 {
-        ms.peers[idx].last_direct_activity_ns = now_ns;
+    guard idx >= 0 && idx < ms.peers.len else { return; }
+    let p .= ms.peers[idx];
+    p.connected = true;
+    if p.path_kind == MagicPathKind.DirectUdp && p.last_direct_activity_ns == 0 {
+        p.last_direct_activity_ns = now_ns;
     }
 }
 
@@ -903,14 +877,17 @@ fn handle_peer_observed_ev(
     ev:       const IrohEndpointEvent&,
     now_ns:   u64,
 ) {
+    guard peer_idx >= 0 && peer_idx < ms.peers.len else { return; }
     if is_valid_udp_candidate(ep, ev.peer_ip[..], ev.peer_port) {
         let slot = find_local_addr_slot_any(ms.local_addrs, ev.peer_ip[..], ev.peer_port);
-        if !(slot >= 0 && ms.local_addrs[slot].withdrawn) {
+        if !(slot >= 0 && slot < ms.local_addrs.len && ms.local_addrs[slot].withdrawn) {
             let _, ok = upsert_local_addr(ms, ev.peer_ip[..], ev.peer_port, true);
             if ok { ms.qad_updates = core::add_sat_u64(ms.qad_updates, 1); }
         }
     }
-    record_direct_activity(ms.peers[peer_idx], now_ns);
+    if peer_idx < ms.peers.len {
+        record_direct_activity(ms.peers[peer_idx], now_ns);
+    }
 }
 
 fn handle_magicsock_endpoint_event(
@@ -925,11 +902,12 @@ fn handle_magicsock_endpoint_event(
         return;
     }
     let idx = find_magicsock_peer_by_conn(ms, ev.conn_id);
-    guard idx >= 0 else { return; }
+    guard idx >= 0 && idx < ms.peers.len else { return; }
     if ev.kind == IrohEndpointEventKind.ConnectionClosed ||
         ev.kind == IrohEndpointEventKind.AuthRejected {
-        ms.peers[idx].active = false;
-        ms.peers[idx].connected = false;
+        let p .= ms.peers[idx];
+        p.active = false;
+        p.connected = false;
         return;
     }
     if ev.kind == IrohEndpointEventKind.StreamReadable {
@@ -958,46 +936,26 @@ fn maybe_send_peer_observed_addr(
     peer_idx: i64,
     now_ns:   u64,
 ) -> bool {
-    guard ms.peers[peer_idx].has_observed_peer else { return false; }
-    guard ms.peers[peer_idx].path_kind != MagicPathKind.Probing else { return false; }
-    let last_ts = ms.peers[peer_idx].last_obs_sent_ns;
-    if ms.peers[peer_idx].path_kind != MagicPathKind.DirectUdp && last_ts != 0 {
+    guard peer_idx >= 0 && peer_idx < ms.peers.len else { return false; }
+    let p .= ms.peers[peer_idx];
+    guard p.has_observed_peer && p.path_kind != MagicPathKind.Probing else { return false; }
+    let last_ts = p.last_obs_sent_ns;
+    if p.path_kind != MagicPathKind.DirectUdp && last_ts != 0 {
         return false;
     }
     guard last_ts == 0 || elapsed_ns(now_ns, last_ts) >= ms.cfg.obs_interval_ns else {
         return false;
     }
-    let next_seq = core::add_sat_u64(ms.peers[peer_idx].obs_seq, 1);
-    let oport = ms.peers[peer_idx].observed_port;
+    let next_seq = core::add_sat_u64(p.obs_seq, 1);
     guard endpoint_send_observed_address(
-        ep, ms.peers[peer_idx].conn_id, next_seq, ms.peers[peer_idx].observed_ip[..], oport,
+        ep, p.conn_id, next_seq, p.observed_ip[..], p.observed_port,
     ) else {
         return false;
     }
-    ms.peers[peer_idx].obs_seq = next_seq;
-    ms.peers[peer_idx].last_obs_sent_ns = now_ns;
+    p.obs_seq = next_seq;
+    p.last_obs_sent_ns = now_ns;
     ms.qad_sent = core::add_sat_u64(ms.qad_sent, 1);
     return true;
-}
-
-fn send_local_addr_if_active(
-    addr:    const MagicLocalAddr&,
-    ep:      Endpoint&,
-    conn_id: u64,
-) -> bool {
-    guard addr.active && addr.port > 0 else { return false; }
-    return endpoint_send_add_address(ep, conn_id, addr.seq, addr.ip_str[..], addr.port);
-}
-
-fn pick_newer_addr_idx(
-    addrs:    const MagicLocalAddr[..8],
-    cur_best: i64,
-    cand_idx: i64,
-) -> i64 {
-    if cur_best < 0 || addrs[cand_idx].seq > addrs[cur_best].seq {
-        return cand_idx;
-    }
-    return cur_best;
 }
 
 fn maybe_send_peer_add_addrs(
@@ -1006,28 +964,28 @@ fn maybe_send_peer_add_addrs(
     peer_idx: i64,
     now_ns:   u64,
 ) -> bool {
-    let last_ts = ms.peers[peer_idx].last_add_sent_ns;
-    let last_seq = ms.peers[peer_idx].last_advertised_seq;
+    guard peer_idx >= 0 && peer_idx < ms.peers.len else { return false; }
+    let p .= ms.peers[peer_idx];
+    let last_ts = p.last_add_sent_ns;
+    let last_seq = p.last_advertised_seq;
     let unadv = has_unadvertised_local_addr(ms, last_seq);
-    let due = ms.peers[peer_idx].path_kind == MagicPathKind.Relay &&
-        ms.peers[peer_idx].is_initiator &&
+    let due = p.path_kind == MagicPathKind.Relay &&
+        p.is_initiator &&
         (last_ts == 0 || elapsed_ns(now_ns, last_ts) >= ms.cfg.add_addr_interval_ns);
     guard due || unadv else { return false; }
     var sent_cnt: i64 = 0;
-    var max_idx:  i64 = -1;
-    let cid = ms.peers[peer_idx].conn_id;
-    for i in ms.local_addrs.len {
-        if send_local_addr_if_active(ms.local_addrs[i], ep, cid) {
+    var max_seq = last_seq;
+    let cid = p.conn_id;
+    for &a in ms.local_addrs {
+        if a.active && a.port > 0 && endpoint_send_add_address(ep, cid, a.seq, a.ip_str[..], a.port) {
             sent_cnt += 1;
-            max_idx = pick_newer_addr_idx(ms.local_addrs, max_idx, i);
+            if a.seq > max_seq { max_seq = a.seq; }
         }
     }
     if sent_cnt > 0 {
         ms.add_addr_sent = core::add_sat_u64(ms.add_addr_sent, sent_cnt as u64);
-        ms.peers[peer_idx].last_add_sent_ns = now_ns;
-        if max_idx >= 0 && ms.local_addrs[max_idx].seq > last_seq {
-            ms.peers[peer_idx].last_advertised_seq = ms.local_addrs[max_idx].seq;
-        }
+        p.last_add_sent_ns = now_ns;
+        p.last_advertised_seq = max_seq;
     }
     return sent_cnt > 0;
 }
@@ -1038,25 +996,25 @@ fn maybe_coordinate_peer_upgrade(
     peer_idx: i64,
     now_ns:   u64,
 ) -> bool {
-    guard ms.cfg.auto_upgrade_direct && ms.peers[peer_idx].is_initiator else { return false; }
-    guard ms.peers[peer_idx].path_kind != MagicPathKind.DirectUdp else { return false; }
-    guard is_hysteresis_ready(ms.peers[peer_idx], now_ns, ms.cfg.switch_hysteresis_ns) else {
-        return false;
-    }
-    let last_ts = ms.peers[peer_idx].last_probe_sent_ns;
+    guard peer_idx >= 0 && peer_idx < ms.peers.len else { return false; }
+    let p .= ms.peers[peer_idx];
+    guard ms.cfg.auto_upgrade_direct && p.is_initiator else { return false; }
+    guard p.path_kind != MagicPathKind.DirectUdp else { return false; }
+    guard is_hysteresis_ready(p, now_ns, ms.cfg.switch_hysteresis_ns) else { return false; }
+    let last_ts = p.last_probe_sent_ns;
     guard last_ts == 0 || elapsed_ns(now_ns, last_ts) >= ms.cfg.probe_interval_ns else {
         return false;
     }
     let cidx = pick_next_probe_candidate(
-        ms.peers[peer_idx], now_ns, ms.cfg.max_probe_attempts, ms.cfg.probe_interval_ns,
+        p, now_ns, ms.cfg.max_probe_attempts, ms.cfg.probe_interval_ns,
     );
     if cidx < 0 {
-        if ms.peers[peer_idx].path_kind == MagicPathKind.Probing && ep.relay_connected {
-            ms.peers[peer_idx].path_kind = MagicPathKind.Relay;
+        if p.path_kind == MagicPathKind.Probing && ep.relay_connected {
+            p.path_kind = MagicPathKind.Relay;
         }
         return false;
     }
-    return send_candidate_probe_for_peer(ms, ep, ms.peers[peer_idx], cidx, now_ns);
+    return send_candidate_probe_for_peer(ms, ep, p, cidx, now_ns);
 }
 
 fn maybe_check_peer_fallback(
@@ -1065,31 +1023,29 @@ fn maybe_check_peer_fallback(
     peer_idx: i64,
     now_ns:   u64,
 ) -> bool {
-    guard ms.peers[peer_idx].path_kind == MagicPathKind.DirectUdp else { return false; }
-    guard ms.peers[peer_idx].is_initiator else { return false; }
+    guard peer_idx >= 0 && peer_idx < ms.peers.len else { return false; }
+    let p .= ms.peers[peer_idx];
+    guard p.path_kind == MagicPathKind.DirectUdp && p.is_initiator else { return false; }
     guard ms.cfg.auto_fallback_relay && ep.relay_connected else { return false; }
-    if ms.peers[peer_idx].direct_withdrawn || ep.sock_fd <= 0 {
-        return fallback_peer_to_relay(ms, ep, ms.peers[peer_idx], now_ns);
+    if p.direct_withdrawn || ep.sock_fd <= 0 {
+        return fallback_peer_to_relay(ms, ep, p, now_ns);
     }
-    let stale_ns = elapsed_ns(now_ns, ms.peers[peer_idx].last_direct_activity_ns);
+    let stale_ns = elapsed_ns(now_ns, p.last_direct_activity_ns);
     guard stale_ns >= ms.cfg.direct_stale_ns else { return false; }
-    let aport = ms.peers[peer_idx].active_port;
-    guard aport > 0 && ms.peers[peer_idx].active_ip.len > 0 else { return false; }
-    let cidx = find_candidate_idx(
-        ms.peers[peer_idx].candidates, ms.peers[peer_idx].active_ip[..], aport,
-    );
-    guard cidx >= 0 else { return false; }
-    let last_p = ms.peers[peer_idx].candidates[cidx].last_probe_ns;
+    let aport = p.active_port;
+    guard aport > 0 && p.active_ip.len > 0 else { return false; }
+    let cidx = find_candidate_idx(p.candidates, p.active_ip[..], aport);
+    guard cidx >= 0 && cidx < p.candidates.len else { return false; }
+    let cand .= p.candidates[cidx];
+    let last_p = cand.last_probe_ns;
     guard last_p == 0 || elapsed_ns(now_ns, last_p) >= ms.cfg.direct_stale_ns else {
         return false;
     }
-    guard endpoint_probe_path(
-        ep, ms.peers[peer_idx].conn_id, ms.peers[peer_idx].active_ip[..], aport,
-    ) else {
+    guard endpoint_probe_path(ep, p.conn_id, p.active_ip[..], aport) else {
         return false;
     }
     ms.probes_sent = core::add_sat_u64(ms.probes_sent, 1);
-    ms.peers[peer_idx].candidates[cidx].last_probe_ns = now_ns;
+    cand.last_probe_ns = now_ns;
     return true;
 }
 
@@ -1101,9 +1057,10 @@ fn magicsock_mark_direct_failed(
     now_ns:  u64,
 ) -> bool {
     let idx = find_magicsock_peer_by_conn(ms, conn_id);
-    guard idx >= 0 && ms.peers[idx].connected else { return false; }
-    guard ms.peers[idx].path_kind == MagicPathKind.DirectUdp else { return false; }
-    return fallback_peer_to_relay(ms, ep, ms.peers[idx], now_ns);
+    guard idx >= 0 && idx < ms.peers.len else { return false; }
+    let p .= ms.peers[idx];
+    guard p.connected && p.path_kind == MagicPathKind.DirectUdp else { return false; }
+    return fallback_peer_to_relay(ms, ep, p, now_ns);
 }
 
 fn maybe_confirm_direct_upgrade(
@@ -1112,24 +1069,23 @@ fn maybe_confirm_direct_upgrade(
     peer_idx: i64,
     now_ns:   u64,
 ) -> bool {
-    guard ms.peers[peer_idx].path_kind == MagicPathKind.DirectUdp else { return false; }
-    guard ms.peers[peer_idx].is_initiator else { return false; }
-    let cnt = ms.peers[peer_idx].direct_confirm_count;
+    guard peer_idx >= 0 && peer_idx < ms.peers.len else { return false; }
+    let p .= ms.peers[peer_idx];
+    guard p.path_kind == MagicPathKind.DirectUdp && p.is_initiator else { return false; }
+    let cnt = p.direct_confirm_count;
     guard cnt < 4 else { return false; }
     let step_mult = ((cnt as u64) + 2) * ms.cfg.probe_interval_ns;
-    guard elapsed_ns(now_ns, ms.peers[peer_idx].last_switch_ns) >= step_mult else {
+    guard elapsed_ns(now_ns, p.last_switch_ns) >= step_mult else {
         return false;
     }
-    ms.peers[peer_idx].direct_confirm_count = cnt + 1;
+    p.direct_confirm_count = cnt + 1;
     if cnt == 3 {
-        if ms.peers[peer_idx].is_initiator {
-            ms.peers[peer_idx].last_obs_sent_ns = 0;
-        }
+        p.last_obs_sent_ns = 0;
         return false;
     }
-    let aport = ms.peers[peer_idx].active_port;
-    guard aport > 0 && ms.peers[peer_idx].active_ip.len > 0 else { return false; }
-    if endpoint_probe_path(ep, ms.peers[peer_idx].conn_id, ms.peers[peer_idx].active_ip[..], aport) {
+    let aport = p.active_port;
+    guard aport > 0 && p.active_ip.len > 0 else { return false; }
+    if endpoint_probe_path(ep, p.conn_id, p.active_ip[..], aport) {
         ms.probes_sent = core::add_sat_u64(ms.probes_sent, 1);
         return true;
     }
@@ -1142,28 +1098,25 @@ fn maybe_send_recip_probe(
     peer_idx: i64,
     now_ns:   u64,
 ) -> bool {
-    guard ms.cfg.auto_upgrade_direct && !ms.peers[peer_idx].is_initiator else { return false; }
-    guard ms.peers[peer_idx].recip_probes_left > 0 else { return false; }
-    guard ms.peers[peer_idx].path_kind != MagicPathKind.DirectUdp else { return false; }
-    guard ms.peers[peer_idx].has_observed_peer && pick_first_local_addr(ms) >= 0 else {
+    guard peer_idx >= 0 && peer_idx < ms.peers.len else { return false; }
+    let p .= ms.peers[peer_idx];
+    guard ms.cfg.auto_upgrade_direct && !p.is_initiator else { return false; }
+    guard p.recip_probes_left > 0 && p.path_kind != MagicPathKind.DirectUdp else {
         return false;
     }
-    guard is_hysteresis_ready(ms.peers[peer_idx], now_ns, ms.cfg.switch_hysteresis_ns) else {
-        return false;
-    }
-    let last_ts = ms.peers[peer_idx].last_probe_sent_ns;
+    guard p.has_observed_peer && pick_first_local_addr(ms) >= 0 else { return false; }
+    guard is_hysteresis_ready(p, now_ns, ms.cfg.switch_hysteresis_ns) else { return false; }
+    let last_ts = p.last_probe_sent_ns;
     guard last_ts == 0 || elapsed_ns(now_ns, last_ts) >= ms.cfg.probe_interval_ns else {
         return false;
     }
-    let oport = ms.peers[peer_idx].observed_port;
-    guard oport > 0 && endpoint_probe_path(
-        ep, ms.peers[peer_idx].conn_id, ms.peers[peer_idx].observed_ip[..], oport,
-    ) else {
+    let oport = p.observed_port;
+    guard oport > 0 && endpoint_probe_path(ep, p.conn_id, p.observed_ip[..], oport) else {
         return false;
     }
     ms.probes_sent = core::add_sat_u64(ms.probes_sent, 1);
-    ms.peers[peer_idx].last_probe_sent_ns = now_ns;
-    ms.peers[peer_idx].recip_probes_left -= 1;
+    p.last_probe_sent_ns = now_ns;
+    p.recip_probes_left -= 1;
     return true;
 }
 
@@ -1173,7 +1126,9 @@ fn step_magicsock_peer(
     peer_idx: i64,
     now_ns:   u64,
 ) -> bool {
-    guard ms.peers[peer_idx].active && ms.peers[peer_idx].connected else { return false; }
+    guard peer_idx >= 0 && peer_idx < ms.peers.len else { return false; }
+    let p .= ms.peers[peer_idx];
+    guard p.active && p.connected else { return false; }
     var queued = false;
     if maybe_send_peer_observed_addr(ms, ep, peer_idx, now_ns) { queued = true; }
     if maybe_send_peer_add_addrs(ms, ep, peer_idx, now_ns) { queued = true; }
@@ -1207,8 +1162,8 @@ fn reanchor_direct_on_relay_close(ms: MagicSockState&, ep: Endpoint&) -> bool {
     ms.was_relay_connected = ep.relay_connected;
     guard was && !ep.relay_connected else { return false; }
     var sent_cnt: i64 = 0;
-    for i in ms.peers.len {
-        if reanchor_one_direct_peer(ms.peers[i], ep) {
+    for &p in ms.peers {
+        if reanchor_one_direct_peer(p, ep) {
             sent_cnt += 1;
         }
     }

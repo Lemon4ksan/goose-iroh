@@ -185,6 +185,7 @@ fn bao_build_tree_layout(total_chunks: u64, nodes: BaoBuildNode[>..]&) -> bool {
     var idx:   i64 = 0;
     var count: i64 = 1;
     while idx < count {
+        guard idx < nodes.len else { return false; }
         let n = nodes[idx].num_chunks;
         if n >= 2 {
             let start = nodes[idx].start_chunk;
@@ -197,8 +198,10 @@ fn bao_build_tree_layout(total_chunks: u64, nodes: BaoBuildNode[>..]&) -> bool {
                 num_chunks:  n - left_n,
                 ..
             });
-            nodes[idx].left_idx = l_idx;
-            nodes[idx].right_idx = r_idx;
+            guard idx < nodes.len else { return false; }
+            let node .= nodes[idx];
+            node.left_idx = l_idx;
+            node.right_idx = r_idx;
             count += 2;
         }
         idx += 1;
@@ -210,17 +213,23 @@ fn bao_eval_tree_hashes(data: const u8[:], nodes: BaoBuildNode[>..]&) {
     var i = nodes.len;
     while i > 0 {
         i -= 1;
+        guard i < nodes.len else { return; }
         let is_root = i == 0;
-        if nodes[i].num_chunks == 1 {
-            let start_off = (nodes[i].start_chunk as i64) * BAO_CHUNK_LEN;
+        let node .= nodes[i];
+        if node.num_chunks == 1 {
+            let start_off = (node.start_chunk as i64) * BAO_CHUNK_LEN;
             let end_off = min(data.len, start_off + BAO_CHUNK_LEN);
-            nodes[i].cv = bao_hash_chunk(nodes[i].start_chunk, data[start_off..end_off], is_root);
+            guard start_off >= 0 && start_off <= end_off && end_off <= data.len else { return; }
+            node.cv = bao_hash_chunk(node.start_chunk, data[start_off..end_off], is_root);
         } else {
-            let l_cv = nodes[nodes[i].left_idx].cv;
-            let r_cv = nodes[nodes[i].right_idx].cv;
-            nodes[i].left_cv = l_cv;
-            nodes[i].right_cv = r_cv;
-            nodes[i].cv = bao_hash_parent(l_cv, r_cv, is_root);
+            let lidx = node.left_idx;
+            let ridx = node.right_idx;
+            guard lidx >= 0 && lidx < nodes.len && ridx >= 0 && ridx < nodes.len else { return; }
+            let l_cv = nodes[lidx].cv;
+            let r_cv = nodes[ridx].cv;
+            node.left_cv = l_cv;
+            node.right_cv = r_cv;
+            node.cv = bao_hash_parent(l_cv, r_cv, is_root);
         }
     }
 }
@@ -239,6 +248,7 @@ fn bao_emit_preorder(
     while stack.len > 0 {
         let nid = stack[stack.len - 1];
         stack.pop();
+        guard nid >= 0 && nid < nodes.len else { return false; }
         let node .= nodes[nid];
         if node.num_chunks >= 2 {
             out_bao.append(node.left_cv[..]);
@@ -249,6 +259,9 @@ fn bao_emit_preorder(
         } else {
             let start_off = (node.start_chunk as i64) * BAO_CHUNK_LEN;
             let end_off = min(data.len, start_off + BAO_CHUNK_LEN);
+            guard start_off >= 0 && start_off <= end_off && end_off <= data.len else {
+                return false;
+            }
             out_bao.append(data[start_off..end_off]);
         }
     }
@@ -268,7 +281,7 @@ fn bao_encode(data: const u8[:], out_bao: u8[>..]&, out_hash: BlobHash&) -> bool
     guard bao_build_tree_layout(total_chunks, nodes) else { return false; }
     bao_eval_tree_hashes(data, nodes);
     guard bao_emit_preorder(data, nodes, out_bao) else { return false; }
-
+    guard nodes.len > 0 else { return false; }
     out_hash = BlobHash { bytes: nodes[0].cv };
     committed = true;
     return true;
@@ -276,16 +289,11 @@ fn bao_encode(data: const u8[:], out_bao: u8[>..]&, out_hash: BlobHash&) -> bool
 
 // Initializes an incremental `BaoVerifier` bounded by `max_bytes`.
 fn bao_verifier_init(
-    v:             BaoVerifier&,
-    expected_hash: const BlobHash&,
-    max_bytes:     i64 = IROH_BLOBS_MAX_BLOB_BYTES,
+    v: BaoVerifier&, expected_hash: const BlobHash&, max_bytes: i64 = IROH_BLOBS_MAX_BLOB_BYTES,
 ) -> bool {
     guard max_bytes >= 0 && max_bytes <= IROH_BLOBS_MAX_BLOB_BYTES else { return false; }
     v = BaoVerifier {
-        state:         BaoVerifyState.NeedHeader,
-        expected_root: expected_hash,
-        max_bytes:     max_bytes,
-        ..
+        state: BaoVerifyState.NeedHeader, expected_root: expected_hash, max_bytes: max_bytes, ..
     };
     return true;
 }
@@ -295,7 +303,7 @@ fn bao_verifier_max_wire(max_bytes: i64) -> i64 {
 }
 
 fn bao_verifier_step_header(v: BaoVerifier&) -> bool {
-    guard v.rx_buf.len - v.rx_off >= BAO_HEADER_LEN else { return false; }
+    guard v.rx_off >= 0 && v.rx_off <= v.rx_buf.len - BAO_HEADER_LEN else { return false; }
     let total = core::read_le_u64(v.rx_buf[..], v.rx_off);
     v.rx_off += BAO_HEADER_LEN;
     guard total <= (v.max_bytes as u64) else {
@@ -319,33 +327,30 @@ fn bao_verifier_step_header(v: BaoVerifier&) -> bool {
 }
 
 fn bao_verifier_step_parent(v: BaoVerifier&, top: const BaoStackNode&) -> bool {
-    guard v.rx_buf.len - v.rx_off >= BAO_PARENT_PAIR_LEN else { return false; }
+    let off = v.rx_off;
+    guard off >= 0 && off <= v.rx_buf.len - BAO_PARENT_PAIR_LEN else { return false; }
+    let pair = v.rx_buf[off..off + BAO_PARENT_PAIR_LEN];
     var left_cv:  u8[32] = [0; 32];
     var right_cv: u8[32] = [0; 32];
     for i in 32 {
-        left_cv[i] = v.rx_buf[v.rx_off + i];
-        right_cv[i] = v.rx_buf[v.rx_off + 32 + i];
+        left_cv[i] = pair[i];
+        right_cv[i] = pair[32 + i];
     }
     let computed_hash = bao_hash_parent(left_cv, right_cv, top.is_root);
     guard core::ct_eq_bytes(computed_hash[..], top.expected[..]) else {
         v.state = BaoVerifyState.Failed;
         return false;
     }
-    v.rx_off += BAO_PARENT_PAIR_LEN;
+    v.rx_off = off + BAO_PARENT_PAIR_LEN;
     v.stack.pop();
 
     let left_n = bao_largest_pow2_lt(top.num_chunks);
     let r_node = BaoStackNode {
-        start_chunk: top.start_chunk + left_n,
-        num_chunks:  top.num_chunks - left_n,
-        expected:    right_cv,
-        is_root:     false,
+        start_chunk: top.start_chunk + left_n, num_chunks: top.num_chunks - left_n,
+        expected:    right_cv, is_root: false,
     };
     let l_node = BaoStackNode {
-        start_chunk: top.start_chunk,
-        num_chunks:  left_n,
-        expected:    left_cv,
-        is_root:     false,
+        start_chunk: top.start_chunk, num_chunks: left_n, expected: left_cv, is_root: false,
     };
     guard v.stack.try_push(r_node) && v.stack.try_push(l_node) else {
         v.state = BaoVerifyState.Failed;
@@ -354,17 +359,15 @@ fn bao_verifier_step_parent(v: BaoVerifier&, top: const BaoStackNode&) -> bool {
     return true;
 }
 
-fn bao_verifier_step_leaf(
-    v:        BaoVerifier&,
-    top:      const BaoStackNode&,
-    out_data: u8[>..]&,
-) -> bool {
+fn bao_verifier_step_leaf(v: BaoVerifier&, top: const BaoStackNode&, out_data: u8[>..]&) -> bool {
     let start_off = top.start_chunk * (BAO_CHUNK_LEN as u64);
     let rem = if v.total_len > start_off { v.total_len - start_off } else { 0 };
     let want = min(BAO_CHUNK_LEN, rem as i64);
-    guard v.rx_buf.len - v.rx_off >= want else { return false; }
-
-    let chunk_slice = v.rx_buf[v.rx_off..v.rx_off + want];
+    let off = v.rx_off;
+    guard want >= 0 && off >= 0 && off <= v.rx_buf.len else { return false; }
+    let tail = v.rx_buf[off..];
+    guard want <= BAO_CHUNK_LEN && want <= tail.len else { return false; }
+    let chunk_slice = tail[..want];
     let computed_hash = bao_hash_chunk(top.start_chunk, chunk_slice, top.is_root);
     guard core::ct_eq_bytes(computed_hash[..], top.expected[..]) else {
         v.state = BaoVerifyState.Failed;
@@ -372,7 +375,7 @@ fn bao_verifier_step_leaf(
     }
     out_data.append(chunk_slice);
     v.written_bytes += want;
-    v.rx_off += want;
+    v.rx_off = off + want;
     v.stack.pop();
     return true;
 }
@@ -489,10 +492,8 @@ fn decode_blob_get_req(raw: const u8[:]) -> BlobGetRequest, bool {
 
 // Finds the index of `hash` inside `store`, or `-1` when missing.
 fn blob_store_find(store: const BlobStore&, hash: const BlobHash&) -> i64 {
-    for i in store.entries.len {
-        if core::ct_eq_bytes(store.entries[i].hash.bytes[..], hash.bytes[..]) {
-            return i;
-        }
+    for &e, i in store.entries {
+        if core::ct_eq_bytes(e.hash.bytes[..], hash.bytes[..]) { return i; }
     }
     return -1;
 }
@@ -543,11 +544,8 @@ fn blob_store_add_hash_seq(
 }
 
 fn find_blob_req_slot(srv: const BlobServer&, conn_id: u64, stream_id: u64) -> i64 {
-    for i in srv.reqs.len {
-        if srv.reqs[i].active && srv.reqs[i].conn_id == conn_id &&
-            srv.reqs[i].stream_id == stream_id {
-            return i;
-        }
+    for &r, i in srv.reqs {
+        if r.active && r.conn_id == conn_id && r.stream_id == stream_id { return i; }
     }
     return -1;
 }
@@ -555,45 +553,25 @@ fn find_blob_req_slot(srv: const BlobServer&, conn_id: u64, stream_id: u64) -> i
 fn alloc_blob_req_slot(srv: BlobServer&, conn_id: u64, stream_id: u64) -> i64 {
     let existing = find_blob_req_slot(srv, conn_id, stream_id);
     if existing >= 0 { return existing; }
-    for i in srv.reqs.len {
-        if !srv.reqs[i].active {
-            srv.reqs[i] = BlobServerReqSlot {
-                active:    true,
-                conn_id:   conn_id,
-                stream_id: stream_id,
-                ..
-            };
+    let fresh = BlobServerReqSlot { active: true, conn_id: conn_id, stream_id: stream_id, .. };
+    for &r, i in srv.reqs {
+        if !r.active {
+            r = fresh;
             return i;
         }
     }
     guard srv.reqs.len < IROH_BLOBS_MAX_SESSIONS else { return -1; }
     let idx = srv.reqs.len;
-    let ok = srv.reqs.try_push(BlobServerReqSlot {
-        active:    true,
-        conn_id:   conn_id,
-        stream_id: stream_id,
-        ..
-    });
-    return if ok { idx } else { -1 };
+    return if srv.reqs.try_push(fresh) { idx } else { -1 };
 }
 
-fn queue_blob_tx_slot(
-    srv:       BlobServer&,
-    conn_id:   u64,
-    stream_id: u64,
-    blob_idx:  i64,
-) -> bool {
+fn queue_blob_tx_slot(srv: BlobServer&, conn_id: u64, stream_id: u64, blob_idx: i64) -> bool {
     let slot = BlobServerTxSlot {
-        active:      true,
-        conn_id:     conn_id,
-        stream_id:   stream_id,
-        blob_idx:    blob_idx,
-        sent_status: false,
-        tx_off:      0,
+        active: true, conn_id: conn_id, stream_id: stream_id, blob_idx: blob_idx, ..
     };
-    for i in srv.txs.len {
-        if !srv.txs[i].active {
-            srv.txs[i] = slot;
+    for &t in srv.txs {
+        if !t.active {
+            t = slot;
             return true;
         }
     }
@@ -601,17 +579,25 @@ fn queue_blob_tx_slot(
     return srv.txs.try_push(slot);
 }
 
-fn pump_blob_tx_slot(
-    slot:  BlobServerTxSlot&,
-    store: const BlobStore&,
-    ep:    ie::Endpoint&,
-) -> bool {
-    guard slot.active && slot.blob_idx >= 0 && slot.blob_idx < store.entries.len else {
+fn pump_blob_tx_slot(slot: BlobServerTxSlot&, store: const BlobStore&, ep: ie::Endpoint&) -> bool {
+    let bidx = slot.blob_idx;
+    guard slot.active && bidx >= 0 && bidx < store.entries.len else {
         slot.active = false;
         return false;
     }
-    let meta .= store.entries[slot.blob_idx];
-    let bao = store.bao_arena[meta.bao_off..meta.bao_off + meta.bao_len];
+    let meta .= store.entries[bidx];
+    let off0 = meta.bao_off;
+    let blen = meta.bao_len;
+    guard off0 >= 0 && off0 <= store.bao_arena.len else {
+        slot.active = false;
+        return false;
+    }
+    let bao_tail = store.bao_arena[off0..];
+    guard blen >= 0 && blen <= bao_tail.len else {
+        slot.active = false;
+        return false;
+    }
+    let bao = bao_tail[..blen];
     if !slot.sent_status {
         let hdr: u8[1] = [BLOB_RESP_OK];
         let nw, ok_w = ie::endpoint_stream_write(ep, slot.conn_id, slot.stream_id, hdr[..], false);
@@ -620,19 +606,22 @@ fn pump_blob_tx_slot(
         slot.sent_status = true;
     }
     let bao_len = bao.len;
-    while slot.tx_off < bao_len {
-        let end = min(bao_len, slot.tx_off + IROH_BLOBS_TX_SLICE_BYTES);
-        let fin = end == bao_len;
+    var off = slot.tx_off;
+    guard off >= 0 else { slot.active = false; return false; }
+    while off < bao_len {
+        guard off >= 0 && off <= bao.len else { break; }
+        let take = min(bao_len - off, IROH_BLOBS_TX_SLICE_BYTES);
+        let tail = bao[off..];
+        guard take > 0 && take <= tail.len else { break; }
+        let fin = off + take == bao_len;
         let nw, ok_w = ie::endpoint_stream_write(
-            ep, slot.conn_id, slot.stream_id, bao[slot.tx_off..end], fin,
+            ep, slot.conn_id, slot.stream_id, tail[..take], fin,
         );
         guard ok_w else { slot.active = false; return false; }
         if nw <= 0 { break; }
-        slot.tx_off += nw;
-        if fin && slot.tx_off == bao_len {
-            slot.active = false;
-            return true;
-        }
+        off += nw;
+        slot.tx_off = off;
+        if fin && off == bao_len { slot.active = false; return true; }
     }
     return false;
 }
@@ -648,16 +637,18 @@ fn finish_blob_server_req(
     ep:       ie::Endpoint&,
     slot_idx: i64,
 ) {
-    let conn_id = srv.reqs[slot_idx].conn_id;
-    let stream_id = srv.reqs[slot_idx].stream_id;
-    let req, ok_req = decode_blob_get_req(srv.reqs[slot_idx].buf[..]);
-    srv.reqs[slot_idx].active = false;
+    guard slot_idx >= 0 && slot_idx < srv.reqs.len else { return; }
+    let rslot .= srv.reqs[slot_idx];
+    let conn_id = rslot.conn_id;
+    let stream_id = rslot.stream_id;
+    let req, ok_req = decode_blob_get_req(rslot.buf[..]);
+    rslot.active = false;
     guard ok_req else {
         send_blob_error_status(ep, conn_id, stream_id, BLOB_RESP_BAD_REQUEST);
         return;
     }
     let b_idx = blob_store_find(store, req.hash);
-    guard b_idx >= 0 && store.entries[b_idx].format == req.format else {
+    guard b_idx >= 0 && b_idx < store.entries.len && store.entries[b_idx].format == req.format else {
         send_blob_error_status(ep, conn_id, stream_id, BLOB_RESP_NOT_FOUND);
         return;
     }
@@ -670,10 +661,12 @@ fn finish_blob_server_req(
 
 fn drop_blob_conn_slots(srv: BlobServer&, conn_id: u64) {
     for i in srv.reqs.len {
-        if srv.reqs[i].conn_id == conn_id { srv.reqs[i].active = false; }
+        let r .= srv.reqs[i];
+        if r.conn_id == conn_id { r.active = false; }
     }
     for i in srv.txs.len {
-        if srv.txs[i].conn_id == conn_id { srv.txs[i].active = false; }
+        let t .= srv.txs[i];
+        if t.conn_id == conn_id { t.active = false; }
     }
 }
 
@@ -691,17 +684,20 @@ fn blob_server_on_event(
     }
     guard ev.kind == ie::IrohEndpointEventKind.StreamReadable else { return; }
     let s_idx = alloc_blob_req_slot(srv, ev.conn_id, ev.stream_id);
-    guard s_idx >= 0 else {
+    guard s_idx >= 0 && s_idx < srv.reqs.len else {
         send_blob_error_status(ep, ev.conn_id, ev.stream_id, BLOB_RESP_BAD_REQUEST);
         return;
     }
     var tmp: u8[>..] = [];
     var fin = false;
     let n = ie::endpoint_stream_read(ep, ev.conn_id, ev.stream_id, tmp, fin);
-    if n > 0 && !srv.reqs[s_idx].buf.try_append(tmp[..n]) {
-        srv.reqs[s_idx].active = false;
-        send_blob_error_status(ep, ev.conn_id, ev.stream_id, BLOB_RESP_BAD_REQUEST);
-        return;
+    if n > 0 && n <= tmp.len && s_idx >= 0 && s_idx < srv.reqs.len {
+        let rslot .= srv.reqs[s_idx];
+        if !rslot.buf.try_append(tmp[..n]) {
+            rslot.active = false;
+            send_blob_error_status(ep, ev.conn_id, ev.stream_id, BLOB_RESP_BAD_REQUEST);
+            return;
+        }
     }
     if fin {
         finish_blob_server_req(srv, store, ep, s_idx);
@@ -710,8 +706,8 @@ fn blob_server_on_event(
 
 // Flushes queued Bao responses across flow-controlled QUIC streams.
 fn blob_server_step(srv: BlobServer&, store: const BlobStore&, ep: ie::Endpoint&) {
-    for i in srv.txs.len {
-        if srv.txs[i].active && pump_blob_tx_slot(srv.txs[i], store, ep) {
+    for &t in srv.txs {
+        if t.active && pump_blob_tx_slot(t, store, ep) {
             srv.completed_txs += 1;
         }
     }
@@ -805,5 +801,6 @@ fn blob_client_on_event(
         cli.failed = true;
         return false;
     }
-    return handle_client_blob_bytes(cli, tmp[..n], fin, out_data);
+    let take = min(n, tmp.len);
+    return handle_client_blob_bytes(cli, tmp[..take], fin, out_data);
 }
