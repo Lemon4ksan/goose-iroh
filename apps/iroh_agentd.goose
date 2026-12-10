@@ -146,6 +146,50 @@ fn process_dir_listing(
     }
 }
 
+// Returns a bounded directory path slice from `(queue_buf, s, len)`.
+//
+// Example:
+//   queued_dir_path("/tmp/a", 0, 4) -> ("/tmp", true)
+fn queued_dir_path(queue_buf: const u8[:], s: i64, len: i64) -> const u8[:], bool {
+    guard s >= 0 && len >= 0 && s <= queue_buf.len else { return "", false; }
+    let tail = queue_buf[s..];
+    guard len <= tail.len else { return "", false; }
+    return tail[..len], true;
+}
+
+fn walk_cleanup_queue(
+    queue_buf:    u8[>..]&,
+    queue_starts: i64[>..]&,
+    queue_lens:   i64[>..]&,
+) {
+    var listing: u8[>..] = [];
+    var child:   u8[>..] = [];
+    var idx:     i64     = 0;
+    while true {
+        guard idx < queue_starts.len && idx < queue_lens.len else { break; }
+        let path_slice, ok = queued_dir_path(queue_buf[..], queue_starts[idx], queue_lens[idx]);
+        idx += 1;
+        guard ok else { continue; }
+        listing.clear();
+        guard list_dir(path_slice, listing) else { continue; }
+        process_dir_listing(path_slice, listing[..], child, queue_buf, queue_starts, queue_lens);
+    }
+}
+
+fn delete_cleanup_queue(
+    queue_buf:    const u8[:],
+    queue_starts: const i64[:],
+    queue_lens:   const i64[:],
+) {
+    let n = min(queue_starts.len, queue_lens.len);
+    for rev in n {
+        let cur = n - 1 - rev;
+        guard cur >= 0 && cur < queue_starts.len && cur < queue_lens.len else { continue; }
+        let path_slice, ok = queued_dir_path(queue_buf, queue_starts[cur], queue_lens[cur]);
+        if ok { let _ = delete_dir(path_slice); }
+    }
+}
+
 fn cleanup_tree(root: const u8[:]) {
     if !is_dir(root) {
         if file_exists(root) { let _ = delete_file(root); }
@@ -155,39 +199,8 @@ fn cleanup_tree(root: const u8[:]) {
     var queue_starts: i64[>..] = [0];
     var queue_lens:   i64[>..] = [root.len];
     queue_buf.append(root);
-    var listing: u8[>..] = [];
-    var child:   u8[>..] = [];
-    var idx:     i64     = 0;
-    while true {
-        guard idx < queue_starts.len && idx < queue_lens.len else { break; }
-        let s = queue_starts[idx];
-        let len = queue_lens[idx];
-        idx += 1;
-        guard s >= 0 && len >= 0 && s <= queue_buf.len && len <= queue_buf.len - s else {
-            continue;
-        }
-        let e = s + len;
-        guard e >= s && e <= queue_buf.len else { continue; }
-        let path_slice = queue_buf[s..e];
-        listing.clear();
-        if list_dir(path_slice, listing) {
-            process_dir_listing(
-                path_slice, listing[..], child, queue_buf, queue_starts, queue_lens,
-            );
-        }
-    }
-    var r = queue_starts.len - 1;
-    while r >= 0 {
-        let cur = r;
-        r -= 1;
-        guard cur < queue_starts.len && cur < queue_lens.len else { continue; }
-        let s = queue_starts[cur];
-        let len = queue_lens[cur];
-        guard s >= 0 && len >= 0 && s <= queue_buf.len else { continue; }
-        let e = s + len;
-        guard e >= s && e <= queue_buf.len else { continue; }
-        let _ = delete_dir(queue_buf[s..e]);
-    }
+    walk_cleanup_queue(queue_buf, queue_starts, queue_lens);
+    delete_cleanup_queue(queue_buf[..], queue_starts[..], queue_lens[..]);
 }
 
 fn make_temp_store_dir(prefix: const u8[:], out_dir: u8[..256]&) -> bool {
@@ -897,8 +910,7 @@ fn build_serve_policy(cfg: const AgentdConfig&, policy: ie::PeerPolicy&) -> bool
         guard core::csprng_fill(key[..]) else { return false; }
     }
     ie::peer_policy_set_token_key(policy, key);
-    for i in cfg.allow_peers.len {
-        let peer .= cfg.allow_peers[i];
+    for &peer in cfg.allow_peers {
         guard ie::peer_policy_allow_peer(
             policy, peer, ie::PEER_CAP_NONE, ip::AGENT_RPC_ALPN,
         ) else {

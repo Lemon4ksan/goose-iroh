@@ -5,8 +5,16 @@
 // RUN: goose build --offline -O2 -o %t.dnsd.exe %S/../../apps/iroh_dnsd.goose
 // RUN: goose build --offline -O2 -o %t.exe %s
 // RUN: %t.dnsd.exe doctor | %FileCheck %s --prefix DOCTOR
+// RUN: %t.dnsd.exe --help | %FileCheck %s --prefix HELP
+// RUN: %t.dnsd.exe --version | %FileCheck %s --prefix VER
+// RUN: %not %t.dnsd.exe --unknown-flag
+// RUN: %not %t.dnsd.exe --http-bind
+// RUN: %not %t.dnsd.exe --http-bind bad
+// RUN: %not %t.dnsd.exe --ttl nope
 // RUN: python %S/dnsd_smoke.py %t.dnsd.exe %t.exe | %FileCheck %s
 // DOCTOR: DNSD_DOCTOR_OK
+// HELP: Usage: iroh_dnsd
+// VER: iroh-dnsd 0.1.0
 // CHECK: PHASE1_OK
 // CHECK: PHASE2_OK
 // CHECK: IROH_DNSD_E2E_OK

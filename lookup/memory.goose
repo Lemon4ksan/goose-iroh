@@ -30,21 +30,15 @@ struct MemoryLookup {
 
 // Creates a `MemoryLookup` with a custom provenance tag (`1..64` bytes).
 fn memory_lookup_with_provenance(provenance: const u8[:]) -> MemoryLookup, bool {
-    guard provenance.len > 0 && provenance.len <= 64 else {
-        return MemoryLookup { .. }, false;
-    }
+    guard provenance.len > 0 && provenance.len <= 64 else { return MemoryLookup { .. }, false; }
     var dir = MemoryLookup { .. };
-    guard dir.provenance.try_set(provenance) else {
-        return MemoryLookup { .. }, false;
-    }
+    guard dir.provenance.try_set(provenance) else { return MemoryLookup { .. }, false; }
     return dir, true;
 }
 
 fn find_memory_lookup_idx(dir: const MemoryLookup&, id: const ib::EndpointId&) -> i64 {
     for i in dir.entries.len {
-        if core::ct_eq_bytes(dir.entries[i].info.endpoint_id.bytes[..], id.bytes[..]) {
-            return i;
-        }
+        if core::ct_eq_bytes(dir.entries[i].info.endpoint_id.bytes[..], id.bytes[..]) { return i; }
     }
     return -1;
 }
@@ -58,12 +52,28 @@ fn merge_endpoint_info_fields(dst: EndpointInfo&, src: const EndpointInfo&) -> b
         guard endpoint_info_add_relay(merged, rurl.raw[..]) else { return false; }
     }
     if src.has_user_data {
-        guard endpoint_info_set_user_data(merged, src.user_data.bytes[..]) else {
-            return false;
-        }
+        guard endpoint_info_set_user_data(merged, src.user_data.bytes[..]) else { return false; }
     }
     dst = merged;
     return true;
+}
+
+fn try_update_existing_memory_entry(
+    dir:    MemoryLookup&,
+    info:   const EndpointInfo&,
+    now_us: u64,
+    merge:  bool,
+) -> bool, bool {
+    for &entry in dir.entries {
+        guard core::ct_eq_bytes(entry.info.endpoint_id.bytes[..], info.endpoint_id.bytes[..]) else {
+            continue;
+        }
+        if merge && !merge_endpoint_info_fields(entry.info, info) { return true, false; }
+        if !merge { entry.info = info; }
+        entry.last_updated_us = now_us;
+        return true, true;
+    }
+    return false, true;
 }
 
 // Overwrites any existing entry for `info.endpoint_id` in `dir`.
@@ -72,12 +82,8 @@ fn memory_lookup_set_info(dir: MemoryLookup&, info: const EndpointInfo&) -> bool
     guard ok_id else { return false; }
 
     let now_us = pkarr_timestamp_now_us();
-    let idx = find_memory_lookup_idx(dir, info.endpoint_id);
-    if idx >= 0 {
-        dir.entries[idx].info = info;
-        dir.entries[idx].last_updated_us = now_us;
-        return true;
-    }
+    let found, _ = try_update_existing_memory_entry(dir, info, now_us, false);
+    if found { return true; }
     guard dir.entries.len < MAX_MEMORY_LOOKUP_ENTRIES else { return false; }
     dir.entries.push(MemoryLookupEntry {
         info:            info,
@@ -92,14 +98,8 @@ fn memory_lookup_add_info(dir: MemoryLookup&, info: const EndpointInfo&) -> bool
     guard ok_id else { return false; }
 
     let now_us = pkarr_timestamp_now_us();
-    let idx = find_memory_lookup_idx(dir, info.endpoint_id);
-    if idx >= 0 {
-        guard merge_endpoint_info_fields(dir.entries[idx].info, info) else {
-            return false;
-        }
-        dir.entries[idx].last_updated_us = now_us;
-        return true;
-    }
+    let found, ok_upd = try_update_existing_memory_entry(dir, info, now_us, true);
+    if found { return ok_upd; }
     guard dir.entries.len < MAX_MEMORY_LOOKUP_ENTRIES else { return false; }
     dir.entries.push(MemoryLookupEntry {
         info:            info,
@@ -118,9 +118,7 @@ fn memory_lookup_add_addr(dir: MemoryLookup&, addr: const ib::EndpointAddr&) -> 
 fn memory_lookup_from_addrs(addrs: const ib::EndpointAddr[:]) -> MemoryLookup, bool {
     var dir = MemoryLookup { .. };
     for &addr in addrs {
-        guard memory_lookup_add_addr(dir, addr) else {
-            return MemoryLookup { .. }, false;
-        }
+        guard memory_lookup_add_addr(dir, addr) else { return MemoryLookup { .. }, false; }
     }
     return dir, true;
 }
@@ -131,7 +129,7 @@ fn memory_lookup_resolve_entry(
     id:  const ib::EndpointId&,
 ) -> MemoryLookupEntry, bool {
     let idx = find_memory_lookup_idx(dir, id);
-    guard idx >= 0 else { return MemoryLookupEntry { .. }, false; }
+    guard idx >= 0 && idx < dir.entries.len else { return MemoryLookupEntry { .. }, false; }
     return dir.entries[idx], true;
 }
 
@@ -141,7 +139,7 @@ fn memory_lookup_get_info(
     id:  const ib::EndpointId&,
 ) -> EndpointInfo, bool {
     let idx = find_memory_lookup_idx(dir, id);
-    guard idx >= 0 else { return EndpointInfo { .. }, false; }
+    guard idx >= 0 && idx < dir.entries.len else { return EndpointInfo { .. }, false; }
     return dir.entries[idx].info, true;
 }
 
@@ -151,22 +149,17 @@ fn memory_lookup_get_addr(
     id:  const ib::EndpointId&,
 ) -> ib::EndpointAddr, bool {
     let idx = find_memory_lookup_idx(dir, id);
-    guard idx >= 0 else { return ib::EndpointAddr { .. }, false; }
+    guard idx >= 0 && idx < dir.entries.len else { return ib::EndpointAddr { .. }, false; }
     return endpoint_info_to_addr(dir.entries[idx].info), true;
 }
 
 // Removes and returns any stored `EndpointInfo` for `id`.
-fn memory_lookup_remove_info(
-    dir: MemoryLookup&,
-    id:  const ib::EndpointId&,
-) -> EndpointInfo, bool {
+fn memory_lookup_remove_info(dir: MemoryLookup&, id: const ib::EndpointId&) -> EndpointInfo, bool {
     let idx = find_memory_lookup_idx(dir, id);
-    guard idx >= 0 else { return EndpointInfo { .. }, false; }
-    let removed = dir.entries[idx].info;
     let last = dir.entries.len - 1;
-    if idx != last {
-        dir.entries[idx] = dir.entries[last];
-    }
+    guard idx >= 0 && idx <= last else { return EndpointInfo { .. }, false; }
+    let removed = dir.entries[idx].info;
+    dir.entries[idx] = dir.entries[last];
     dir.entries.pop();
     return removed, true;
 }

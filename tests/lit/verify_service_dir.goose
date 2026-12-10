@@ -518,11 +518,67 @@ fn test_memory_lookup_and_pkarr_integration() {
     assert(core::ct_eq_bytes(sel_b.endpoint_id.bytes[..], browser_info.endpoint_id.bytes[..]));
 }
 
+fn test_role_rtt_remove_and_hysteresis_branches() {
+    // Role formatting/parsing & integer boundary guards
+    let roles = [
+        il::AiNodeRole.Inference,
+        il::AiNodeRole.BrowserRunner,
+        il::AiNodeRole.ToolWorker,
+        il::AiNodeRole.BlobStore,
+    ];
+    for i in roles.len {
+        let lbl, ok_f = il::format_ai_node_role(roles[i]);
+        assert(ok_f);
+        let parsed_r, ok_p = il::parse_ai_node_role(lbl);
+        assert(ok_p && parsed_r == roles[i]);
+    }
+    let _, ok_unk = il::format_ai_node_role(il::AiNodeRole.Unknown);
+    let _, ok_bad_r = il::parse_ai_node_role("unknown-role");
+    let _, ok_u16_hi = il::parse_ai_u16("65536");
+    let _, ok_u16_ch = il::parse_ai_u16("abc");
+    assert(!ok_unk && !ok_bad_r && !ok_u16_hi && !ok_u16_ch);
+
+    var dir = il::ServiceDirectory { .. };
+    let _, id_a = make_peer_key(0x61);
+    let _, id_b = make_peer_key(0x62);
+    let _, id_c = make_peer_key(0x63);
+    let info_a = make_ai_info(0x61, "https://r1.example/", il::AiNodeRole.Inference, "m1", "", 1, 8, true);
+    let info_b = make_ai_info(0x62, "https://r1.example/", il::AiNodeRole.Inference, "m1", "", 5, 8, true);
+    let plain = il::EndpointInfo { endpoint_id: id_c, .. };
+
+    // Upsert validation failures (`ttl_ms=0`, missing `iroh-ai=`)
+    assert(!il::service_dir_upsert(dir, info_a, 10, true, 1000, 0));
+    assert(!il::service_dir_upsert(dir, plain, 10, true, 1000, 5000));
+    assert(!il::service_dir_record_rtt(dir, id_a, 20));
+    assert(!il::service_dir_remove(dir, id_a));
+
+    assert(il::service_dir_upsert(dir, info_a, 30, true, 1000, 5000));
+    assert(il::service_dir_upsert(dir, info_b, 20, true, 1000, 5000));
+    assert(il::service_dir_record_rtt(dir, id_a, 10));
+
+    let rep = inr::NetReport { .. };
+    // `min_headroom == 0` normalizes to 1; hysteresis rejects large improvement > pct.
+    let q0 = il::ServiceQuery {
+        role:         il::AiNodeRole.Inference,
+        min_headroom: 0,
+        ..
+    };
+    let s1, ok_s1 = il::service_dir_select(dir, q0, rep, 1000, 0);
+    assert(ok_s1 && core::ct_eq_bytes(s1.endpoint_id.bytes[..], id_a.bytes[..]));
+
+    // Removing non-last selected peer clears `has_last_selected` and swap-removes `info_b`.
+    assert(il::service_dir_remove(dir, id_a));
+    assert(!dir.has_last_selected && dir.entries.len == 1);
+    let s2, ok_s2 = il::service_dir_select(dir, q0, rep, 1000, 10);
+    assert(ok_s2 && core::ct_eq_bytes(s2.endpoint_id.bytes[..], id_b.bytes[..]));
+}
+
 fn main() {
     test_attrs_roundtrip_and_fail_closed();
     test_comma_boundary_matching();
     test_ttl_eviction_and_bounded_capacity();
     test_rtt_net_report_saturation_and_hysteresis();
     test_memory_lookup_and_pkarr_integration();
+    test_role_rtt_remove_and_hysteresis_branches();
     print("AI_SERVICE_DIR_VERIFIED_OK\n");
 }

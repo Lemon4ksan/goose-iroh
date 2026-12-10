@@ -90,8 +90,6 @@ fn lookup_endpoint_by_id_doh(
         req.set_header("Accept", "application/dns-message");
         let _ = req.body.try_set(doh_body[..]);
     };
-    guard http::ok(err) && resp.status_code >= 200 && resp.status_code < 300 else {
-        return false;
-    }
+    guard http::ok(err) && resp.status_code >= 200 && resp.status_code < 300 else { return false; }
     return endpoint_info_from_txt_dns(qname[..], resp.body[..], out_info);
 }

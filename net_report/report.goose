@@ -13,10 +13,10 @@ namespace core = wing_core;
 namespace ib = iroh_base;
 namespace net = wing_net;
 
-const NET_REPORT_MAX_RELAYS:         i64         = 16;
-const NET_REPORT_HAIRPIN_MAGIC:      const u8[:] = "IRHP";
-const NET_REPORT_HAIRPIN_LEN:        i64         = 20;
-const NET_REPORT_HAIRPIN_POLL_ITERS: i64         = 8;
+const NET_REPORT_MAX_RELAYS:         i64   = 16;
+const NET_REPORT_HAIRPIN_MAGIC:      u8[4] = ['I', 'R', 'H', 'P'];
+const NET_REPORT_HAIRPIN_LEN:        i64   = 20;
+const NET_REPORT_HAIRPIN_POLL_ITERS: i64   = 8;
 
 // Highest-priority discovered NAT port-mapping mechanism.
 enum PortMapKind {
@@ -109,7 +109,8 @@ struct NetReport {
 
 fn find_relay_entry_idx(rep: const NetReport&, url: const ib::RelayUrl&) -> i64 {
     for i in rep.relay_latencies.len {
-        if rep.relay_latencies[i].relay_url.raw[..] == url.raw[..] {
+        let entry .= rep.relay_latencies[i];
+        if core::ct_eq_bytes(entry.relay_url.raw[..], url.raw[..]) {
             return i;
         }
     }
@@ -137,6 +138,19 @@ fn recompute_relay_best_ns(entry: RelayLatencyEntry&) {
     entry.best_ns = best;
 }
 
+fn apply_relay_latency_sample(
+    entry:      RelayLatencyEntry&,
+    kind:       RelayProbeKind,
+    latency_ns: i64,
+) {
+    match kind {
+        Http => update_min_ns(entry.has_http, entry.http_ns, latency_ns),
+        QadIpv4 => update_min_ns(entry.has_qad_v4, entry.qad_v4_ns, latency_ns),
+        QadIpv6 => update_min_ns(entry.has_qad_v6, entry.qad_v6_ns, latency_ns),
+    }
+    recompute_relay_best_ns(entry);
+}
+
 // Records a relay RTT sample and updates the minimum known latency for that relay.
 fn record_relay_latency(
     rep:        NetReport&,
@@ -147,56 +161,47 @@ fn record_relay_latency(
     guard latency_ns > 0 else { return false; }
     var norm = ib::RelayUrl { .. };
     guard ib::parse_relay_url(relay_url.raw[..], norm) else { return false; }
-    var idx = find_relay_entry_idx(rep, norm);
-    if idx < 0 {
-        guard rep.relay_latencies.try_push(RelayLatencyEntry { relay_url: norm, .. }) else {
-            return false;
+    for i in rep.relay_latencies.len {
+        let entry .= rep.relay_latencies[i];
+        if core::ct_eq_bytes(entry.relay_url.raw[..], norm.raw[..]) {
+            apply_relay_latency_sample(entry, kind, latency_ns);
+            return true;
         }
-        idx = rep.relay_latencies.len - 1;
     }
-    match kind {
-        Http => update_min_ns(
-            rep.relay_latencies[idx].has_http,
-            rep.relay_latencies[idx].http_ns,
-            latency_ns,
-        ),
-        QadIpv4 => update_min_ns(
-            rep.relay_latencies[idx].has_qad_v4,
-            rep.relay_latencies[idx].qad_v4_ns,
-            latency_ns,
-        ),
-        QadIpv6 => update_min_ns(
-            rep.relay_latencies[idx].has_qad_v6,
-            rep.relay_latencies[idx].qad_v6_ns,
-            latency_ns,
-        ),
+    var fresh = RelayLatencyEntry { relay_url: norm, .. };
+    apply_relay_latency_sample(fresh, kind, latency_ns);
+    return rep.relay_latencies.try_push(fresh);
+}
+
+fn find_best_relay_idx(rep: const NetReport&) -> i64, i64 {
+    var best_idx: i64 = -1;
+    var best_ns:  i64 = 0;
+    for i in rep.relay_latencies.len {
+        let cand_ns = rep.relay_latencies[i].best_ns;
+        if cand_ns > 0 && (best_idx < 0 || cand_ns < best_ns) {
+            best_idx = i;
+            best_ns = cand_ns;
+        }
     }
-    recompute_relay_best_ns(rep.relay_latencies[idx]);
-    return true;
+    return best_idx, best_ns;
+}
+
+fn should_keep_preferred_relay(rep: const NetReport&, new_ns: i64, pct: i64) -> bool {
+    guard rep.has_preferred_relay && pct > 0 else { return false; }
+    let cur_idx = find_relay_entry_idx(rep, rep.preferred_relay);
+    guard cur_idx >= 0 && cur_idx < rep.relay_latencies.len else { return false; }
+    let cur_ns = rep.relay_latencies[cur_idx].best_ns;
+    return cur_ns > 0 && new_ns * 100 >= cur_ns * (100 - pct);
 }
 
 // Selects the lowest-latency relay, preserving the current preference within `hysteresis_pct`.
 fn select_best_relay(rep: NetReport&, hysteresis_pct: i64 = 0) -> ib::RelayUrl, bool {
-    guard rep.relay_latencies.len > 0 else { return ib::RelayUrl { .. }, false; }
-    var best_idx: i64 = -1;
-    for i in rep.relay_latencies.len {
-        let cand_ns = rep.relay_latencies[i].best_ns;
-        if cand_ns > 0 && (best_idx < 0 || cand_ns < rep.relay_latencies[best_idx].best_ns) {
-            best_idx = i;
-        }
+    let best_idx, best_ns = find_best_relay_idx(rep);
+    guard best_idx >= 0 && best_idx < rep.relay_latencies.len else {
+        return ib::RelayUrl { .. }, false;
     }
-    guard best_idx >= 0 else { return ib::RelayUrl { .. }, false; }
     let pct = min(max(hysteresis_pct, 0), 99);
-    if rep.has_preferred_relay && pct > 0 {
-        let cur_idx = find_relay_entry_idx(rep, rep.preferred_relay);
-        if cur_idx >= 0 && rep.relay_latencies[cur_idx].best_ns > 0 {
-            let cur_ns = rep.relay_latencies[cur_idx].best_ns;
-            let new_ns = rep.relay_latencies[best_idx].best_ns;
-            if new_ns * 100 >= cur_ns * (100 - pct) {
-                return rep.preferred_relay, true;
-            }
-        }
-    }
+    if should_keep_preferred_relay(rep, best_ns, pct) { return rep.preferred_relay, true; }
     rep.preferred_relay = rep.relay_latencies[best_idx].relay_url;
     rep.has_preferred_relay = true;
     return rep.preferred_relay, true;
@@ -292,20 +297,14 @@ fn report_mapping_varies_by_dest(rep: const NetReport&) -> bool, bool {
     if rep.has_mapping_varies_v4 && rep.has_mapping_varies_v6 {
         return rep.mapping_varies_by_dest_ipv4 || rep.mapping_varies_by_dest_ipv6, true;
     }
-    if rep.has_mapping_varies_v4 {
-        return rep.mapping_varies_by_dest_ipv4, true;
-    }
-    if rep.has_mapping_varies_v6 {
-        return rep.mapping_varies_by_dest_ipv6, true;
-    }
+    if rep.has_mapping_varies_v4 { return rep.mapping_varies_by_dest_ipv4, true; }
+    if rep.has_mapping_varies_v6 { return rep.mapping_varies_by_dest_ipv6, true; }
     return false, false;
 }
 
 fn build_hairpin_probe_pkt() -> u8[20], bool {
     var pkt: u8[20] = [0; 20];
-    for i in 4 {
-        pkt[i] = NET_REPORT_HAIRPIN_MAGIC[i];
-    }
+    for i in 4 { pkt[i] = NET_REPORT_HAIRPIN_MAGIC[i]; }
     guard core::csprng_fill(pkt[4..20]) else { return pkt, false; }
     return pkt, true;
 }
@@ -364,9 +363,7 @@ fn probe_udp_hairpin(
     var bind_str: u8[..64] = [];
     if bind_ip.family != core::IpFamily.Unknown {
         let norm_bind = collapse_v4_mapped_ip(bind_ip);
-        guard core::format_ip_addr(norm_bind, bind_str) else {
-            return HairpinProbeResult { .. };
-        }
+        guard core::format_ip_addr(norm_bind, bind_str) else { return HairpinProbeResult { .. }; }
     }
     let pkt, ok_pkt = build_hairpin_probe_pkt();
     guard ok_pkt && net::tcp_init() else { return HairpinProbeResult { .. }; }
@@ -378,9 +375,7 @@ fn probe_udp_hairpin(
     let ep = net::epoll_create();
     guard ep >= 0 else { return HairpinProbeResult { .. }; }
     defer net::epoll_close(ep);
-    guard net::epoll_add(ep, sock_fd, net::EPOLL_READ, 1) else {
-        return HairpinProbeResult { .. };
-    }
+    guard net::epoll_add(ep, sock_fd, net::EPOLL_READ, 1) else { return HairpinProbeResult { .. }; }
     let t0 = clock_ns();
     guard net::udp_sendto_dual(sock_fd, pkt[..], dst_str[..], target_port) == pkt.len else {
         return HairpinProbeResult { .. };
@@ -396,28 +391,38 @@ fn record_hairpin_result(rep: NetReport&, res: const HairpinProbeResult&) {
     rep.hairpinning = res.hairpinning;
 }
 
+fn record_probe_204_outcome(
+    rep:   NetReport&,
+    relay: const ib::RelayUrl&,
+    res:   const HttpProbeResult&,
+) -> bool {
+    if res.status == HttpProbeStatus.Ok {
+        let recorded = record_relay_latency(rep, relay, RelayProbeKind.Http, res.latency_ns);
+        if !rep.has_captive_portal {
+            rep.has_captive_portal = true;
+            rep.captive_portal = false;
+        }
+        return recorded;
+    }
+    if res.status == HttpProbeStatus.CaptivePortal {
+        rep.has_captive_portal = true;
+        rep.captive_portal = true;
+    }
+    return false;
+}
+
 // Probes up to `NET_REPORT_MAX_RELAYS` relays via `/generate_204` and updates best relay.
 fn probe_relays_http_204(
     rep:    NetReport&,
     relays: const ib::RelayUrl[:],
     cfg:    const HttpProbeConfig&,
 ) -> i64 {
-    let lim = min(relays.len, NET_REPORT_MAX_RELAYS);
+    let lim = min(max(relays.len, 0), NET_REPORT_MAX_RELAYS);
+    guard lim >= 0 && lim <= relays.len else { return 0; }
     var ok_cnt: i64 = 0;
-    for i in lim {
-        let res = probe_relay_http_204(relays[i], cfg);
-        if res.status == HttpProbeStatus.Ok {
-            if record_relay_latency(rep, relays[i], RelayProbeKind.Http, res.latency_ns) {
-                ok_cnt += 1;
-            }
-            if !rep.has_captive_portal {
-                rep.has_captive_portal = true;
-                rep.captive_portal = false;
-            }
-        } else if res.status == HttpProbeStatus.CaptivePortal {
-            rep.has_captive_portal = true;
-            rep.captive_portal = true;
-        }
+    for &relay in relays[..lim] {
+        let res = probe_relay_http_204(relay, cfg);
+        if record_probe_204_outcome(rep, relay, res) { ok_cnt += 1; }
     }
     let _, _ = select_best_relay(rep, 0);
     return ok_cnt;

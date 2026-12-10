@@ -324,9 +324,247 @@ fn test_live_udp_doh_and_pkarr_relay() {
     net::tcp_close(lfd);
 }
 
+fn make_lookup_temp_dir(out_dir: u8[..256]&) -> bool {
+    out_dir.clear();
+    var tmp_base: u8[>..] = [];
+    if !env("TEMP", tmp_base) {
+        tmp_base.clear();
+        if !env("TMPDIR", tmp_base) {
+            tmp_base.clear();
+            tmp_base.append(".lit/cache");
+        }
+    }
+    var rnd: u8[8] = [0; 8];
+    guard core::csprng_fill(rnd[..]) else { return false; }
+    guard out_dir.try_append(tmp_base[..]) else { return false; }
+    if out_dir.len > 0 && out_dir[out_dir.len - 1] != '/' && out_dir[out_dir.len - 1] != '\\' {
+        guard out_dir.try_push('/') else { return false; }
+    }
+    guard out_dir.try_append("vl_pkarr_") else { return false; }
+    for i in 8 { core::format_u8_hex(rnd[i], out_dir, false); }
+    return make_dir(out_dir[..]);
+}
+
+fn cleanup_lookup_temp_dir(dir: const u8[:]) {
+    var listing: u8[>..]   = [];
+    var path:    u8[..384] = [];
+    if list_dir(dir, listing) {
+        var tok = core::make_byte_tokenizer(listing[..], '\n');
+        while true {
+            let line, ok = core::token_next(tok);
+            if !ok { break; }
+            let clean, _ = core::strip_suffix(line, "\r");
+            if clean.len == 0 { continue; }
+            path.clear();
+            if path.try_append(dir) && path.try_push('/') && path.try_append(clean) {
+                let _ = delete_file(path[..]);
+            }
+        }
+    }
+    let _ = delete_dir(dir);
+}
+
+fn send_pkarr_route_over_loopback(
+    method:  const u8[:],
+    z32:     const u8[:],
+    body:    const u8[:],
+    store:   il::PkarrStore&,
+    metrics: il::PkarrHttpMetrics&,
+    out_raw: u8[..4096]&,
+) {
+    out_raw.clear();
+    let lfd = net::tcp_listen("127.0.0.1", 0, 4);
+    assert(lfd > 0);
+    let port = net::tcp_getsockname_port(lfd);
+    let cfd = net::tcp_connect("127.0.0.1", port, 2000);
+    assert(cfd > 0);
+    let sfd = net::tcp_accept(lfd, 2000);
+    assert(sfd > 0);
+
+    let tr = net::Transport.Tcp { fd: sfd };
+    il::handle_pkarr_route(tr, method, z32, body, store, metrics);
+    net::tcp_close(sfd);
+
+    var chunk: u8[1024] = [0; 1024];
+    for _ in 16 {
+        let n = net::tcp_recv_slice(cfd, chunk[..], 500);
+        if n <= 0 { break; }
+        let _ = out_raw.try_append(chunk[..n]);
+    }
+    net::tcp_close(cfd);
+    net::tcp_close(lfd);
+}
+
+fn test_memory_attrs_and_pkarr_store_branches() {
+    // 1. MemoryLookup provenance, add/merge/remove/resolve, and capacity branches
+    let _, bad_p0 = il::memory_lookup_with_provenance("");
+    assert(!bad_p0);
+    var long_p: u8[65] = ['x'; 65];
+    let _, bad_p65 = il::memory_lookup_with_provenance(long_p[..]);
+    assert(!bad_p65);
+    var mem, ok_m = il::memory_lookup_with_provenance("lit-mem");
+    assert(ok_m && mem.provenance[..] == "lit-mem");
+
+    let s1: u8[32] = [0x71; 32];
+    let s2: u8[32] = [0x72; 32];
+    let sk1, _ = ib::secret_key_from_bytes(s1[..]);
+    let sk2, _ = ib::secret_key_from_bytes(s2[..]);
+    let id1 = ib::secret_key_public(sk1);
+    let id2 = ib::secret_key_public(sk2);
+
+    var info1 = il::EndpointInfo { endpoint_id: id1, .. };
+    let ip1, _ = core::parse_ip_addr("192.0.2.10");
+    assert(il::endpoint_info_add_ip(info1, ip1, 4433));
+    assert(il::endpoint_info_add_relay(info1, "https://r1.example/"));
+    assert(il::memory_lookup_set_info(mem, info1));
+
+    var info1_b = il::EndpointInfo { endpoint_id: id1, .. };
+    let ip1b, _ = core::parse_ip_addr("192.0.2.11");
+    assert(il::endpoint_info_add_ip(info1_b, ip1b, 4434));
+    assert(il::endpoint_info_add_relay(info1_b, "https://r2.example/"));
+    assert(il::endpoint_info_set_user_data(info1_b, "merged-ud"));
+    assert(il::memory_lookup_add_info(mem, info1_b));
+
+    let got_info1, ok_g1 = il::memory_lookup_get_info(mem, id1);
+    assert(ok_g1 && got_info1.addrs.len == 2 && got_info1.relay_urls.len == 2);
+    assert(got_info1.has_user_data && got_info1.user_data.bytes[..] == "merged-ud");
+
+    // Merging a 5th distinct relay URL fails cleanly while keeping entry intact.
+    var over_r = il::EndpointInfo { endpoint_id: id1, .. };
+    assert(il::endpoint_info_add_relay(over_r, "https://r3.example/"));
+    assert(il::endpoint_info_add_relay(over_r, "https://r4.example/"));
+    assert(il::endpoint_info_add_relay(over_r, "https://r5.example/"));
+    assert(!il::memory_lookup_add_info(mem, over_r));
+
+    var addr2 = ib::EndpointAddr { id: id2, .. };
+    assert(ib::endpoint_addr_add_ip(addr2, ip1b, 5500));
+    let from_a = [addr2];
+    let mem_from, ok_fa = il::memory_lookup_from_addrs(from_a[..]);
+    assert(ok_fa && mem_from.entries.len == 1);
+    assert(il::memory_lookup_add_addr(mem, addr2));
+    let res2, ok_r2 = il::memory_lookup_resolve_entry(mem, id2);
+    assert(ok_r2 && res2.info.addrs.len == 1);
+    let _, ok_rem1 = il::memory_lookup_remove_info(mem, id1);
+    assert(ok_rem1 && mem.entries.len == 1);
+    let _, ok_miss = il::memory_lookup_remove_info(mem, id1);
+    assert(!ok_miss);
+    let _, ok_get_miss = il::memory_lookup_get_addr(mem, id1);
+    assert(!ok_get_miss);
+
+    // 2. Attrs error paths (`parse_ip_port`, `parse_iroh_txt_entry`, `decode_txt_rdata`, `encode_iroh_dns_name`)
+    let _, bad_ip1 = il::parse_ip_port("[::1");
+    let _, bad_ip2 = il::parse_ip_port("[]:4433");
+    let _, bad_ip3 = il::parse_ip_port("127.0.0.1:0");
+    let _, bad_ip4 = il::parse_ip_port("127.0.0.1:70000");
+    let _, bad_ip5 = il::parse_ip_port("127.0.0.1");
+    assert(!bad_ip1 && !bad_ip2 && !bad_ip3 && !bad_ip4 && !bad_ip5);
+
+    var e_tmp = il::EndpointInfo { endpoint_id: id1, .. };
+    assert(!il::parse_iroh_txt_entry(e_tmp, "noequals"));
+    assert(!il::parse_iroh_txt_entry(e_tmp, "unknown=val"));
+    assert(il::parse_iroh_txt_entry(e_tmp, "addr=bad"));
+    assert(il::parse_iroh_txt_entry(e_tmp, "relay=ftp://bad"));
+
+    let multi_chunk: u8[8] = [3, 'a', 'b', 'c', 3, '=', '1', '2'];
+    var c_idx: i64       = 0;
+    var c_out: u8[..256] = [];
+    assert(il::decode_txt_rdata(multi_chunk[..], c_idx, 8, c_out) && c_out[..] == "abc=12");
+    assert(c_idx == 8);
+
+    let trunc_chunk: u8[3] = [5, 'a', 'b'];
+    c_idx = 0;
+    assert(!il::decode_txt_rdata(trunc_chunk[..], c_idx, 3, c_out) && c_idx == 0);
+
+    var dn_buf: u8[..300] = [];
+    assert(!il::encode_iroh_dns_name("", dn_buf));
+    assert(!il::encode_iroh_dns_name("a..b", dn_buf));
+    assert(il::encode_iroh_dns_name("iroh.test.", dn_buf));
+
+    // 3. HTTP request-line / Content-Length guards + PkarrStore & route errors
+    var h_m: u8[..16]   = [];
+    var h_p: u8[..256]  = [];
+    var h_q: u8[..2048] = [];
+    assert(il::parse_http_req_line("GET /pkarr/abc?x=1 HTTP/1.1\r\n", h_m, h_p, h_q));
+    assert(h_m[..] == "GET" && h_p[..] == "/pkarr/abc" && h_q[..] == "x=1");
+    assert(!il::parse_http_req_line("GET /p HTTP/2.0\r\n", h_m, h_p, h_q));
+    assert(!il::parse_http_req_line("badline\r\n", h_m, h_p, h_q));
+
+    let _, te_ok = il::parse_content_length_hdr(
+        "PUT /p HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", 1024,
+    );
+    let _, dup_ok = il::parse_content_length_hdr(
+        "PUT /p HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", 1024,
+    );
+    let _, big_ok = il::parse_content_length_hdr("PUT /p HTTP/1.1\r\nContent-Length: 5000\r\n\r\n", 1024);
+    assert(!te_ok && !dup_ok && !big_ok);
+
+    var tmp_dir: u8[..256] = [];
+    assert(make_lookup_temp_dir(tmp_dir));
+    var store = il::PkarrStore { .. };
+    var loaded: i64 = 0;
+    assert(il::init_pkarr_store(tmp_dir[..], store, loaded, il::PkarrStoreFormat.RelayPayload, 1));
+    assert(loaded == 0);
+
+    var bad_file_p: u8[..384] = [];
+    assert(bad_file_p.try_append(tmp_dir[..]) && bad_file_p.try_append("/ignore.txt"));
+    assert(write_file(bad_file_p[..], "ignored"));
+
+    var z1: u8[..64] = [];
+    assert(ib::format_z32(id1, z1));
+    var z2: u8[..64] = [];
+    assert(ib::format_z32(id2, z2));
+    var spkt1 = il::PkarrSignedPacket { .. };
+    var spkt2 = il::PkarrSignedPacket { .. };
+    assert(il::pkarr_sign_endpoint_info(sk1, info1, 30, 1712345600000001, spkt1));
+
+    var pay1: u8[..1072] = [];
+    assert(il::pkarr_packet_to_relay_payload(spkt1, pay1));
+    var metrics = il::PkarrHttpMetrics { .. };
+    var resp_buf: u8[..4096] = [];
+
+    send_pkarr_route_over_loopback("PUT", "not-a-z32", "", store, metrics, resp_buf);
+    assert(core::contains(resp_buf[..], "400 Bad Request"));
+    send_pkarr_route_over_loopback("POST", z1[..], "", store, metrics, resp_buf);
+    assert(core::contains(resp_buf[..], "405 Method Not Allowed"));
+    send_pkarr_route_over_loopback("GET", z1[..], "", store, metrics, resp_buf);
+    assert(core::contains(resp_buf[..], "404 Not Found"));
+    send_pkarr_route_over_loopback("PUT", z1[..], "short", store, metrics, resp_buf);
+    assert(core::contains(resp_buf[..], "400 Bad Request"));
+    send_pkarr_route_over_loopback("PUT", z1[..], pay1[..], store, metrics, resp_buf);
+    assert(core::contains(resp_buf[..], "204 No Content"));
+    send_pkarr_route_over_loopback("GET", z1[..], "", store, metrics, resp_buf);
+    assert(core::contains(resp_buf[..], "200 OK"));
+
+    // Capacity cap `max_records=1` rejects second distinct ID with 503.
+    var info2 = il::EndpointInfo { endpoint_id: id2, .. };
+    assert(il::endpoint_info_add_ip(info2, ip1, 4433));
+    assert(il::pkarr_sign_endpoint_info(sk2, info2, 30, 1712345600000003, spkt2));
+    var pay2: u8[..1072] = [];
+    assert(il::pkarr_packet_to_relay_payload(spkt2, pay2));
+    send_pkarr_route_over_loopback("PUT", z1[..], pay2[..], store, metrics, resp_buf);
+    assert(core::contains(resp_buf[..], "400 Bad Request"));
+    send_pkarr_route_over_loopback("PUT", z2[..], pay2[..], store, metrics, resp_buf);
+    assert(core::contains(resp_buf[..], "503 Service Unavailable"));
+
+    // Re-init reloads persisted <z32>.pkarr while ignoring ignore.txt.
+    var reloaded = il::PkarrStore { .. };
+    var reloaded_n: i64 = 0;
+    assert(il::init_pkarr_store(
+        tmp_dir[..], reloaded, reloaded_n, il::PkarrStoreFormat.RelayPayload, 2,
+    ));
+    assert(reloaded_n == 1 && reloaded.entries.len == 1);
+    cleanup_lookup_temp_dir(tmp_dir[..]);
+
+    // 4. UDP DNS negative guard on empty/invalid server
+    var bad_dns = il::DnsLookupConfig { .. };
+    var tmp_out = il::EndpointInfo { .. };
+    assert(!il::lookup_endpoint_by_id_udp(bad_dns, id1, "iroh.test.", tmp_out));
+}
+
 fn main() {
     test_attrs_and_endpoint_info_roundtrip();
     test_pkarr_signed_packet_and_bep44();
     test_live_udp_doh_and_pkarr_relay();
+    test_memory_attrs_and_pkarr_store_branches();
     print("IROH_LOOKUP_OK\n");
 }

@@ -231,25 +231,22 @@ fn apply_dnsd_mode_arg(arg: const u8[:], is_first: bool, cfg: DnsdConfig&) -> i6
 // Parses `iroh_dnsd` CLI arguments into `cfg`.
 //
 // Example:
-//   parse_dnsd_args(["iroh_dnsd", "--http-bind", "127.0.0.1:0"], cfg) -> true
-fn parse_dnsd_args<S>(argv: const S[:], cfg: DnsdConfig&) -> bool {
-    let argc = argv.len;
-    var i: i64 = 1;
+//   parse_dnsd_args(cfg) -> true
+fn parse_dnsd_args(cfg: DnsdConfig&) -> bool {
+    let argc = arg_count();
+    var flag: u8[>..] = [];
+    var val:  u8[>..] = [];
+    var i:    i64     = 1;
     while i < argc {
-        let arg = argv[i];
-        let mode_rc = apply_dnsd_mode_arg(arg, i == 1, cfg);
-        if mode_rc == 2 {
-            return true;
-        }
-        if mode_rc == 1 {
-            i += 1;
-            continue;
-        }
-        guard i + 1 < argc else {
-            return set_dnsd_err(cfg, "missing option value");
-        }
-        let val = argv[i + 1];
-        if apply_dnsd_kv_opt(arg, val, cfg) || apply_dnsd_num_opt(arg, val, cfg) {
+        flag.clear();
+        arg(i, flag);
+        let mode_rc = apply_dnsd_mode_arg(flag[..], i == 1, cfg);
+        if mode_rc == 2 { return true; }
+        if mode_rc == 1 { i += 1; continue; }
+        guard i + 1 < argc else { return set_dnsd_err(cfg, "missing option value"); }
+        val.clear();
+        arg(i + 1, val);
+        if apply_dnsd_kv_opt(flag[..], val[..], cfg) || apply_dnsd_num_opt(flag[..], val[..], cfg) {
             i += 2;
             continue;
         }
@@ -281,6 +278,48 @@ struct DnsQueryMeta {
 
 // DNS query metadata parsed from a single-question RFC 1035 packet.
 
+// Extracts the zone-relative prefix and zone status from `cq` under `origin`.
+//
+// Example:
+//   extract_zone_prefix("_iroh.abc.dns.iroh.local", "dns.iroh.local") -> ("_iroh.abc", EndpointTxt)
+fn extract_zone_prefix(cq: const u8[:], origin: const u8[:]) -> const u8[:], QnameMatchKind {
+    if cq.len == 0 { return "", QnameMatchKind.OutOfZone; }
+    if core::eq_ascii_fold(cq, origin) { return "", QnameMatchKind.ZoneApex; }
+    guard origin.len >= 0 && origin.len < cq.len else { return "", QnameMatchKind.OutOfZone; }
+    let split_at = cq.len - origin.len;
+    guard split_at >= 2 && split_at <= cq.len else { return "", QnameMatchKind.OutOfZone; }
+    let dot_pref = cq[..split_at];
+    if dot_pref[dot_pref.len - 1] != '.' || !core::eq_ascii_fold(cq[split_at..], origin) {
+        return "", QnameMatchKind.OutOfZone;
+    }
+    return dot_pref[..dot_pref.len - 1], QnameMatchKind.EndpointTxt;
+}
+
+// Extracts the single endpoint label from `_iroh.<label>` or `<label>`.
+//
+// Example:
+//   extract_endpoint_label("_iroh.abc") -> ("abc", true)
+fn extract_endpoint_label(prefix: const u8[:]) -> const u8[:], bool {
+    let first, second, has_dot = core::split_once_byte(prefix, '.');
+    if !has_dot { return prefix, true; }
+    guard core::eq_ascii_fold(first, il::IROH_TXT_NAME) else { return "", false; }
+    return second, !core::contains_byte(second, '.');
+}
+
+// Parses a case-folded z-base-32 `EndpointId` label.
+//
+// Example:
+//   parse_z32_folded("<52-z32>", id) -> true
+fn parse_z32_folded(cand: const u8[:], out_id: ib::EndpointId&) -> bool {
+    guard cand.len == ib::ENDPOINT_ID_Z32_LEN else { return false; }
+    var z32_lo: u8[..64] = [];
+    for b in cand { let _ = z32_lo.try_push(core::to_lower_ascii_byte(b)); }
+    let parsed_id, ok_id = ib::parse_z32(z32_lo[..]);
+    guard ok_id else { return false; }
+    out_id = parsed_id;
+    return true;
+}
+
 // Extracts an `EndpointId` from `_iroh.<z32>.<origin>` or `<z32>.<origin>` DNS query names.
 //
 // Example:
@@ -290,51 +329,12 @@ fn extract_z32_from_qname(
     origin: const u8[:],
     out_id: ib::EndpointId&,
 ) -> QnameMatchKind {
-    var q_end = qname.len;
-    while q_end > 0 && qname[q_end - 1] == '.' {
-        q_end -= 1;
-    }
-    let cq = qname[..q_end];
-    if cq.len == 0 {
-        return QnameMatchKind.OutOfZone;
-    }
-    if core::eq_ascii_fold(cq, origin) {
-        return QnameMatchKind.ZoneApex;
-    }
-    guard cq.len > origin.len + 1 && origin.len >= 0 else {
-        return QnameMatchKind.OutOfZone;
-    }
-    let split_at = cq.len - origin.len - 1;
-    guard split_at > 0 && split_at < cq.len else {
-        return QnameMatchKind.OutOfZone;
-    }
-    if cq[split_at] != '.' || !core::eq_ascii_fold(cq[split_at + 1..], origin) {
-        return QnameMatchKind.OutOfZone;
-    }
-    let prefix = cq[..split_at];
-    let first, second, has_dot = core::split_once_byte(prefix, '.');
-    var cand = prefix;
-    if has_dot {
-        guard core::eq_ascii_fold(first, il::IROH_TXT_NAME) else {
-            return QnameMatchKind.OutOfZone;
-        }
-        guard !core::contains_byte(second, '.') else {
-            return QnameMatchKind.OutOfZone;
-        }
-        cand = second;
-    }
-    guard cand.len == ib::ENDPOINT_ID_Z32_LEN else {
-        return QnameMatchKind.InvalidEndpoint;
-    }
-    var z32_lo: u8[..64] = [];
-    for b in cand {
-        let _ = z32_lo.try_push(core::to_lower_ascii_byte(b));
-    }
-    let parsed_id, ok_id = ib::parse_z32(z32_lo[..]);
-    guard ok_id else {
-        return QnameMatchKind.InvalidEndpoint;
-    }
-    out_id = parsed_id;
+    let cq = il::strip_trailing_dot_slice(qname);
+    let prefix, zone_kind = extract_zone_prefix(cq, origin);
+    if zone_kind != QnameMatchKind.EndpointTxt { return zone_kind; }
+    let cand, ok_label = extract_endpoint_label(prefix);
+    guard ok_label else { return QnameMatchKind.OutOfZone; }
+    guard parse_z32_folded(cand, out_id) else { return QnameMatchKind.InvalidEndpoint; }
     return QnameMatchKind.EndpointTxt;
 }
 
@@ -529,7 +529,7 @@ fn try_append_http_chunk(
     }
     if hdr_end < 0 {
         let pos = core::fast_find_crlfcrlf(raw[..]);
-        if pos >= 0 && pos + 4 <= raw.len {
+        if pos >= 0 && pos <= raw.len - 4 {
             let end = pos + 4;
             hdr_end = end;
             var ok_cl = false;
@@ -574,10 +574,10 @@ fn read_bounded_http_request(
             return false;
         }
         if hdr_end >= 0 && body_len >= 0 && hdr_end <= raw.len && raw.len - hdr_end >= body_len {
-            let body_end = hdr_end + body_len;
-            guard body_end >= hdr_end && body_end <= raw.len else { return false; }
-            return out_head.try_set(raw[..hdr_end]) &&
-                out_body.try_set(raw[hdr_end..body_end]);
+            let head_s = raw[..hdr_end];
+            let tail = raw[hdr_end..];
+            guard body_len <= tail.len else { return false; }
+            return out_head.try_set(head_s) && out_body.try_set(tail[..body_len]);
         }
         guard clock_ns() < deadline_ns else {
             return false;
@@ -1068,9 +1068,8 @@ fn run_dnsd_doctor(cfg: const DnsdConfig&) -> bool {
 }
 
 fn main() {
-    let argv = args();
     var cfg = DnsdConfig { .. };
-    if !parse_dnsd_args(argv, cfg) {
+    if !parse_dnsd_args(cfg) {
         write_stderr(cfg.err_msg[..]);
         write_stderr("\n");
         exit(2);

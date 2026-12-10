@@ -92,24 +92,14 @@ fn apply_cli_bool_flag(arg: const u8[:], opts: CliOptions&) -> bool {
 }
 
 fn apply_cli_str_flag(flag: const u8[:], val: const u8[:], opts: CliOptions&) -> bool {
-    if flag == "--bind-ip" {
-        return val.len > 0 && opts.bind_ip.try_set(val);
-    }
+    if flag == "--bind-ip" { return val.len > 0 && opts.bind_ip.try_set(val); }
     if flag == "--store" {
         return val.len > 0 && iblob::validate_disk_root(val) && opts.store_dir.try_set(val);
     }
-    if flag == "--relay" {
-        return opts.relay_url.try_set(val);
-    }
-    if flag == "--pkarr" {
-        return opts.pkarr_url.try_set(val);
-    }
-    if flag == "--dns-udp" {
-        return opts.dns_udp.try_set(val);
-    }
-    if flag == "--doh" {
-        return opts.doh_url.try_set(val);
-    }
+    if flag == "--relay" { return opts.relay_url.try_set(val); }
+    if flag == "--pkarr" { return opts.pkarr_url.try_set(val); }
+    if flag == "--dns-udp" { return opts.dns_udp.try_set(val); }
+    if flag == "--doh" { return opts.doh_url.try_set(val); }
     return false;
 }
 
@@ -188,10 +178,17 @@ fn assign_cli_positional(arg: const u8[:], pos_idx: i64&, opts: CliOptions&) -> 
     return assign_xfer_positional(arg, idx, opts);
 }
 
-fn apply_cli_kv_flag<S>(argv: const S[:], i: i64&, opts: CliOptions&) -> bool {
-    guard i + 1 < argv.len else { return cli_fail(opts, "missing flag value"); }
-    let val = argv[i + 1];
-    guard apply_cli_str_flag(argv[i], val, opts) || apply_cli_num_flag(argv[i], val, opts) else {
+fn apply_cli_kv_flag(
+    argc: i64,
+    i:    i64&,
+    flag: const u8[:],
+    val:  u8[>..]&,
+    opts: CliOptions&,
+) -> bool {
+    guard i + 1 < argc else { return cli_fail(opts, "missing flag value"); }
+    val.clear();
+    arg(i + 1, val);
+    guard apply_cli_str_flag(flag, val[..], opts) || apply_cli_num_flag(flag, val[..], opts) else {
         return cli_fail(opts, "invalid option");
     }
     i += 2;
@@ -248,21 +245,25 @@ fn validate_cli_options(opts: CliOptions&) -> bool {
 // Parses `iroh_cli` arguments into `opts`.
 //
 // Example:
-//   parse_iroh_cli_args(["iroh_cli", "doctor", "--self-test"], opts) -> true
-fn parse_iroh_cli_args<S>(argv: const S[:], opts: CliOptions&) -> bool {
-    let argc = argv.len;
-    var i:       i64 = 1;
-    var pos_idx: i64 = 0;
+//   parse_iroh_cli_args(opts) -> true
+fn parse_iroh_cli_args(opts: CliOptions&) -> bool {
+    let argc = arg_count();
+    var flag:    u8[>..] = [];
+    var val:     u8[>..] = [];
+    var i:       i64     = 1;
+    var pos_idx: i64     = 0;
     while i < argc {
-        let arg = argv[i];
-        if arg == "--help" || arg == "-h" { opts.cmd = CliCmd.Help; return true; }
-        if arg == "--version" || arg == "-V" { opts.cmd = CliCmd.Version; return true; }
-        if apply_cli_bool_flag(arg, opts) { i += 1; continue; }
-        if core::starts_with(arg, "--") {
-            guard apply_cli_kv_flag(argv, i, opts) else { return false; }
+        flag.clear();
+        arg(i, flag);
+        let arg_s = flag[..];
+        if arg_s == "--help" || arg_s == "-h" { opts.cmd = CliCmd.Help; return true; }
+        if arg_s == "--version" || arg_s == "-V" { opts.cmd = CliCmd.Version; return true; }
+        if apply_cli_bool_flag(arg_s, opts) { i += 1; continue; }
+        if core::starts_with(arg_s, "--") {
+            guard apply_cli_kv_flag(argc, i, arg_s, val, opts) else { return false; }
             continue;
         }
-        guard assign_cli_positional(arg, pos_idx, opts) else { return false; }
+        guard assign_cli_positional(arg_s, pos_idx, opts) else { return false; }
         i += 1;
     }
     return validate_cli_options(opts);
@@ -880,9 +881,8 @@ fn execute_gc_cmd(opts: const CliOptions&) -> i64 {
 }
 
 fn main() {
-    let argv = args();
     var opts = CliOptions { .. };
-    if !parse_iroh_cli_args(argv, opts) {
+    if !parse_iroh_cli_args(opts) {
         write_stderr("iroh_cli: ");
         write_stderr(opts.err_msg[..]);
         write_stderr("\n");

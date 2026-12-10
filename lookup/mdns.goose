@@ -312,10 +312,8 @@ fn build_mdns_announce_packet<B>(ann: const MdnsAnnouncement&, out: B&) -> bool 
         return false;
     }
     guard append_mdns_txt_rr(b, inst_name[..], ann) else { return false; }
-    for i in ann.addrs.len {
-        guard append_mdns_addr_rr(b, host_name[..], ann.addrs[i], ann.ttl_sec) else {
-            return false;
-        }
+    for &ip in ann.addrs {
+        guard append_mdns_addr_rr(b, host_name[..], ip, ann.ttl_sec) else { return false; }
     }
     guard b.buf.len <= MDNS_MAX_WIRE_BYTES else { return false; }
     return out.try_append(b.buf[..]);
@@ -457,6 +455,28 @@ fn parse_mdns_txt_entry(
     return apply_mdns_ai_txt_kv(key, val, state, ann);
 }
 
+// Advances `pos` across one length-prefixed TXT string chunk inside `sub`.
+//
+// Example:
+//   step_mdns_txt_chunk(txt_bytes, pos, state, ann) -> true
+fn step_mdns_txt_chunk(
+    sub:   const u8[:],
+    pos:   i64&,
+    state: MdnsParseState&,
+    ann:   MdnsAnnouncement&,
+) -> bool {
+    let p = pos;
+    guard p >= 0 && p < sub.len else { return false; }
+    let tail = sub[p..];
+    let clen = tail[0] as i64;
+    let rest = tail[1..];
+    guard clen <= rest.len else { return false; }
+    let chunk = rest[..clen];
+    pos = p + 1 + clen;
+    if clen == 0 { return true; }
+    return parse_mdns_txt_entry(chunk, state, ann);
+}
+
 // Decodes DNS-SD TXT character strings up to `rdata_end`, updating `idx`.
 //
 // Example:
@@ -468,19 +488,17 @@ fn decode_mdns_txt_rdata(
     state:     MdnsParseState&,
     ann:       MdnsAnnouncement&,
 ) -> bool {
-    let saved_idx = idx;
+    let s_idx = idx;
     var committed = false;
-    defer if !committed { idx = saved_idx; };
-    guard idx >= 0 && rdata_end >= idx && rdata_end <= raw.len else { return false; }
-    while idx < rdata_end {
-        let clen = raw[idx] as i64;
-        idx += 1;
-        guard idx + clen <= rdata_end else { return false; }
-        if clen > 0 {
-            guard parse_mdns_txt_entry(raw[idx..idx + clen], state, ann) else { return false; }
-        }
-        idx += clen;
+    defer if !committed { idx = s_idx; };
+    guard s_idx >= 0 && rdata_end >= s_idx && rdata_end <= raw.len else { return false; }
+    let sub = raw[s_idx..rdata_end];
+    var pos: i64 = 0;
+    for _ in sub.len {
+        if pos >= sub.len { break; }
+        guard step_mdns_txt_chunk(sub, pos, state, ann) else { return false; }
     }
+    idx = rdata_end;
     committed = true;
     return true;
 }
@@ -492,14 +510,13 @@ fn decode_mdns_txt_rdata(
 fn step_mdns_question(raw: const u8[:], idx: i64&, out: MdnsParsedPacket&) -> bool {
     var qname: u8[..256] = [];
     guard dns::decode_name(raw, idx, qname) else { return false; }
-    guard idx + 4 <= raw.len else { return false; }
-    var cur = core::cursor_from(raw[idx..idx + 4]);
-    let qtype, ok_qt = core::read_u16(cur);
-    let qclass_raw, ok_qc = core::read_u16(cur);
-    guard ok_qt && ok_qc else { return false; }
+    let q_off = idx;
+    guard q_off >= 0 && raw.len >= 4 && q_off <= raw.len - 4 else { return false; }
+    let qtype = core::read_be_u16(raw, q_off);
+    let qclass_raw = core::read_be_u16(raw, q_off + 2);
     let base_cls = qclass_raw & 0x7FFF;
     guard base_cls == MDNS_CLASS_IN || base_cls == MDNS_QTYPE_ANY else { return false; }
-    idx += 4;
+    idx = q_off + 4;
     if is_mdns_service_name(qname[..]) && (qtype == MDNS_QTYPE_PTR || qtype == MDNS_QTYPE_ANY) {
         out.has_iroh_ptr_query = true;
         if (qclass_raw & MDNS_CLASS_QU_BIT) != 0 { out.unicast_reply_requested = true; }
@@ -542,13 +559,10 @@ fn step_mdns_srv_rr(
     state:     MdnsParseState&,
     ann:       MdnsAnnouncement&,
 ) -> bool {
-    guard rdata_end - idx >= 6 else { return false; }
-    var cur = core::cursor_from(raw[idx..idx + 6]);
-    let _, ok_pr = core::read_u16(cur);
-    let _, ok_wt = core::read_u16(cur);
-    let port, ok_pt = core::read_u16(cur);
-    guard ok_pr && ok_wt && ok_pt else { return false; }
-    idx += 6;
+    let s_off = idx;
+    guard s_off >= 0 && rdata_end <= raw.len && rdata_end - s_off >= 6 else { return false; }
+    let port = core::read_be_u16(raw, s_off + 4);
+    idx = s_off + 6;
     var host: u8[..256] = [];
     guard dns::decode_name(raw, idx, host) && idx == rdata_end else { return false; }
     let owner_id, ok_own = parse_mdns_instance_name(rr_owner);
@@ -560,6 +574,15 @@ fn step_mdns_srv_rr(
     state.has_port = port != 0;
     bind_mdns_ttl(state, ann, ttl);
     return state.target_host.try_set(strip_trailing_dot_slice(host[..]));
+}
+
+fn append_mdns_ip_addr(addr_bytes: const u8[:], is_v4: bool, ann: MdnsAnnouncement&) {
+    let want_len: i64 = if is_v4 { 4 } else { 16 };
+    guard addr_bytes.len == want_len else { return; }
+    let fam = if is_v4 { core::IpFamily.V4 } else { core::IpFamily.V6 };
+    var ip = core::IpAddr { family: fam, .. };
+    for j in want_len { ip.bytes[j] = addr_bytes[j]; }
+    let _ = ann.addrs.try_push(ip);
 }
 
 // Parses an mDNS `A` (4B) or `AAAA` (16B) RDATA at `idx`.
@@ -575,16 +598,16 @@ fn step_mdns_addr_rr(
     state:     const MdnsParseState&,
     ann:       MdnsAnnouncement&,
 ) -> bool {
-    let want_len: i64 = if rtype == rfc::DNS_QTYPE_A { 4 } else { 16 };
-    guard rdata_end - idx == want_len else { return false; }
+    let is_v4 = rtype == rfc::DNS_QTYPE_A;
+    let want_len: i64 = if is_v4 { 4 } else { 16 };
+    let a_off = idx;
+    guard a_off >= 0 && a_off <= rdata_end && rdata_end <= raw.len &&
+        rdata_end - a_off == want_len else {
+        return false;
+    }
     let clean_owner = strip_trailing_dot_slice(rr_owner);
-    let host_ok = state.target_host.len == 0 ||
-        core::eq_ascii_fold(clean_owner, state.target_host[..]);
-    if host_ok {
-        let fam = if rtype == rfc::DNS_QTYPE_A { core::IpFamily.V4 } else { core::IpFamily.V6 };
-        var ip = core::IpAddr { family: fam, .. };
-        for j in want_len { ip.bytes[j] = raw[idx + j]; }
-        let _ = ann.addrs.try_push(ip);
+    if state.target_host.len == 0 || core::eq_ascii_fold(clean_owner, state.target_host[..]) {
+        append_mdns_ip_addr(raw[a_off..rdata_end], is_v4, ann);
     }
     idx = rdata_end;
     return true;
@@ -639,6 +662,31 @@ fn dispatch_mdns_rr_rdata(
     return true;
 }
 
+// Reads the 10-byte DNS RR fixed header (`type, class, ttl, rdlen`) at `idx` and bounds RDATA.
+//
+// Example:
+//   parse_mdns_rr_header(wire, idx, rtype, rcls_raw, ttl, rdata_end) -> true
+fn parse_mdns_rr_header(
+    raw:       const u8[:],
+    idx:       i64&,
+    rtype:     u16&,
+    rcls_raw:  u16&,
+    ttl:       u32&,
+    rdata_end: i64&,
+) -> bool {
+    let h_off = idx;
+    guard h_off >= 0 && h_off <= raw.len - 10 else { return false; }
+    rtype = core::read_be_u16(raw, h_off);
+    rcls_raw = core::read_be_u16(raw, h_off + 2);
+    ttl = core::read_be_u32(raw, h_off + 4);
+    let rdlen = core::read_be_u16(raw, h_off + 8) as i64;
+    let body_off = h_off + 10;
+    guard rdlen <= raw.len - body_off else { return false; }
+    idx = body_off;
+    rdata_end = body_off + rdlen;
+    return true;
+}
+
 // Parses one DNS RR starting at `idx`, advancing `idx` past RDATA.
 //
 // Example:
@@ -653,16 +701,11 @@ fn step_mdns_rr(
 ) -> bool {
     rr_owner.clear();
     guard dns::decode_name(raw, idx, rr_owner) else { return false; }
-    guard idx + 10 <= raw.len else { return false; }
-    var cur = core::cursor_from(raw[idx..idx + 10]);
-    let rtype, ok_t = core::read_u16(cur);
-    let rcls_raw, ok_c = core::read_u16(cur);
-    let ttl, ok_ttl = core::read_u32(cur);
-    let rdlen, ok_l = core::read_u16(cur);
-    guard ok_t && ok_c && ok_ttl && ok_l else { return false; }
-    idx += 10;
-    let rdata_end = idx + rdlen;
-    guard rdata_end <= raw.len else { return false; }
+    var rtype:     u16 = 0;
+    var rcls_raw:  u16 = 0;
+    var ttl:       u32 = 0;
+    var rdata_end: i64 = 0;
+    guard parse_mdns_rr_header(raw, idx, rtype, rcls_raw, ttl, rdata_end) else { return false; }
     let rclass = rcls_raw & 0x7FFF;
     if is_authority || rclass != MDNS_CLASS_IN {
         idx = rdata_end;
@@ -840,9 +883,7 @@ fn build_peer_record_from_ann(ann: const MdnsAnnouncement&, t_now: i64) -> MdnsP
     for i in ann.addrs.len {
         let _ = endpoint_info_add_ip(info, ann.addrs[i], ann.quic_port);
     }
-    if ann.relay_url.len > 0 {
-        let _ = endpoint_info_add_relay(info, ann.relay_url[..]);
-    }
+    if ann.relay_url.len > 0 { let _ = endpoint_info_add_relay(info, ann.relay_url[..]); }
     if ann.has_ai_attrs {
         var ud = UserData { .. };
         if encode_ai_service_user_data(ann.ai_attrs, ud) {
@@ -864,13 +905,38 @@ fn build_peer_record_from_ann(ann: const MdnsAnnouncement&, t_now: i64) -> MdnsP
 }
 
 fn find_oldest_mdns_peer_idx(disc: const MdnsDiscovery&) -> i64 {
-    var oldest: i64 = -1;
-    for i in disc.peers.len {
-        if oldest < 0 || disc.peers[i].last_seen_ns < disc.peers[oldest].last_seen_ns {
+    var oldest:  i64 = -1;
+    var best_ns: i64 = 0;
+    for &p, i in disc.peers {
+        if oldest < 0 || p.last_seen_ns < best_ns {
             oldest = i;
+            best_ns = p.last_seen_ns;
         }
     }
     return oldest;
+}
+
+fn emit_mdns_event(
+    out:  MdnsDiscoveryEvent[..16]&,
+    kind: MdnsEventKind,
+    id:   ib::EndpointId,
+    port: u16,
+) {
+    let _ = out.try_push(MdnsDiscoveryEvent { kind: kind, endpoint_id: id, quic_port: port });
+}
+
+fn expire_mdns_peer_at(
+    disc:       MdnsDiscovery&,
+    idx:        i64,
+    out_events: MdnsDiscoveryEvent[..16]&,
+) {
+    let last_idx = disc.peers.len - 1;
+    guard idx >= 0 && idx <= last_idx else { return; }
+    let exp_id = disc.peers[idx].endpoint_id;
+    let exp_port = disc.peers[idx].quic_port;
+    disc.peers[idx] = disc.peers[last_idx];
+    disc.peers.pop();
+    emit_mdns_event(out_events, MdnsEventKind.Expired, exp_id, exp_port);
 }
 
 // Removes expired mDNS peer records from `disc.peers`, appending `Expired` events.
@@ -882,17 +948,8 @@ fn mdns_discovery_prune_expired(
     let t_now = resolve_mdns_now_ns(now_ns);
     var i: i64 = disc.peers.len - 1;
     while i >= 0 {
-        if disc.peers[i].expires_at_ns <= t_now {
-            let exp_id = disc.peers[i].endpoint_id;
-            let exp_port = disc.peers[i].quic_port;
-            let last_idx = disc.peers.len - 1;
-            if i != last_idx { disc.peers[i] = disc.peers[last_idx]; }
-            disc.peers.pop();
-            let _ = out_events.try_push(MdnsDiscoveryEvent {
-                kind:        MdnsEventKind.Expired,
-                endpoint_id: exp_id,
-                quic_port:   exp_port,
-            });
+        if i < disc.peers.len && disc.peers[i].expires_at_ns <= t_now {
+            expire_mdns_peer_at(disc, i, out_events);
         }
         i -= 1;
     }
@@ -906,25 +963,13 @@ fn upsert_mdns_peer(
 ) {
     let idx = find_mdns_peer_idx(disc, ann.endpoint_id);
     if ann.ttl_sec == 0 {
-        guard idx >= 0 else { return; }
-        let last_idx = disc.peers.len - 1;
-        if idx != last_idx { disc.peers[idx] = disc.peers[last_idx]; }
-        disc.peers.pop();
-        let _ = out_events.try_push(MdnsDiscoveryEvent {
-            kind:        MdnsEventKind.Expired,
-            endpoint_id: ann.endpoint_id,
-            quic_port:   ann.quic_port,
-        });
+        expire_mdns_peer_at(disc, idx, out_events);
         return;
     }
     let rec = build_peer_record_from_ann(ann, t_now);
-    if idx >= 0 {
+    if idx >= 0 && idx < disc.peers.len {
         disc.peers[idx] = rec;
-        let _ = out_events.try_push(MdnsDiscoveryEvent {
-            kind:        MdnsEventKind.Updated,
-            endpoint_id: ann.endpoint_id,
-            quic_port:   ann.quic_port,
-        });
+        emit_mdns_event(out_events, MdnsEventKind.Updated, ann.endpoint_id, ann.quic_port);
         return;
     }
     if disc.peers.len >= MDNS_MAX_CACHED_PEERS {
@@ -932,15 +977,11 @@ fn upsert_mdns_peer(
     }
     if disc.peers.len >= MDNS_MAX_CACHED_PEERS {
         let victim = find_oldest_mdns_peer_idx(disc);
-        if victim >= 0 { disc.peers[victim] = rec; }
+        if victim >= 0 && victim < disc.peers.len { disc.peers[victim] = rec; }
     } else {
         let _ = disc.peers.try_push(rec);
     }
-    let _ = out_events.try_push(MdnsDiscoveryEvent {
-        kind:        MdnsEventKind.Discovered,
-        endpoint_id: ann.endpoint_id,
-        quic_port:   ann.quic_port,
-    });
+    emit_mdns_event(out_events, MdnsEventKind.Discovered, ann.endpoint_id, ann.quic_port);
 }
 
 fn handle_mdns_datagram(
@@ -973,6 +1014,22 @@ fn handle_mdns_datagram(
     }
 }
 
+fn poll_one_mdns_datagram(
+    disc:       MdnsDiscovery&,
+    rx_buf:     u8[1500]&,
+    peer_ip:    u8[128]&,
+    t_now:      i64,
+    out_events: MdnsDiscoveryEvent[..16]&,
+) -> i64 {
+    var ip_len:    i32 = 0;
+    var peer_port: u16 = 0;
+    let nr = net::udp_recvfrom_dual(disc.sock_fd, rx_buf[..], peer_ip[..], ip_len, peer_port);
+    if nr == -2 { return 0; }
+    guard nr >= 0 && nr <= rx_buf.len && ip_len >= 0 && ip_len <= peer_ip.len else { return -1; }
+    handle_mdns_datagram(disc, rx_buf[..nr], peer_ip[..ip_len], peer_port, t_now, out_events);
+    return 1;
+}
+
 // Non-blockingly drains incoming mDNS UDP packets, auto-replies to probes, and updates peer cache.
 // Returns emitted event count or `-1` on socket transport error.
 fn mdns_discovery_poll(
@@ -983,26 +1040,22 @@ fn mdns_discovery_poll(
     out_events.clear();
     guard disc.open else { return -1; }
     let t_now = resolve_mdns_now_ns(now_ns);
-    var rx_buf:    u8[1500] = [0; 1500];
-    var peer_ip:   u8[128]  = [0; 128];
-    var ip_len:    i32      = 0;
-    var peer_port: u16      = 0;
+    var rx_buf:  u8[1500] = [0; 1500];
+    var peer_ip: u8[128]  = [0; 128];
     for _ in MDNS_MAX_POLL_BATCH {
-        ip_len = 0;
-        peer_port = 0;
-        let nr = net::udp_recvfrom_dual(
-            disc.sock_fd,
-            rx_buf[..],
-            peer_ip[..],
-            ip_len,
-            peer_port,
-        );
-        if nr == -2 { break; }
-        guard nr >= 0 && ip_len >= 0 && ip_len <= 128 else { return -1; }
-        handle_mdns_datagram(disc, rx_buf[..nr], peer_ip[..ip_len], peer_port, t_now, out_events);
+        let step = poll_one_mdns_datagram(disc, rx_buf, peer_ip, t_now, out_events);
+        if step < 0 { return -1; }
+        if step == 0 { break; }
     }
     mdns_discovery_prune_expired(disc, t_now, out_events);
     return out_events.len as i32;
+}
+
+fn find_mdns_peer_record(disc: const MdnsDiscovery&, id: const ib::EndpointId&) -> MdnsPeerRecord, bool {
+    for &p in disc.peers {
+        if core::ct_eq_bytes(p.endpoint_id.bytes[..], id.bytes[..]) { return p, true; }
+    }
+    return MdnsPeerRecord { .. }, false;
 }
 
 // Looks up a non-expired peer record in `disc.peers` by `EndpointId`.
@@ -1012,11 +1065,9 @@ fn mdns_discovery_lookup(
     out:    MdnsPeerRecord&,
     now_ns: i64 = 0,
 ) -> bool {
-    let idx = find_mdns_peer_idx(disc, id);
-    guard idx >= 0 else { return false; }
-    let t_now = resolve_mdns_now_ns(now_ns);
-    guard disc.peers[idx].expires_at_ns > t_now else { return false; }
-    out = disc.peers[idx];
+    let rec, ok = find_mdns_peer_record(disc, id);
+    guard ok && rec.expires_at_ns > resolve_mdns_now_ns(now_ns) else { return false; }
+    out = rec;
     return true;
 }
 
@@ -1059,25 +1110,33 @@ fn pkarr_auto_publisher_clear_secrets(pub_st: PkarrAutoPublisher&) {
     ib::zeroize_secret_key(pub_st.cfg.secret_key);
 }
 
-fn pkarr_endpoint_info_equals(a: const EndpointInfo&, b: const EndpointInfo&) -> bool {
-    guard core::ct_eq_bytes(a.endpoint_id.bytes[..], b.endpoint_id.bytes[..]) else {
-        return false;
-    }
-    guard a.relay_urls.len == b.relay_urls.len && a.addrs.len == b.addrs.len else {
-        return false;
-    }
-    guard a.has_user_data == b.has_user_data else { return false; }
-    if a.has_user_data && a.user_data.bytes[..] != b.user_data.bytes[..] { return false; }
-    for i in a.relay_urls.len {
-        if a.relay_urls[i].raw[..] != b.relay_urls[i].raw[..] { return false; }
-    }
-    for i in a.addrs.len {
-        if a.addrs[i].port != b.addrs[i].port ||
-            !core::ip_addr_equals(a.addrs[i].ip, b.addrs[i].ip) {
-            return false;
-        }
+fn pkarr_relay_urls_equal(a: const EndpointInfo&, b: const EndpointInfo&) -> bool {
+    guard a.relay_urls.len == b.relay_urls.len else { return false; }
+    for &ra, i in a.relay_urls {
+        if i >= b.relay_urls.len { return false; }
+        let rb .= b.relay_urls[i];
+        if !core::ct_eq_bytes(ra.raw[..], rb.raw[..]) { return false; }
     }
     return true;
+}
+
+fn pkarr_addrs_equal(a: const EndpointInfo&, b: const EndpointInfo&) -> bool {
+    guard a.addrs.len == b.addrs.len else { return false; }
+    for &aa, i in a.addrs {
+        if i >= b.addrs.len { return false; }
+        let ab .= b.addrs[i];
+        if aa.port != ab.port || !core::ip_addr_equals(aa.ip, ab.ip) { return false; }
+    }
+    return true;
+}
+
+fn pkarr_endpoint_info_equals(a: const EndpointInfo&, b: const EndpointInfo&) -> bool {
+    guard core::ct_eq_bytes(a.endpoint_id.bytes[..], b.endpoint_id.bytes[..]) else { return false; }
+    guard a.has_user_data == b.has_user_data else { return false; }
+    if a.has_user_data && !core::ct_eq_bytes(a.user_data.bytes[..], b.user_data.bytes[..]) {
+        return false;
+    }
+    return pkarr_relay_urls_equal(a, b) && pkarr_addrs_equal(a, b);
 }
 
 // Updates published `EndpointInfo`, marking `pub_st.dirty` and resetting backoff if changed.

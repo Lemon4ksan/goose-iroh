@@ -476,6 +476,109 @@ fn test_live_portmappers_and_hairpin() {
     assert(thread_wait(th_hp));
 }
 
+fn test_codec_and_report_error_branches() {
+    // 204 URL builder & challenge verifier failure branches
+    let empty_url = ib::RelayUrl { .. };
+    let _, ok_empty_url = inr::build_generate_204_url(empty_url, false);
+    assert(!ok_empty_url);
+    var ws_r = ib::RelayUrl { .. };
+    assert(ib::parse_relay_url("wss://relay.example.com/r", ws_r));
+    let _, ok_ws204 = inr::build_generate_204_url(ws_r, true);
+    assert(!ok_ws204);
+    var https_r = ib::RelayUrl { .. };
+    assert(ib::parse_relay_url("https://relay.example.com/r", https_r));
+    let u204, ok_u204 = inr::build_generate_204_url(https_r, true);
+    assert(ok_u204 && core::starts_with(u204[..], "http://"));
+    assert(!inr::verify_challenge_response_hdr("tok", ""));
+    assert(!inr::verify_challenge_response_hdr("tok", "other"));
+    assert(inr::verify_challenge_response_hdr("tok", "response tok"));
+
+    // NAT-PMP error codes & malformed datagram guards
+    let _, ok_op_bad = inr::natpmp_opcode_from_u8(99);
+    assert(!ok_op_bad);
+    for rc_i in 6 {
+        let _, ok_rc = inr::decode_natpmp_result_code(rc_i as u16);
+        assert(ok_rc);
+    }
+    let _, ok_rc_bad = inr::decode_natpmp_result_code(99);
+    assert(!ok_rc_bad);
+    let non_resp: u8[12] = [0, 0x00, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4];
+    let _, ok_nr = inr::decode_natpmp_response(non_resp[..]);
+    let bad_ext_len: u8[16] = [0, 0x80, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let _, ok_el = inr::decode_natpmp_response(bad_ext_len[..]);
+    let bad_map_len: u8[12] = [0, 0x81, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+    let _, ok_ml = inr::decode_natpmp_response(bad_map_len[..]);
+    assert(!ok_nr && !ok_el && !ok_ml);
+
+    // PCP protocol/result enums, IPv6/v4-mapped decoding, and response error guards
+    let _, ok_pa = inr::pcp_proto_from_u8(0);
+    let p_tcp, ok_pt = inr::pcp_proto_from_u8(6);
+    let _, ok_pbad = inr::pcp_proto_from_u8(99);
+    assert(!ok_pa && ok_pt && p_tcp == inr::PortMapProtocol.Tcp && !ok_pbad);
+    for prc in 13 {
+        let _, ok_prc = inr::decode_pcp_result_code(prc as u8);
+        assert(ok_prc);
+    }
+    let short_octs: u8[4] = [0; 4];
+    assert(inr::pcp_v6_octets_to_ip(short_octs[..]).family == core::IpFamily.Unknown);
+    var v6_octs: u8[16] = [0; 16];
+    v6_octs[0] = 0x20;
+    v6_octs[1] = 0x01;
+    v6_octs[15] = 1;
+    assert(inr::pcp_v6_octets_to_ip(v6_octs[..]).family == core::IpFamily.V6);
+    var v4m: u8[16] = [0; 16];
+    v4m[10] = 0xFF;
+    v4m[11] = 0xFF;
+    v4m[12] = 192;
+    v4m[15] = 5;
+    let collapsed = inr::pcp_v6_octets_to_ip(v4m[..]);
+    assert(collapsed.family == core::IpFamily.V4 && collapsed.bytes[0] == 192);
+
+    var pcp_bad: u8[24] = [0; 24];
+    pcp_bad[0] = 2;
+    pcp_bad[1] = 0x00; // missing response bit 0x80
+    let _, ok_pcp_r = inr::decode_pcp_response(pcp_bad[..]);
+    assert(!ok_pcp_r);
+    pcp_bad[1] = 0x80; // valid Announce 24-byte response
+    let ann_dec, ok_ann_dec = inr::decode_pcp_response(pcp_bad[..]);
+    assert(ok_ann_dec && ann_dec.opcode == inr::PcpOpcode.Announce);
+    pcp_bad[1] = 0x81; // MAP response truncated at 24B
+    let _, ok_pcp_map_short = inr::decode_pcp_response(pcp_bad[..]);
+    assert(!ok_pcp_map_short);
+
+    // SSDP parser invalid inputs
+    let _, ok_s1 = inr::parse_upnp_ssdp_response("HTTP/1.1 200 OK");
+    let _, ok_s2 = inr::parse_upnp_ssdp_response("HTTP/1.1 404 Not Found\r\n\r\n");
+    let _, ok_s3 = inr::parse_upnp_ssdp_response("HTTP/1.1 200 OK\r\nbadhdr\r\n\r\n");
+    let _, ok_s4 = inr::parse_upnp_ssdp_response(
+        "HTTP/1.1 200 OK\r\nLOCATION: ftp://bad/root.xml\r\n\r\n",
+    );
+    let _, ok_s5 = inr::parse_upnp_ssdp_response("HTTP/1.1 200 OK\r\nST: upnp:rootdevice\r\n\r\n");
+    assert(!ok_s1 && !ok_s2 && !ok_s3 && !ok_s4 && !ok_s5);
+
+    // QAD V6/V4 unknown/0-port & NetReport relay latency/empty probe branches
+    var rep = inr::NetReport { .. };
+    let v_none, known_none = inr::report_mapping_varies_by_dest(rep);
+    assert(!v_none && !known_none);
+    let empty_qad = inr::QadObservation { .. };
+    assert(!inr::record_qad_observation(rep, empty_qad));
+    let obs_v6a, ok_v6a = inr::qad_observation_from_address(ws_r, "2001:db8::1", 5000, 1000000);
+    let obs_v6b, ok_v6b = inr::qad_observation_from_address(ws_r, "2001:db8::2", 5000, 900000);
+    assert(ok_v6a && ok_v6b);
+    assert(inr::record_qad_observation(rep, obs_v6a));
+    assert(inr::record_qad_observation(rep, obs_v6b));
+    let v_v6, known_v6 = inr::report_mapping_varies_by_dest(rep);
+    assert(known_v6 && v_v6 && inr::report_has_udp(rep));
+
+    assert(!inr::record_relay_latency(rep, ws_r, inr::RelayProbeKind.Http, 0));
+    var rep_empty = inr::NetReport { .. };
+    let _, ok_best_empty = inr::select_best_relay(rep_empty, 10);
+    assert(!ok_best_empty);
+    var empty_relays: ib::RelayUrl[..1] = [];
+    let empty_cfg = inr::HttpProbeConfig { .. };
+    assert(inr::probe_relays_http_204(rep_empty, empty_relays[..], empty_cfg) == 0);
+}
+
 fn main() {
     test_http_challenge_and_url_helpers();
     test_natpmp_codecs();
@@ -484,5 +587,6 @@ fn main() {
     test_qad_and_best_relay_report();
     test_live_http_204_and_captive_portal();
     test_live_portmappers_and_hairpin();
+    test_codec_and_report_error_branches();
     print("NET_REPORT_VERIFIED_OK\n");
 }

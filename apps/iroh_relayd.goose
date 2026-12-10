@@ -77,6 +77,11 @@ fn is_forbidden_fs_byte(ch: u8) -> bool {
     return ch == '"' || ch == '<' || ch == '>' || ch == '|';
 }
 
+fn is_safe_fs_segment_at(path: const u8[:], seg_start: i64, end: i64) -> bool {
+    guard seg_start >= 0 && seg_start <= end && end <= path.len else { return false; }
+    return !iblob::is_dotdot_segment(path[seg_start..end]);
+}
+
 fn has_safe_fs_segments(path: const u8[:], start: i64) -> bool {
     guard start >= 0 && start <= path.len else { return false; }
     var seg_start = start;
@@ -84,10 +89,10 @@ fn has_safe_fs_segments(path: const u8[:], start: i64) -> bool {
         let ch = path[i];
         guard !is_forbidden_fs_byte(ch) && ch != ':' else { return false; }
         if !is_path_sep_char(ch) { continue; }
-        guard !iblob::is_dotdot_segment(path[seg_start..i]) else { return false; }
+        guard is_safe_fs_segment_at(path, seg_start, i) else { return false; }
         seg_start = i + 1;
     }
-    return !iblob::is_dotdot_segment(path[seg_start..]);
+    return is_safe_fs_segment_at(path, seg_start, path.len);
 }
 
 fn is_safe_fs_path(path: const u8[:]) -> bool {
@@ -210,34 +215,28 @@ fn apply_relayd_num_opt(
 // Parses `iroh_relayd` CLI arguments into `cfg`.
 //
 // Example:
-//   parse_relayd_args(["iroh_relayd", "--port", "0"], cfg) -> true
-fn parse_relayd_args<S>(argv: const S[:], cfg: RelaydConfig&) -> bool {
-    let argc = argv.len;
-    var i: i64 = 1;
+//   parse_relayd_args(cfg) -> true
+fn parse_relayd_args(cfg: RelaydConfig&) -> bool {
+    let argc = arg_count();
+    var flag: u8[>..] = [];
+    var val:  u8[>..] = [];
+    var i:    i64     = 1;
     while i < argc {
-        let arg = argv[i];
-        if arg == "--help" || arg == "-h" {
-            cfg.show_help = true;
-            return true;
-        }
-        if arg == "--version" || arg == "-V" {
-            cfg.show_version = true;
-            return true;
-        }
+        flag.clear();
+        arg(i, flag);
+        let arg_s = flag[..];
+        if arg_s == "--help" || arg_s == "-h" { cfg.show_help = true; return true; }
+        if arg_s == "--version" || arg_s == "-V" { cfg.show_version = true; return true; }
         guard i + 1 < argc else { return set_relayd_err(cfg, "missing option value"); }
-        let val = argv[i + 1];
-        let matched = apply_relayd_kv_opt(arg, val, cfg) ||
-            apply_relayd_path_opt(arg, val, cfg) ||
-            apply_relayd_num_opt(arg, val, cfg);
-        if matched {
-            i += 2;
-            continue;
-        }
+        val.clear();
+        arg(i + 1, val);
+        let matched = apply_relayd_kv_opt(arg_s, val[..], cfg) ||
+            apply_relayd_path_opt(arg_s, val[..], cfg) ||
+            apply_relayd_num_opt(arg_s, val[..], cfg);
+        if matched { i += 2; continue; }
         return set_relayd_err(cfg, "unknown CLI option");
     }
-    let has_cert = cfg.tls_cert_path.len > 0;
-    let has_key = cfg.tls_key_path.len > 0;
-    guard has_cert == has_key else {
+    guard (cfg.tls_cert_path.len > 0) == (cfg.tls_key_path.len > 0) else {
         return set_relayd_err(cfg, "--tls-cert and --tls-key must be set together");
     }
     return true;
@@ -608,9 +607,8 @@ fn run_relayd_loop(
 }
 
 fn main() {
-    let argv = args();
     var cfg = RelaydConfig { .. };
-    if !parse_relayd_args(argv, cfg) {
+    if !parse_relayd_args(cfg) {
         write_stderr(cfg.err_msg[..]);
         write_stderr("\n");
         exit(2);

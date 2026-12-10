@@ -83,9 +83,7 @@ struct HttpProbeResult {
 }
 
 fn clamp_probe_timeout_ms(timeout_ms: u32, max_ms: u32) -> u32 {
-    if timeout_ms == 0 {
-        return min(NET_REPORT_DEFAULT_TO_MS, max_ms);
-    }
+    if timeout_ms == 0 { return min(NET_REPORT_DEFAULT_TO_MS, max_ms); }
     return min(timeout_ms, max_ms);
 }
 
@@ -212,12 +210,8 @@ fn probe_captive_portal_http(
     let portal_url, ok_url = build_generate_204_url(relay_url, true);
     guard ok_url else { return false, false; }
     let res = run_http_204_probe(portal_url[..], cfg);
-    if res.status == HttpProbeStatus.Ok {
-        return false, true;
-    }
-    if res.status == HttpProbeStatus.CaptivePortal {
-        return true, true;
-    }
+    if res.status == HttpProbeStatus.Ok { return false, true; }
+    if res.status == HttpProbeStatus.CaptivePortal { return true, true; }
     return false, false;
 }
 
@@ -312,6 +306,31 @@ fn encode_natpmp_request(req: const NatPmpRequest&) -> u8[..16], bool {
     return out, true;
 }
 
+// Decodes the NAT-PMP external-IPv4 response payload into `NatPmpResponse`.
+//
+// Example:
+//   decode_natpmp_ext_resp(pkt[..], NatPmpOpcode.DetermineExternalAddress, 42, NatPmpResultCode.Success) -> resp, true
+fn decode_natpmp_ext_resp(
+    raw:   const u8[:],
+    op:    NatPmpOpcode,
+    epoch: u32,
+    rcode: NatPmpResultCode,
+) -> NatPmpResponse, bool {
+    guard raw.len == NATPMP_EXT_RESP_LEN else { return NatPmpResponse { .. }, false; }
+    var cur = core::cursor_from(raw[NATPMP_MIN_RESP_LEN..]);
+    let octs, ok_ip = core::read_bytes(cur, 4);
+    guard ok_ip && octs.len == 4 else { return NatPmpResponse { .. }, false; }
+    var ext_ip = core::IpAddr { family: core::IpFamily.V4, .. };
+    for i in 4 { ext_ip.bytes[i] = octs[i]; }
+    return NatPmpResponse {
+        opcode:        op,
+        result_code:   rcode,
+        epoch_seconds: epoch,
+        external_ipv4: ext_ip,
+        ..
+    }, true;
+}
+
 // Decodes the NAT-PMP success payload (`raw[8..]`) into `NatPmpResponse`.
 //
 // Example:
@@ -322,22 +341,11 @@ fn decode_natpmp_payload(
     epoch: u32,
     rcode: NatPmpResultCode,
 ) -> NatPmpResponse, bool {
-    var cur = core::cursor_from(raw[NATPMP_MIN_RESP_LEN..]);
     if op == NatPmpOpcode.DetermineExternalAddress {
-        guard raw.len == NATPMP_EXT_RESP_LEN else { return NatPmpResponse { .. }, false; }
-        let octs, ok_ip = core::read_bytes(cur, 4);
-        guard ok_ip else { return NatPmpResponse { .. }, false; }
-        var ext_ip = core::IpAddr { family: core::IpFamily.V4, .. };
-        for i in 4 { ext_ip.bytes[i] = octs[i]; }
-        return NatPmpResponse {
-            opcode:        op,
-            result_code:   rcode,
-            epoch_seconds: epoch,
-            external_ipv4: ext_ip,
-            ..
-        }, true;
+        return decode_natpmp_ext_resp(raw, op, epoch, rcode);
     }
     guard raw.len == NATPMP_MAP_RESP_LEN else { return NatPmpResponse { .. }, false; }
+    var cur = core::cursor_from(raw[NATPMP_MIN_RESP_LEN..]);
     let lp, ok_lp = core::read_u16(cur);
     let ep, ok_ep2 = core::read_u16(cur);
     let lt, ok_lt = core::read_u32(cur);
@@ -480,6 +488,7 @@ fn collapse_v4_mapped_ip(ip: const core::IpAddr&) -> core::IpAddr {
 }
 
 fn pcp_v6_octets_to_ip(octs: const u8[:]) -> core::IpAddr {
+    guard octs.len >= 16 else { return core::IpAddr { .. }; }
     var raw = core::IpAddr { family: core::IpFamily.V6, .. };
     for i in 16 { raw.bytes[i] = octs[i]; }
     return collapse_v4_mapped_ip(raw);
@@ -584,22 +593,13 @@ fn decode_pcp_result_code(raw: u8) -> PcpResultCode, bool {
 //   decode_pcp_map_body(pkt[24..60], resp) -> true
 fn decode_pcp_map_body(body: const u8[:], out: PcpResponse&) -> bool {
     guard body.len >= PCP_MAP_DATA_LEN else { return false; }
-    var cur = core::cursor_from(body);
-    let nonce_b, ok_n = core::read_bytes(cur, PCP_NONCE_LEN);
-    let proto_u8, ok_p = core::read_u8(cur);
-    let _, ok_r = core::read_bytes(cur, 3);
-    let lp, ok_lp = core::read_u16(cur);
-    let ep, ok_ep = core::read_u16(cur);
-    let ext_b, ok_ip = core::read_bytes(cur, 16);
-    guard ok_n && ok_p && ok_r && ok_lp && ok_ep && ok_ip else { return false; }
-
-    let proto, ok_pr = pcp_proto_from_u8(proto_u8);
+    let proto, ok_pr = pcp_proto_from_u8(body[PCP_NONCE_LEN]);
     guard ok_pr else { return false; }
-    for i in PCP_NONCE_LEN { out.nonce[i] = nonce_b[i]; }
+    for i in PCP_NONCE_LEN { out.nonce[i] = body[i]; }
     out.protocol = proto;
-    out.local_port = lp;
-    out.external_port = ep;
-    out.external_ip = pcp_v6_octets_to_ip(ext_b);
+    out.local_port = core::read_be_u16(body, 16);
+    out.external_port = core::read_be_u16(body, 18);
+    out.external_ip = pcp_v6_octets_to_ip(body[20..36]);
     return true;
 }
 

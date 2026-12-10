@@ -18,10 +18,16 @@ const MAX_ENDPOINT_IP_ADDRS:   i64 = 16;
 const MAX_ENDPOINT_RELAY_URLS: i64 = 4;
 
 // RFC 4648 §7 lowercase base32hex used for `.iroh.invalid` TLS names.
-const BASE32_DNSSEC: const u8[:] = "0123456789abcdefghijklmnopqrstuv";
+const BASE32_DNSSEC: const u8[32] = [
+    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v',
+];
 
 // Human-oriented z-base-32 alphabet used by iroh-base `PublicKey::to_z32`.
-const Z_BASE_32: const u8[:] = "ybndrfg8ejkmcpqxot1uwisza345h769";
+const Z_BASE_32: const u8[32] = [
+    'y', 'b', 'n', 'd', 'r', 'f', 'g', '8', 'e', 'j', 'k', 'm', 'c', 'p', 'q', 'x',
+    'o', 't', '1', 'u', 'w', 'i', 's', 'z', 'a', '3', '4', '5', 'h', '7', '6', '9',
+];
 
 const IROH_DNS_SUFFIX: const u8[:] = ".iroh.invalid";
 
@@ -153,16 +159,14 @@ fn zeroize_secret_key(sk: SecretKey&) {
     core::secure_zeroize_32(sk.seed);
 }
 
-fn alphabet_index_32(alphabet: const u8[:], b: u8) -> i64 {
+fn alphabet_index_32(alphabet: const u8[32]&, b: u8) -> i64 {
     for i in 32 {
-        if alphabet[i] == b {
-            return i;
-        }
+        if alphabet[i] == b { return i; }
     }
     return -1;
 }
 
-fn encode_5bit_32<B>(id: const EndpointId&, alphabet: const u8[:], out: B&) -> bool {
+fn encode_5bit_32<B>(id: const EndpointId&, alphabet: const u8[32]&, out: B&) -> bool {
     let mark = out.len;
     var committed = false;
     defer if !committed { out.resize(mark); };
@@ -191,7 +195,7 @@ fn encode_5bit_32<B>(id: const EndpointId&, alphabet: const u8[:], out: B&) -> b
 // Example:
 //   src = "7dl2ff6emqi2qol3l382krodedij45bn3nh479hqo14a32qpr8kg"
 //   returns: EndpointId { bytes: ... }, true
-fn decode_5bit_32(src: const u8[:], alphabet: const u8[:]) -> EndpointId, bool {
+fn decode_5bit_32(src: const u8[:], alphabet: const u8[32]&) -> EndpointId, bool {
     guard src.len == ENDPOINT_ID_Z32_LEN else { return EndpointId { .. }, false; }
     var bytes: u8[32] = [0; 32];
     var acc:   u32    = 0;
@@ -353,9 +357,7 @@ fn append_url_authority(
     out:           u8[..256]&,
 ) -> bool {
     guard out.try_append(sch) && out.try_append("://") else { return false; }
-    if include_extra {
-        guard append_url_userinfo(u, out) else { return false; }
-    }
+    if include_extra && !append_url_userinfo(u, out) { return false; }
     guard out.try_append(host) else { return false; }
     let port_s = core::port_str(u);
     guard port_s.len == 0 else {
@@ -374,9 +376,7 @@ fn build_relay_url_string(u: const core::Url&, include_extra: bool, out: u8[..25
 
     guard append_url_authority(u, sch, host, include_extra, out) else { return false; }
     guard append_normalized_path(core::pathname(u), out) else { return false; }
-    if include_extra {
-        guard append_url_query_hash(u, out) else { return false; }
-    }
+    if include_extra && !append_url_query_hash(u, out) { return false; }
     committed = true;
     return true;
 }
@@ -422,10 +422,8 @@ fn endpoint_addr_add_ip(addr: EndpointAddr&, ip: const core::IpAddr&, port: u16)
 fn endpoint_addr_add_relay(addr: EndpointAddr&, raw: const u8[:]) -> bool {
     var rurl = RelayUrl { .. };
     guard parse_relay_url(raw, rurl) else { return false; }
-    for i in addr.relay_urls.len {
-        if addr.relay_urls[i].raw[..] == rurl.raw[..] {
-            return true;
-        }
+    for &existing in addr.relay_urls {
+        if core::ct_eq_bytes(existing.raw[..], rurl.raw[..]) { return true; }
     }
     guard addr.relay_urls.len < MAX_ENDPOINT_RELAY_URLS else { return false; }
     return addr.relay_urls.try_push(rurl);

@@ -2,8 +2,15 @@
 // Copyright (c) 2026 Lemon4ksan
 
 // E2E verification of integrated AI agent host, auth, discovery, streaming, and blobs.
+// RUN: goose build --offline -O2 -o %t.agentd.exe %S/../../apps/iroh_agentd.goose
 // RUN: goose build --offline -O2 -o %t.exe %s
+// RUN: %t.agentd.exe --help | %FileCheck %s --prefix AHELP
+// RUN: %t.agentd.exe doctor | %FileCheck %s --prefix ADOC
+// RUN: %not %t.agentd.exe unknown-cmd
+// RUN: %not %t.agentd.exe doctor --unknown-flag
 // RUN: %t.exe | %FileCheck %s
+// AHELP: Usage: iroh_agentd
+// ADOC: AGENTD_DOCTOR_OK
 // CHECK: IROH_AGENTD_OK
 
 import std;
@@ -658,6 +665,41 @@ fn test_service_dir_stream_and_a11y(
     verify_a11y_attachment(h_fast.store, st.a11y_ticket);
 }
 
+fn test_cleanup_and_conn_edges() {
+    var root: u8[..256] = [];
+    assert(make_temp_test_dir(root));
+
+    var sub_a: u8[>..] = [];
+    join_path_clean(root[..], "sub", sub_a);
+    assert(make_dir(sub_a[..]));
+    var sub_b: u8[>..] = [];
+    join_path_clean(sub_a[..], "deep", sub_b);
+    assert(make_dir(sub_b[..]));
+    var fpath: u8[>..] = [];
+    join_path_clean(sub_b[..], "leaf.txt", fpath);
+    assert(write_file(fpath[..], "leaf"));
+    assert(file_exists(fpath[..]));
+
+    // cleanup_tree handles nested subdirs, direct files, and non-existent paths.
+    cleanup_tree(root[..]);
+    assert(!is_dir(root[..]) && !file_exists(fpath[..]));
+    cleanup_tree(root[..]);
+
+    var single_f: u8[..256] = [];
+    assert(make_temp_test_dir(single_f));
+    var f_only: u8[>..] = [];
+    join_path_clean(single_f[..], "solo.bin", f_only);
+    assert(write_file(f_only[..], "123"));
+    cleanup_tree(f_only[..]);
+    assert(!file_exists(f_only[..]));
+    cleanup_tree(single_f[..]);
+
+    var hs = TestHostState { .. };
+    let _, missing_ok = host_lookup_conn(hs, 999);
+    assert(!missing_ok);
+    host_drop_conn(hs, 999);
+}
+
 fn main() {
     var temp_root: u8[..256] = [];
     assert(make_temp_test_dir(temp_root));
@@ -668,6 +710,7 @@ fn main() {
 
     var now_ns = wall_now_ns();
     test_service_dir_stream_and_a11y(temp_root[..], mac_key, now_ns);
+    test_cleanup_and_conn_edges();
 
     cleanup_tree(temp_root[..]);
     assert(!is_dir(temp_root[..]));

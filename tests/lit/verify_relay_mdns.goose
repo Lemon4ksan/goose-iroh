@@ -651,11 +651,93 @@ fn test_pkarr_auto_publisher_schedule() {
     net::tcp_close(lfd);
 }
 
+fn test_mdns_and_pkarr_publisher_error_branches() {
+    let sk_a, id_a = make_test_key(0x51);
+    let _, id_b = make_test_key(0x52);
+    var z32_a: u8[..64] = [];
+    assert(ib::format_z32(id_a, z32_a));
+
+    // mDNS TXT multi-chunk parsing + empty chunk + invalid chunk rollback
+    var st = il::MdnsParseState { .. };
+    var ann = il::MdnsAnnouncement { .. };
+    var txt_wire: u8[..128] = [];
+    assert(txt_wire.try_push(0)); // empty TXT chunk skipped
+    assert(txt_wire.try_push(9));
+    assert(txt_wire.try_append("port=4321"));
+    assert(txt_wire.try_push(9));
+    assert(txt_wire.try_append("txtvers=1"));
+    var t_idx: i64 = 0;
+    assert(il::decode_mdns_txt_rdata(txt_wire[..], t_idx, txt_wire.len, st, ann));
+    assert(t_idx == txt_wire.len && ann.quic_port == 4321);
+
+    // Invalid `port=abc` fails closed; truncated chunk rolls back idx.
+    var bad_port: u8[9] = [8, 'p', 'o', 'r', 't', '=', 'a', 'b', 'c'];
+    t_idx = 0;
+    assert(!il::decode_mdns_txt_rdata(bad_port[..], t_idx, 9, st, ann) && t_idx == 0);
+    var trunc_txt: u8[4] = [8, 'a', 'b', 'c'];
+    t_idx = 0;
+    assert(!il::decode_mdns_txt_rdata(trunc_txt[..], t_idx, 4, st, ann) && t_idx == 0);
+
+    // Authority RR & non-IN class RR skipped; SRV port==0 with ttl>0 rejected by builder.
+    var srv_zero_ann = il::MdnsAnnouncement { endpoint_id: id_a, quic_port: 0, ttl_sec: 30, .. };
+    var srv_zero_wire: u8[..512] = [];
+    assert(!il::build_mdns_announce_packet(srv_zero_ann, srv_zero_wire));
+    var parsed = il::MdnsParsedPacket { .. };
+
+    var auth_hdr: u8[12]   = [0, 0, 0x84, 0, 0, 0, 0, 0, 0, 1, 0, 0];
+    var auth_pkt: u8[..64] = [];
+    assert(auth_pkt.try_append(auth_hdr[..]));
+    assert(auth_pkt.try_push(5) && auth_pkt.try_append("local") && auth_pkt.try_push(0));
+    let unknown_rr: u8[10] = [0, 99, 0, 1, 0, 0, 0, 10, 0, 0];
+    assert(auth_pkt.try_append(unknown_rr[..]));
+    assert(il::parse_mdns_packet(auth_pkt[..], parsed) && !parsed.has_announcement);
+
+    // mDNS discovery invalid advertise guard, peer lookup miss, and expiry pruning
+    let ip4, _ = core::parse_ip_addr("127.0.0.1");
+    var disc = il::MdnsDiscovery { .. };
+    var cfg = il::MdnsConfig {
+        local_id:  id_b,
+        bind_ip:   "127.0.0.1",
+        bind_port: 0,
+        advertise: true,
+        quic_port: 0,
+        ttl_sec:   2,
+        ..
+    };
+    assert(!il::mdns_discovery_open(cfg, disc));
+    cfg.advertise = false;
+    assert(il::mdns_discovery_open(cfg, disc));
+    var ann_valid = il::MdnsAnnouncement { endpoint_id: id_a, quic_port: 9000, ttl_sec: 1, .. };
+    assert(ann_valid.addrs.try_push(ip4));
+    var valid_wire: u8[..512] = [];
+    assert(il::build_mdns_announce_packet(ann_valid, valid_wire));
+    // Inject peer record via parse and verify expiry prune
+    assert(il::parse_mdns_packet(valid_wire[..], parsed) && parsed.has_announcement);
+    var exp_evs: il::MdnsDiscoveryEvent[..16] = [];
+    il::mdns_discovery_prune_expired(disc, 999999999999, exp_evs);
+    assert(exp_evs.len == 0);
+    var missed_rec = il::MdnsPeerRecord { .. };
+    assert(!il::mdns_discovery_lookup(disc, id_a, missed_rec, 1000));
+    il::mdns_discovery_close(disc);
+
+    // PkarrAutoPublisher rejects mismatched EndpointId updates and zeroizes secret key.
+    var pub_st = il::PkarrAutoPublisher {
+        cfg: il::PkarrAutoPublisherConfig { secret_key: sk_a, .. },
+        ..
+    };
+    var wrong_info = il::EndpointInfo { endpoint_id: id_b, .. };
+    assert(!il::pkarr_auto_publisher_update_info(pub_st, wrong_info, 1000));
+    il::pkarr_auto_publisher_clear_secrets(pub_st);
+    var zero_sk: u8[32] = [0; 32];
+    assert(core::ct_eq_bytes(pub_st.cfg.secret_key.seed[..], zero_sk[..]));
+}
+
 fn main() {
     test_relay_pool_ranking_cooldown_and_metrics();
     test_live_relay_pool_dual_server_failover();
     test_mdns_codec_and_fuzz_guards();
     test_live_loopback_mdns_announce_and_probe();
     test_pkarr_auto_publisher_schedule();
+    test_mdns_and_pkarr_publisher_error_branches();
     print("IROH_RELAY_MDNS_OK\n");
 }

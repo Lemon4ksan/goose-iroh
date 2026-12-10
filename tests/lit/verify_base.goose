@@ -147,10 +147,83 @@ fn test_relay_url_and_endpoint_addr() {
     assert(addr.ip_addrs.len == 1);
 }
 
+fn test_codec_and_addr_edge_branches() {
+    let seed: u8[32] = [0x5A; 32];
+    let sk, ok_sk = iroh_base::secret_key_from_bytes(seed[..]);
+    assert(ok_sk);
+    let id = iroh_base::secret_key_public(sk);
+
+    // Verification & SPKI error branches
+    let sig = iroh_base::secret_key_sign(sk, "hello");
+    assert(iroh_base::endpoint_id_verify(id, "hello", sig[..]));
+    assert(!iroh_base::endpoint_id_verify(id, "hello", sig[..63]));
+    var bad_sig = sig;
+    bad_sig[0] = bad_sig[0] ^ 0xFF;
+    assert(!iroh_base::endpoint_id_verify(id, "hello", bad_sig[..]));
+
+    var bad_spki: u8[44] = [0; 44];
+    let _, ok_spki_short = iroh_base::endpoint_id_from_spki(bad_spki[..10]);
+    assert(!ok_spki_short);
+    let _, ok_spki_pfx = iroh_base::endpoint_id_from_spki(bad_spki[..]);
+    assert(!ok_spki_pfx);
+
+    // Base32hex / DNS domain failure branches
+    let _, ok_b32_chr = iroh_base::parse_base32hex(
+        "7dl2ff6emqi2qol3l382krodedij45bn3nh479hqo14a32qpr8k!",
+    );
+    assert(!ok_b32_chr);
+    let _, ok_b32_len = iroh_base::parse_base32hex("7dl2");
+    assert(!ok_b32_len);
+    let _, ok_dom_short = iroh_base::parse_dns_domain("short.iroh.invalid");
+    assert(!ok_dom_short);
+
+    // RelayUrl parsing error & normalization branches
+    var rurl = iroh_base::RelayUrl { .. };
+    assert(!iroh_base::parse_relay_url("", rurl));
+    var over_url: u8[..260] = [];
+    for _ in 257 { assert(over_url.try_push('a')); }
+    assert(!iroh_base::parse_relay_url(over_url[..], rurl));
+    assert(!iroh_base::parse_relay_url("ftp://relay.example.com/", rurl));
+    assert(iroh_base::parse_relay_url("https://[::1]:8443/v1", rurl));
+    assert(rurl.raw[..] == "https://[::1]:8443/v1/");
+    assert(iroh_base::parse_relay_url("wss://relay.example.com./", rurl));
+    assert(rurl.raw[..] == "wss://relay.example.com./");
+    var can: u8[..256] = [];
+    assert(iroh_base::relay_url_signature_canonical(rurl, can));
+    assert(can[..] == "https://relay.example.com/");
+    if iroh_base::parse_relay_url("https://relay.example../", rurl) {
+        assert(!iroh_base::relay_url_signature_canonical(rurl, can));
+    }
+
+    // EndpointAddr capacity bounds and invalid inputs
+    var addr = iroh_base::EndpointAddr { id: id, .. };
+    let unk_ip = core::IpAddr { .. };
+    assert(!iroh_base::endpoint_addr_add_ip(addr, unk_ip, 4433));
+    let ip4, ok4 = core::parse_ip_addr("192.0.2.1");
+    assert(ok4);
+    assert(!iroh_base::endpoint_addr_add_ip(addr, ip4, 0));
+    for i in 16 {
+        var ip_i = ip4;
+        ip_i.bytes[3] = (i + 1) as u8;
+        assert(iroh_base::endpoint_addr_add_ip(addr, ip_i, 4433));
+    }
+    var ip17 = ip4;
+    ip17.bytes[3] = 99;
+    assert(!iroh_base::endpoint_addr_add_ip(addr, ip17, 4433));
+
+    assert(!iroh_base::endpoint_addr_add_relay(addr, "ftp://bad.example/"));
+    assert(iroh_base::endpoint_addr_add_relay(addr, "https://r1.example/"));
+    assert(iroh_base::endpoint_addr_add_relay(addr, "https://r2.example/"));
+    assert(iroh_base::endpoint_addr_add_relay(addr, "https://r3.example/"));
+    assert(iroh_base::endpoint_addr_add_relay(addr, "https://r4.example/"));
+    assert(!iroh_base::endpoint_addr_add_relay(addr, "https://r5.example/"));
+}
+
 fn main() {
     test_snapshot_vector();
     test_negative_and_transactional_bounds();
     test_spki_and_secret_key();
     test_relay_url_and_endpoint_addr();
+    test_codec_and_addr_edge_branches();
     print("IROH_BASE_OK");
 }

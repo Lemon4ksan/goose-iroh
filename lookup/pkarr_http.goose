@@ -55,9 +55,7 @@ fn build_pkarr_file_path(dir: const u8[:], z32: const u8[:], out_path: u8[..384]
     var committed = false;
     defer if !committed { out_path.resize(mark); };
     guard out_path.try_append(dir) else { return false; }
-    if dir[dir.len - 1] != '/' {
-        guard out_path.try_push('/') else { return false; }
-    }
+    if dir[dir.len - 1] != '/' && !out_path.try_push('/') { return false; }
     guard out_path.try_append(z32) && out_path.try_append(PKARR_EXT) else { return false; }
     committed = true;
     return true;
@@ -66,9 +64,7 @@ fn build_pkarr_file_path(dir: const u8[:], z32: const u8[:], out_path: u8[..384]
 // Returns the index of `id` in `store.entries`, or `-1` if absent.
 fn find_pkarr_idx(store: const PkarrStore&, id: const ib::EndpointId&) -> i64 {
     for i in store.entries.len {
-        if core::ct_eq_bytes(store.entries[i].id.bytes[..], id.bytes[..]) {
-            return i;
-        }
+        if core::ct_eq_bytes(store.entries[i].id.bytes[..], id.bytes[..]) { return i; }
     }
     return -1;
 }
@@ -128,9 +124,7 @@ fn load_pkarr_from_file(stem: const u8[:], raw: u8[>..]&, store: PkarrStore&) ->
         guard raw.len <= PKARR_RELAY_PAYLOAD_MAX else { return false; }
         pkt, ok_pkt = pkarr_packet_from_relay_payload(file_id, raw[..]);
     } else {
-        guard raw.len >= PKARR_HEADER_SIZE && raw.len <= PKARR_MAX_PACKET_SIZE else {
-            return false;
-        }
+        guard raw.len >= PKARR_HEADER_SIZE && raw.len <= PKARR_MAX_PACKET_SIZE else { return false; }
         pkt, ok_pkt = pkarr_packet_from_bytes(raw[..]);
         guard ok_pkt &&
             pkt.dns_packet.len >= rfc::DNS_HEADER_LEN &&
@@ -145,9 +139,24 @@ fn load_pkarr_from_file(stem: const u8[:], raw: u8[>..]&, store: PkarrStore&) ->
 
 fn trim_store_trailing_slash(dir: u8[..256]&) {
     let keep_drive = dir.len == 3 && dir[1] == ':';
-    if dir.len > 1 && !keep_drive && dir[dir.len - 1] == '/' {
-        dir.resize(dir.len - 1);
+    if dir.len > 1 && !keep_drive && dir[dir.len - 1] == '/' { dir.resize(dir.len - 1); }
+}
+
+fn load_pkarr_dir_entries(listing: const u8[:], store: PkarrStore&) -> i64 {
+    var loaded: i64     = 0;
+    var raw:    u8[>..] = [];
+    var tok = core::make_byte_tokenizer(listing, '\n');
+    while true {
+        if store.max_records > 0 && store.entries.len >= store.max_records { break; }
+        let entry_raw, ok_tok = core::token_next(tok);
+        if !ok_tok { break; }
+        let entry, _ = core::strip_suffix(entry_raw, "\r");
+        let stem, is_pkarr = core::strip_suffix(entry, PKARR_EXT);
+        if is_pkarr && stem.len == ib::ENDPOINT_ID_Z32_LEN && load_pkarr_from_file(stem, raw, store) {
+            loaded += 1;
+        }
     }
+    return loaded;
 }
 
 // Initializes `store`, optionally loading persisted `<z32>.pkarr` records from `dir`.
@@ -167,22 +176,7 @@ fn init_pkarr_store(
     guard is_dir(store.dir[..]) else { return false; }
     var listing: u8[>..] = [];
     guard list_dir(store.dir[..], listing) else { return false; }
-    var raw: u8[>..] = [];
-    var tok = core::make_byte_tokenizer(listing[..], '\n');
-    while true {
-        if store.max_records > 0 && store.entries.len >= store.max_records { break; }
-        let entry_raw, ok_tok = core::token_next(tok);
-        if !ok_tok { break; }
-        let entry = if entry_raw.len > 0 && entry_raw[entry_raw.len - 1] == '\r' {
-            entry_raw[..entry_raw.len - 1]
-        } else {
-            entry_raw
-        };
-        let stem, is_pkarr = core::strip_suffix(entry, PKARR_EXT);
-        if is_pkarr && stem.len == ib::ENDPOINT_ID_Z32_LEN {
-            if load_pkarr_from_file(stem, raw, store) { out_loaded += 1; }
-        }
-    }
+    out_loaded = load_pkarr_dir_entries(listing[..], store);
     return true;
 }
 
@@ -205,9 +199,7 @@ fn send_simple_http_resp(
             return;
         }
     }
-    if extra.len > 0 {
-        guard resp.try_append(extra) else { return; }
-    }
+    if extra.len > 0 && !resp.try_append(extra) { return; }
     var cl_buf: u8[..64] = [];
     format(cl_buf, "Content-Length: ", body.len, "\r\nConnection: close\r\n\r\n");
     guard resp.try_append(cl_buf[..]) && resp.try_append(body) else { return; }
@@ -265,6 +257,51 @@ fn parse_content_length_hdr(
     return cl, true;
 }
 
+fn handle_pkarr_put(
+    tr:      net::Transport,
+    id:      const ib::EndpointId&,
+    body:    const u8[:],
+    store:   PkarrStore&,
+    metrics: PkarrHttpMetrics&,
+) {
+    let pkt, ok_pkt = pkarr_packet_from_relay_payload(id, body);
+    guard ok_pkt && pkt.dns_packet.len >= rfc::DNS_HEADER_LEN else {
+        metrics.put_errors += 1;
+        send_simple_http_resp(tr, "400 Bad Request", "text/plain", "", "invalid pkarr body\n");
+        return;
+    }
+    guard upsert_pkarr_packet(store, id, pkt) else {
+        metrics.put_errors += 1;
+        let full = store.max_records > 0 && store.entries.len >= store.max_records;
+        let status = if full { "503 Service Unavailable" } else { "500 Internal Server Error" };
+        let msg = if full { "store full\n" } else { "persist failed\n" };
+        send_simple_http_resp(tr, status, "text/plain", "", msg);
+        return;
+    }
+    metrics.puts += 1;
+    send_simple_http_resp(tr, "204 No Content", "", "", "");
+}
+
+fn handle_pkarr_get(
+    tr:      net::Transport,
+    id:      const ib::EndpointId&,
+    store:   const PkarrStore&,
+    metrics: PkarrHttpMetrics&,
+) {
+    let idx = find_pkarr_idx(store, id);
+    guard idx >= 0 && idx < store.entries.len else {
+        send_simple_http_resp(tr, "404 Not Found", "text/plain", "", "not found\n");
+        return;
+    }
+    var payload: u8[..1072] = [];
+    guard pkarr_packet_to_relay_payload(store.entries[idx].pkt, payload) else {
+        send_simple_http_resp(tr, "500 Internal Server Error", "text/plain", "", "encode error\n");
+        return;
+    }
+    metrics.gets += 1;
+    send_simple_http_resp(tr, "200 OK", "application/x-pkarr-signed-packet", "", payload[..]);
+}
+
 // Handles `PUT`/`GET /pkarr/<z32>` over `tr`, updating `store` and `metrics`.
 fn handle_pkarr_route(
     tr:      net::Transport,
@@ -280,41 +317,11 @@ fn handle_pkarr_route(
         return;
     }
     if method == "PUT" {
-        let pkt, ok_pkt = pkarr_packet_from_relay_payload(id, body);
-        guard ok_pkt && pkt.dns_packet.len >= rfc::DNS_HEADER_LEN else {
-            metrics.put_errors += 1;
-            send_simple_http_resp(tr, "400 Bad Request", "text/plain", "", "invalid pkarr body\n");
-            return;
-        }
-        guard upsert_pkarr_packet(store, id, pkt) else {
-            metrics.put_errors += 1;
-            let full = store.max_records > 0 && store.entries.len >= store.max_records;
-            let status = if full { "503 Service Unavailable" } else { "500 Internal Server Error" };
-            let msg = if full { "store full\n" } else { "persist failed\n" };
-            send_simple_http_resp(tr, status, "text/plain", "", msg);
-            return;
-        }
-        metrics.puts += 1;
-        send_simple_http_resp(tr, "204 No Content", "", "", "");
+        handle_pkarr_put(tr, id, body, store, metrics);
         return;
     }
     if method == "GET" {
-        let idx = find_pkarr_idx(store, id);
-        guard idx >= 0 && idx < store.entries.len else {
-            send_simple_http_resp(tr, "404 Not Found", "text/plain", "", "not found\n");
-            return;
-        }
-        var payload: u8[..1072] = [];
-        guard pkarr_packet_to_relay_payload(store.entries[idx].pkt, payload) else {
-            send_simple_http_resp(
-                tr, "500 Internal Server Error", "text/plain", "", "encode error\n",
-            );
-            return;
-        }
-        metrics.gets += 1;
-        send_simple_http_resp(
-            tr, "200 OK", "application/x-pkarr-signed-packet", "", payload[..],
-        );
+        handle_pkarr_get(tr, id, store, metrics);
         return;
     }
     send_simple_http_resp(tr, "405 Method Not Allowed", "text/plain", "", "method not allowed\n");

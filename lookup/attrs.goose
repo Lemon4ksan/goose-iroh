@@ -73,9 +73,7 @@ fn build_iroh_lookup_qname<B>(id: const ib::EndpointId&, origin: const u8[:], ou
 //   parse_iroh_txt_name("_iroh.<52-z32>.dns.iroh.link.") -> EndpointId, true
 fn parse_iroh_txt_name(name: const u8[:]) -> ib::EndpointId, bool {
     var clean = name;
-    if clean.len > 0 && clean[clean.len - 1] == '.' {
-        clean = clean[..clean.len - 1];
-    }
+    if clean.len > 0 && clean[clean.len - 1] == '.' { clean = clean[..clean.len - 1]; }
     let first, rest, ok1 = core::split_once_byte(clean, '.');
     guard ok1 && core::eq_ascii_fold(first, IROH_TXT_NAME) else {
         return ib::EndpointId { .. }, false;
@@ -103,7 +101,7 @@ fn parse_port_slice(raw: const u8[:]) -> u16, bool {
 fn parse_ip_port(raw: const u8[:]) -> ib::IpPortAddr, bool {
     if raw.len >= 4 && raw[0] == '[' {
         let close = core::index_of_byte(raw, ']');
-        guard close > 1 && close + 2 < raw.len && raw[close + 1] == ':' else {
+        guard close > 1 && close <= raw.len - 3 && raw[close + 1] == ':' else {
             return ib::IpPortAddr { .. }, false;
         }
         let ip, ok_ip = core::parse_ipv6_addr(raw[1..close]);
@@ -141,9 +139,7 @@ fn format_ip_port<B>(addr: const ib::IpPortAddr&, out: B&) -> bool {
 fn endpoint_info_add_ip(info: EndpointInfo&, ip: const core::IpAddr&, port: u16) -> bool {
     guard port != 0 && ip.family != core::IpFamily.Unknown else { return false; }
     for i in info.addrs.len {
-        if info.addrs[i].port == port && core::ip_addr_equals(info.addrs[i].ip, ip) {
-            return true;
-        }
+        if info.addrs[i].port == port && core::ip_addr_equals(info.addrs[i].ip, ip) { return true; }
     }
     return info.addrs.try_push(ib::IpPortAddr { ip: ip, port: port });
 }
@@ -152,8 +148,8 @@ fn endpoint_info_add_ip(info: EndpointInfo&, ip: const core::IpAddr&, port: u16)
 fn endpoint_info_add_relay(info: EndpointInfo&, raw_url: const u8[:]) -> bool {
     var r = ib::RelayUrl { .. };
     guard ib::parse_relay_url(raw_url, r) else { return false; }
-    for i in info.relay_urls.len {
-        if info.relay_urls[i].raw[..] == r.raw[..] { return true; }
+    for &existing in info.relay_urls {
+        if core::ct_eq_bytes(existing.raw[..], r.raw[..]) { return true; }
     }
     return info.relay_urls.try_push(r);
 }
@@ -169,26 +165,17 @@ fn endpoint_info_set_user_data(info: EndpointInfo&, raw: const u8[:]) -> bool {
 
 // Converts an `EndpointAddr` into an `EndpointInfo` without user data.
 fn endpoint_info_from_addr(addr: const ib::EndpointAddr&) -> EndpointInfo {
-    var info = EndpointInfo { endpoint_id: addr.id, .. };
-    for i in addr.relay_urls.len {
-        let _ = info.relay_urls.try_push(addr.relay_urls[i]);
-    }
-    for i in addr.ip_addrs.len {
-        let _ = info.addrs.try_push(addr.ip_addrs[i]);
-    }
-    return info;
+    return EndpointInfo {
+        endpoint_id: addr.id,
+        addrs:       addr.ip_addrs,
+        relay_urls:  addr.relay_urls,
+        ..
+    };
 }
 
 // Converts `EndpointInfo` back to `EndpointAddr`.
 fn endpoint_info_to_addr(info: const EndpointInfo&) -> ib::EndpointAddr {
-    var addr = ib::EndpointAddr { id: info.endpoint_id, .. };
-    for i in info.relay_urls.len {
-        let _ = addr.relay_urls.try_push(info.relay_urls[i]);
-    }
-    for i in info.addrs.len {
-        let _ = addr.ip_addrs.try_push(info.addrs[i]);
-    }
-    return addr;
+    return ib::EndpointAddr { id: info.endpoint_id, ip_addrs: info.addrs, relay_urls: info.relay_urls };
 }
 
 // Parses a single RFC 1464 `{key}={value}` TXT attribute entry into `info`.
@@ -224,8 +211,8 @@ fn parse_iroh_txt_strings(
     out:  EndpointInfo&,
 ) -> bool {
     out = EndpointInfo { endpoint_id: id, .. };
-    for i in list.items.len {
-        guard parse_iroh_txt_entry(out, list.items[i][..]) else {
+    for &item in list.items {
+        guard parse_iroh_txt_entry(out, item[..]) else {
             out = EndpointInfo { .. };
             return false;
         }
@@ -237,18 +224,14 @@ fn parse_iroh_txt_strings(
 fn endpoint_info_to_txt_strings(info: const EndpointInfo&, out: TxtStringList&) -> bool {
     out.items.clear();
     var line: u8[..256] = [];
-    for i in info.relay_urls.len {
+    for &rurl in info.relay_urls {
         line.clear();
-        guard line.try_append("relay=") && line.try_append(info.relay_urls[i].raw[..]) else {
-            return false;
-        }
+        guard line.try_append("relay=") && line.try_append(rurl.raw[..]) else { return false; }
         guard out.items.try_push(line) else { return false; }
     }
-    for i in info.addrs.len {
+    for &addr in info.addrs {
         line.clear();
-        guard line.try_append("addr=") && format_ip_port(info.addrs[i], line) else {
-            return false;
-        }
+        guard line.try_append("addr=") && format_ip_port(addr, line) else { return false; }
         guard out.items.try_push(line) else { return false; }
     }
     if info.has_user_data {
@@ -284,17 +267,17 @@ fn encode_iroh_dns_name<B>(domain: const u8[:], out: B&) -> bool {
     } else {
         domain.len
     };
-    guard end_pos > 0 && end_pos <= 253 else { return false; }
+    guard end_pos > 0 && end_pos <= 253 && end_pos <= domain.len else { return false; }
     let saved_len = out.len;
     var committed = false;
     defer if !committed { out.resize(saved_len); };
-    var pos: i64 = 0;
-    while pos < end_pos {
-        let lbl, next_rest, has_dot = core::split_once_byte(domain[pos..end_pos], '.');
+    var rem = domain[..end_pos];
+    for _ in end_pos {
+        let lbl, next_rest, has_dot = core::split_once_byte(rem, '.');
         guard append_rfc8552_label(lbl, out) else { return false; }
         if !has_dot { break; }
         guard next_rest.len > 0 else { return false; }
-        pos = end_pos - next_rest.len;
+        rem = next_rest;
     }
     guard out.try_push(0) else { return false; }
     committed = true;
@@ -362,10 +345,10 @@ fn build_txt_dns_packet<B>(
     core::write_be_u16_at(hdr[..], 2, if is_response { 0x8400 } else { 0x0100 });
     core::write_be_u16_at(hdr[..], 6, values.items.len as u16);
     guard out.try_append(hdr[..]) else { return false; }
-    for i in values.items.len {
-        guard append_txt_rr_wire(owner_name, i > 0, values.items[i][..], ttl, out) else {
-            return false;
-        }
+    var use_ptr = false;
+    for &item in values.items {
+        guard append_txt_rr_wire(owner_name, use_ptr, item[..], ttl, out) else { return false; }
+        use_ptr = true;
     }
     committed = true;
     return true;
@@ -399,15 +382,19 @@ fn decode_txt_rdata(dns_msg: const u8[:], idx: i64&, rdlen: i64, out_s: u8[..256
         out_s.clear();
     };
     out_s.clear();
-    guard idx >= 0 && rdlen >= 0 && idx + rdlen <= dns_msg.len else { return false; }
-    let end_off = idx + rdlen;
-    while idx < end_off {
-        let clen = dns_msg[idx] as i64;
-        idx += 1;
-        guard idx + clen <= end_off else { return false; }
-        guard out_s.try_append(dns_msg[idx..idx + clen]) else { return false; }
-        idx += clen;
+    guard saved_idx >= 0 && saved_idx <= dns_msg.len && rdlen >= 0 else { return false; }
+    let tail = dns_msg[saved_idx..];
+    guard rdlen <= tail.len else { return false; }
+    var rem = tail[..rdlen];
+    for _ in rdlen {
+        if rem.len == 0 { break; }
+        let clen = rem[0] as i64;
+        let rest = rem[1..];
+        guard clen <= rest.len else { return false; }
+        guard out_s.try_append(rest[..clen]) else { return false; }
+        rem = rest[clen..];
     }
+    idx = saved_idx + rdlen;
     committed = true;
     return true;
 }

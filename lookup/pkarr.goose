@@ -112,9 +112,7 @@ fn pkarr_sign_endpoint_info(
     guard endpoint_info_to_txt_strings(info, txt_list) else { return false; }
 
     var dns_wire: u8[..1000] = [];
-    guard build_txt_dns_packet(owner[..], txt_list, ttl, 0, true, dns_wire) else {
-        return false;
-    }
+    guard build_txt_dns_packet(owner[..], txt_list, ttl, 0, true, dns_wire) else { return false; }
     var signable: u8[..1088] = [];
     guard pkarr_format_signable(timestamp_us, dns_wire[..], signable) else { return false; }
 
@@ -211,9 +209,7 @@ fn pkarr_extract_endpoint_info(pkt: const PkarrSignedPacket&, out: EndpointInfo&
     guard build_pkarr_owner_name(pkt.public_key, owner) else { return false; }
     var vals = TxtStringList { .. };
     var rcode: u8 = 0;
-    guard extract_txt_dns_records(pkt.dns_packet[..], owner[..], vals, rcode) else {
-        return false;
-    }
+    guard extract_txt_dns_records(pkt.dns_packet[..], owner[..], vals, rcode) else { return false; }
     guard rcode == rfc::DNS_RCODE_NOERROR else { return false; }
     return parse_iroh_txt_strings(pkt.public_key, vals, out);
 }
