@@ -737,11 +737,35 @@ fn test_non_qad_idle_and_reconnect() {
     net::tcp_close(rfd);
 }
 
+fn test_magicsock_guards_and_candidate_eviction() {
+    var ep = ie::Endpoint { .. };
+    var ms = ie::magicsock_init(ep);
+    let seed1: u8[32] = [0x61; 32];
+    let sk1, ok_k = ib::secret_key_from_bytes(seed1[..]);
+    assert(ok_k);
+    let id1 = ib::secret_key_public(sk1);
+    let slot = ie::alloc_or_update_magicsock_peer(ms, 701, id1, ie::MagicPathKind.Relay);
+    assert(slot >= 0);
+
+    // Fill all MAGICSOCK_MAX_CANDIDATES (8) slots + trigger eviction on 9th insert.
+    for c in 8 {
+        var ip_b: u8[..64] = [];
+        format(ip_b, "198.51.100.", 10 + c);
+        assert(ie::upsert_peer_candidate(ms.peers[slot], ip_b[..], (5000 + c) as u16, (c + 1) as u64, 100));
+    }
+    assert(ie::upsert_peer_candidate(ms.peers[slot], "198.51.100.99", 5099, 99, 200));
+    assert(ie::pick_candidate_evict_idx(ms.peers[slot]) >= 0);
+    assert(!ie::magicsock_mark_direct_failed(ms, ep, 9999, 1000));
+    assert(!ie::maybe_send_peer_add_addrs(ms, ep, 99, 1000));
+    assert(!ie::maybe_check_peer_fallback(ms, ep, 99, 1000));
+}
+
 fn main() {
     test_autonomous_relay_to_direct_upgrade();
     test_direct_dial_and_candidate_bounds();
     test_fallback_hysteresis_and_reupgrade();
     test_pkarr_direct_when_relay_and_idle();
     test_non_qad_idle_and_reconnect();
+    test_magicsock_guards_and_candidate_eviction();
     print("IROH_MAGICSOCK_OK\n");
 }

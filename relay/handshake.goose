@@ -44,6 +44,12 @@ fn encode_postcard_uvarint<B>(val: u64, out: B&) -> bool {
     return true;
 }
 
+fn step_uvarint_byte(b: u8, i: i64, val: u64&) -> bool, bool {
+    if i == 9 && b > 1 { return false, false; }
+    val |= ((b & 0x7F) as u64) << ((i * 7) as u64);
+    return (b & 0x80) == 0, true;
+}
+
 // Decodes a Postcard unsigned LEB128 `u64` varint (at most 10 bytes), rolling back `idx` on error.
 //
 // Example:
@@ -52,18 +58,17 @@ fn decode_postcard_uvarint_cursor(wire: const u8[:], idx: i64&) -> u64, bool {
     let saved = idx;
     var committed = false;
     defer if !committed { idx = saved; };
+    var pos = idx;
+    guard pos >= 0 else { return 0, false; }
 
     var val = 0 as u64;
     for i in RELAY_POSTCARD_U64_MAX_LEN {
-        guard idx >= 0 && idx < wire.len else { return 0, false; }
-        let b = wire[idx];
-        idx += 1;
-        if i == 9 && b > 1 { return 0, false; }
-        val |= ((b & 0x7F) as u64) << ((i * 7) as u64);
-        if (b & 0x80) == 0 {
-            committed = true;
-            return val, true;
-        }
+        guard pos < wire.len else { return 0, false; }
+        let b = wire[pos];
+        pos += 1;
+        let done, ok = step_uvarint_byte(b, i, val);
+        guard ok else { return 0, false; }
+        if done { idx = pos; committed = true; return val, true; }
     }
     return 0, false;
 }
@@ -87,13 +92,8 @@ fn relay_challenge_digest(
 // Encodes `ServerChallenge` frame: `[tag 0x00][16B challenge]`.
 fn encode_server_challenge_frame(challenge: const u8[16]&, out: u8[>..]&) -> bool {
     out.clear();
-    var committed = false;
-    defer if !committed { out.clear(); };
-    var hdr: u8[..8] = [];
-    guard rfc::encode_varint(RELAY_TAG_SERVER_CHALLENGE, hdr) else { return false; }
-    out.append(hdr[..]);
+    guard append_relay_varint_tag(RELAY_TAG_SERVER_CHALLENGE, out) else { out.clear(); return false; }
     out.append(challenge[..]);
-    committed = true;
     return true;
 }
 
@@ -105,8 +105,10 @@ fn decode_server_challenge_frame(wire: const u8[:], out_challenge: u8[16]&) -> b
     var idx: i64 = 0;
     let typ, ok_t = parse_relay_frame_type(wire, idx);
     guard ok_t && typ == RelayFrameType.ServerChallenge else { return false; }
-    guard wire.len - idx == RELAY_CHALLENGE_LEN else { return false; }
-    for i in RELAY_CHALLENGE_LEN { out_challenge[i] = wire[idx + i]; }
+    guard idx >= 0 && idx <= wire.len else { return false; }
+    let rem = wire[idx..];
+    guard rem.len == RELAY_CHALLENGE_LEN else { return false; }
+    for i in RELAY_CHALLENGE_LEN { out_challenge[i] = rem[i]; }
     return true;
 }
 
@@ -139,29 +141,46 @@ fn sign_client_auth_frame(
     return encode_client_auth_frame(pub_id, sig, out);
 }
 
+// Parses `<32B id><uvarint 64><64B sig>` at `wire[idx..]`, advancing `idx` past the signature.
+//
+// Example:
+//   wire = [<32B id>, 0x40, <64B sig>], idx = 0 -> returns true, idx = 97
+fn decode_auth_id_and_sig(
+    wire: const u8[:], idx: i64&, out_id: ib::EndpointId&, out_sig: u8[64]&,
+) -> bool {
+    let saved = idx;
+    var committed = false;
+    defer if !committed { idx = saved; };
+    var pos = idx;
+    guard pos >= 0 && pos <= wire.len else { return false; }
+    let id_tail = wire[pos..];
+    guard id_tail.len >= ib::ENDPOINT_ID_LEN else { return false; }
+    let id, ok_pk = ib::parse_endpoint_id_bytes(id_tail[..ib::ENDPOINT_ID_LEN]);
+    guard ok_pk else { return false; }
+    pos += ib::ENDPOINT_ID_LEN;
+
+    let sig_len, ok_slen = decode_postcard_uvarint_cursor(wire, pos);
+    guard ok_slen && sig_len == (RELAY_SIG_LEN as u64) && pos >= 0 && pos <= wire.len else {
+        return false;
+    }
+    let sig_tail = wire[pos..];
+    guard sig_tail.len >= RELAY_SIG_LEN else { return false; }
+    for i in RELAY_SIG_LEN { out_sig[i] = sig_tail[i]; }
+    idx = pos + RELAY_SIG_LEN;
+    out_id = id;
+    committed = true;
+    return true;
+}
+
 // Decodes a `ClientAuth` binary WebSocket handshake frame.
 //
 // Example:
 //   wire = [0x01, <32B id>, 0x40, <64B sig>] -> returns true
-fn decode_client_auth_frame(
-    wire:    const u8[:],
-    out_id:  ib::EndpointId&,
-    out_sig: u8[64]&,
-) -> bool {
+fn decode_client_auth_frame(wire: const u8[:], out_id: ib::EndpointId&, out_sig: u8[64]&) -> bool {
     var idx: i64 = 0;
     let typ, ok_t = parse_relay_frame_type(wire, idx);
     guard ok_t && typ == RelayFrameType.ClientAuth else { return false; }
-    guard wire.len - idx >= ib::ENDPOINT_ID_LEN else { return false; }
-    let id, ok_pk = ib::parse_endpoint_id_bytes(wire[idx..idx + ib::ENDPOINT_ID_LEN]);
-    guard ok_pk else { return false; }
-    idx += ib::ENDPOINT_ID_LEN;
-
-    let sig_len, ok_slen = decode_postcard_uvarint_cursor(wire, idx);
-    guard ok_slen && sig_len == (RELAY_SIG_LEN as u64) else { return false; }
-    guard wire.len - idx == RELAY_SIG_LEN else { return false; }
-    for i in RELAY_SIG_LEN { out_sig[i] = wire[idx + i]; }
-    out_id = id;
-    return true;
+    return decode_auth_id_and_sig(wire, idx, out_id, out_sig) && idx == wire.len;
 }
 
 // Decodes and cryptographically verifies a `ClientAuth` frame against `challenge` and URL scope.
@@ -183,12 +202,7 @@ fn verify_client_auth_frame(
 
 fn encode_server_confirms_auth_frame(out: u8[>..]&) -> bool {
     out.clear();
-    var committed = false;
-    defer if !committed { out.clear(); };
-    var hdr: u8[..8] = [];
-    guard rfc::encode_varint(RELAY_TAG_SERVER_CONFIRMS_AUTH, hdr) else { return false; }
-    out.append(hdr[..]);
-    committed = true;
+    guard append_relay_varint_tag(RELAY_TAG_SERVER_CONFIRMS_AUTH, out) else { out.clear(); return false; }
     return true;
 }
 
@@ -218,6 +232,20 @@ fn encode_server_denies_auth_frame(reason: const u8[:], out: u8[>..]&) -> bool {
     return true;
 }
 
+// Decodes `[varint(len)][UTF-8 reason]` tail from `tail` into `out_reason`.
+//
+// Example:
+//   tail = [0x06, "denied"] -> returns true, out_reason = "denied"
+fn decode_denies_reason_body(tail: const u8[:], out_reason: u8[..512]&) -> bool {
+    var idx: i64 = 0;
+    let rlen, ok_len = decode_postcard_uvarint_cursor(tail, idx);
+    guard ok_len && rlen <= (RELAY_AUTH_REASON_MAX as u64) else { return false; }
+    let pos = idx;
+    guard pos >= 0 && pos <= tail.len && tail.len - pos == (rlen as i64) else { return false; }
+    let msg = tail[pos..];
+    return core::validate_utf8(msg) && out_reason.try_set(msg);
+}
+
 // Decodes a `ServerDeniesAuth` frame (`[0x03][varint(len)][UTF-8 reason]`).
 //
 // Example:
@@ -228,13 +256,11 @@ fn decode_server_denies_auth_frame(wire: const u8[:], out_reason: u8[..512]&) ->
     defer if !committed { out_reason.clear(); };
     var idx: i64 = 0;
     let typ, ok_t = parse_relay_frame_type(wire, idx);
-    guard ok_t && typ == RelayFrameType.ServerDeniesAuth else { return false; }
-    let rlen, ok_len = decode_postcard_uvarint_cursor(wire, idx);
-    guard ok_len && rlen <= (RELAY_AUTH_REASON_MAX as u64) else { return false; }
-    let rlen_i = rlen as i64;
-    guard wire.len - idx == rlen_i else { return false; }
-    let msg = wire[idx..];
-    guard core::validate_utf8(msg) && out_reason.try_set(msg) else { return false; }
+    let pos = idx;
+    guard ok_t && typ == RelayFrameType.ServerDeniesAuth && pos >= 0 && pos <= wire.len else {
+        return false;
+    }
+    guard decode_denies_reason_body(wire[pos..], out_reason) else { return false; }
     committed = true;
     return true;
 }
@@ -267,10 +293,7 @@ fn encode_key_material_auth_value(
 // Example:
 //   hdr_val = base64url([32B pk, 0x40, 64B sig, 16B suffix]) -> returns true
 fn decode_key_material_auth_value(
-    hdr_val:    const u8[:],
-    out_id:     ib::EndpointId&,
-    out_sig:    u8[64]&,
-    out_suffix: u8[16]&,
+    hdr_val: const u8[:], out_id: ib::EndpointId&, out_sig: u8[64]&, out_suffix: u8[16]&,
 ) -> bool {
     guard hdr_val.len > 0 && hdr_val.len <= 256 && !hdr_val.contains_byte('=') else { return false; }
     var raw: u8[..256] = [];
@@ -278,16 +301,13 @@ fn decode_key_material_auth_value(
     guard core::base64url_decode(hdr_val, raw) else { return false; }
 
     var idx: i64 = 0;
-    guard raw.len >= ib::ENDPOINT_ID_LEN else { return false; }
-    let id, ok_pk = ib::parse_endpoint_id_bytes(raw[..ib::ENDPOINT_ID_LEN]);
-    guard ok_pk else { return false; }
-    idx = ib::ENDPOINT_ID_LEN;
-
-    let sig_len, ok_slen = decode_postcard_uvarint_cursor(raw[..], idx);
-    guard ok_slen && sig_len == (RELAY_SIG_LEN as u64) else { return false; }
-    guard raw.len - idx == RELAY_SIG_LEN + RELAY_EXPORT_SUFFIX_LEN else { return false; }
-    for i in RELAY_SIG_LEN { out_sig[i] = raw[idx + i]; }
-    for i in RELAY_EXPORT_SUFFIX_LEN { out_suffix[i] = raw[idx + RELAY_SIG_LEN + i]; }
+    var id = ib::EndpointId { .. };
+    guard decode_auth_id_and_sig(raw[..], idx, id, out_sig) else { return false; }
+    let suf_off = idx;
+    guard suf_off >= 0 && suf_off <= raw.len else { return false; }
+    let suf = raw[suf_off..];
+    guard suf.len == RELAY_EXPORT_SUFFIX_LEN else { return false; }
+    for i in RELAY_EXPORT_SUFFIX_LEN { out_suffix[i] = suf[i]; }
     out_id = id;
     return true;
 }

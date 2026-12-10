@@ -331,6 +331,47 @@ fn test_endpoint_screening_allow() {
     assert(cli_ok && srv_ok);
 }
 
+fn test_rule_alpn_zero_limit_and_decision_maps() {
+    let p_a = make_peer_id(0xA1);
+    let p_b = make_peer_id(0xA2);
+    var pol = ie::PeerPolicy { default_max_conns: 0, rate_window_ns: 1000000000, .. };
+    var rule_a = ie::PeerRule {
+        active: true, peer_id: p_a, cap_mask: ie::PEER_CAP_AGENT_RPC,
+        allow:  true, max_conns_per_window: 0, max_streams_per_window: 1, ..
+    };
+    assert(rule_a.allowed_alpn.try_set("iroh/custom-a"));
+    assert(ie::peer_policy_set_rule(pol, rule_a));
+    // Per-rule ALPN mismatch and zero conn limit rejection.
+    assert(ie::peer_policy_screen_conn(pol, p_a, TEST_ALPN, ie::PEER_CAP_AGENT_RPC, 100)
+        == ie::ScreenDecision.DenyAlpn);
+    assert(ie::peer_policy_screen_conn(pol, p_a, "iroh/custom-a", ie::PEER_CAP_AGENT_RPC, 100)
+        == ie::ScreenDecision.DenyRateLimited);
+    // Stream uses rule.max_streams_per_window = 1; missing cap fails closed.
+    assert(ie::peer_policy_screen_stream(pol, p_a, ie::PEER_CAP_AGENT_RPC, 100)
+        == ie::ScreenDecision.Allow);
+    assert(ie::peer_policy_screen_stream(pol, p_a, ie::PEER_CAP_AGENT_RPC, 100)
+        == ie::ScreenDecision.DenyRateLimited);
+    assert(ie::peer_policy_screen_stream(pol, p_a, ie::PEER_CAP_ADMIN, 100)
+        == ie::ScreenDecision.DenyMissingCap);
+    // Bucket eviction across >128 peers and backwards-clock guard.
+    pol.default_max_conns = 2;
+    assert(ie::peer_policy_allow_peer(pol, p_b, ie::PEER_CAP_AGENT_RPC, ""));
+    for k in 130 {
+        let pk = make_peer_id((0xB0 + (k % 200)) as u8);
+        let _ = ie::peer_policy_allow_peer(pol, pk, ie::PEER_CAP_AGENT_RPC, "");
+        let _ = ie::peer_policy_screen_conn(pol, pk, TEST_ALPN, ie::PEER_CAP_AGENT_RPC, 500 + (k as u64));
+    }
+    assert(ie::peer_policy_screen_conn(pol, p_b, TEST_ALPN, ie::PEER_CAP_AGENT_RPC, 1000)
+        == ie::ScreenDecision.Allow);
+    assert(ie::peer_policy_screen_conn(pol, p_b, TEST_ALPN, ie::PEER_CAP_AGENT_RPC, 900)
+        == ie::ScreenDecision.Allow);
+    assert(ie::screen_decision_close_code(ie::ScreenDecision.DenyAlpn) == ie::IROH_EP_CRYPTO_ERR_NO_ALPN);
+    assert(ie::screen_decision_close_code(ie::ScreenDecision.DenyRateLimited) == ie::IROH_EP_APP_ERR_RATE_LIMITED);
+    assert(ie::screen_decision_close_code(ie::ScreenDecision.DenyMissingCap) == ie::IROH_EP_APP_ERR_MISSING_CAP);
+    assert(ie::screen_decision_reason(ie::ScreenDecision.Allow) == "");
+    assert(ie::screen_decision_reason(ie::ScreenDecision.DenyMissingCap).len > 0);
+}
+
 fn main() {
     test_allowlist_and_deny_by_default();
     test_rule_capacity_bound();
@@ -339,5 +380,6 @@ fn main() {
     test_sliding_window_rate_limit();
     test_endpoint_screening_close_code();
     test_endpoint_screening_allow();
+    test_rule_alpn_zero_limit_and_decision_maps();
     print("IROH_PEER_FILTER_OK\n");
 }

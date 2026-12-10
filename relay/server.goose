@@ -150,54 +150,52 @@ fn calc_head_read_rem_ms(dl: const core::Deadline&, timeout_ms: u32) -> u32, boo
     return capped as u32, true;
 }
 
-fn split_relay_http_head_and_trail(
-    raw:       const u8[:],
-    end_idx:   i64,
-    out_head:  u8[..8192]&,
-    out_trail: u8[>..]&,
-) -> RelayAcceptOutcome {
-    guard end_idx <= RELAY_MAX_HTTP_HEAD_BYTES && out_head.try_set(raw[..end_idx]) else {
-        return RelayAcceptOutcome.UpgradeRequired;
-    }
+fn append_relay_http_trail(raw: const u8[:], end_idx: i64, out_trail: u8[>..]&) -> RelayAcceptOutcome {
     let trail_off = core::add_sat_i64(end_idx, 4);
-    if trail_off < raw.len {
-        guard out_trail.try_append(raw[trail_off..]) else {
-            return RelayAcceptOutcome.IoClosed;
-        }
+    if trail_off >= 0 && trail_off < raw.len {
+        guard out_trail.try_append(raw[trail_off..]) else { return RelayAcceptOutcome.IoClosed; }
     }
+    return RelayAcceptOutcome.Accepted;
+}
+
+fn split_relay_http_head_and_trail(
+    raw: const u8[:], end_idx: i64, out_head: u8[..8192]&, out_trail: u8[>..]&,
+) -> RelayAcceptOutcome {
+    guard end_idx >= 0 && end_idx <= raw.len && end_idx <= RELAY_MAX_HTTP_HEAD_BYTES &&
+        out_head.try_set(raw[..end_idx]) else { return RelayAcceptOutcome.UpgradeRequired; }
+    return append_relay_http_trail(raw, end_idx, out_trail);
+}
+
+fn read_http_head_chunk(
+    tr: net::Transport&, dl: core::Deadline, timeout_ms: u32, chunk: u8[:], raw: u8[..9216]&,
+) -> RelayAcceptOutcome {
+    let rem_ms, ok_rem = calc_head_read_rem_ms(dl, timeout_ms);
+    guard ok_rem else { return RelayAcceptOutcome.ReadTimeout; }
+    let n = tr.recv_slice(chunk, rem_ms);
+    if n == -2 { return RelayAcceptOutcome.ReadTimeout; }
+    if n <= 0 { return RelayAcceptOutcome.IoClosed; }
+    guard n <= chunk.len && raw.try_append(chunk[..n]) else { return RelayAcceptOutcome.IoClosed; }
     return RelayAcceptOutcome.Accepted;
 }
 
 // Reads a bounded HTTP/1.1 head block up to `\r\n\r\n` from TCP or TLS `tr`.
 fn read_relay_http_head(
-    tr:         net::Transport&,
-    out_head:   u8[..8192]&,
-    out_trail:  u8[>..]&,
-    timeout_ms: u32 = 5000,
+    tr: net::Transport&, out_head: u8[..8192]&, out_trail: u8[>..]&, timeout_ms: u32 = 5000,
 ) -> RelayAcceptOutcome {
     out_head.clear();
     out_trail.clear();
     var committed = false;
-    defer if !committed {
-        out_head.clear();
-        out_trail.clear();
-    };
+    defer if !committed { out_head.clear(); out_trail.clear(); };
     var raw:   u8[..9216] = [];
     var chunk: u8[1024]   = [0; 1024];
     let dl = core::deadline_after(core::millis(timeout_ms));
 
     while raw.len < RELAY_MAX_HTTP_HEAD_BYTES {
-        let rem_ms, ok_rem = calc_head_read_rem_ms(dl, timeout_ms);
-        guard ok_rem else { return RelayAcceptOutcome.ReadTimeout; }
-        let n = tr.recv_slice(chunk[..], rem_ms);
-        if n == -2 { return RelayAcceptOutcome.ReadTimeout; }
-        if n <= 0 { return RelayAcceptOutcome.IoClosed; }
-        guard raw.try_append(chunk[..n]) else { return RelayAcceptOutcome.IoClosed; }
+        let step = read_http_head_chunk(tr, dl, timeout_ms, chunk[..], raw);
+        if step != RelayAcceptOutcome.Accepted { return step; }
         let end_idx = core::fast_find_crlfcrlf(raw[..]);
         if end_idx >= 0 {
-            let split_out = split_relay_http_head_and_trail(
-                raw[..], end_idx, out_head, out_trail,
-            );
+            let split_out = split_relay_http_head_and_trail(raw[..], end_idx, out_head, out_trail);
             committed = split_out == RelayAcceptOutcome.Accepted;
             return split_out;
         }
@@ -286,46 +284,36 @@ fn finish_accepted_ws_session(
 }
 
 fn accept_relay_session_from_head(
-    tr:           net::Transport,
-    head:         const u8[:],
-    trail:        const u8[:],
-    cfg:          const RelayServerConfig&,
-    allow_access: bool,
-    out_sess:     RelayServerSession&,
-    timeout_ms:   u32,
+    tr:           net::Transport, head: const u8[:], trail: const u8[:], cfg: const RelayServerConfig&,
+    allow_access: bool, out_sess: RelayServerSession&, timeout_ms: u32,
 ) -> RelayAcceptOutcome {
     var t = tr;
+    let unauth = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let upg = "HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     if !check_server_bearer_auth(head, cfg) {
-        let unauth = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         send_http_reject_and_close(t, unauth);
         return RelayAcceptOutcome.AuthFailed;
     }
     let ver, ok_ver = pick_server_relay_version(head, cfg);
     if !ok_ver || !check_ws_upgrade_preflight(head) {
-        let upg = "HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         send_http_reject_and_close(t, upg);
         return RelayAcceptOutcome.UpgradeRequired;
     }
     var peer_id = ib::EndpointId { .. };
     let ekm_res = try_server_ekm_precheck(t, head, cfg, peer_id);
     if ekm_res == EkmPrecheckResult.Failed {
-        let unauth = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         send_http_reject_and_close(t, unauth);
         return RelayAcceptOutcome.AuthFailed;
     }
     var ws = realtime::WsConn { .. };
-    let ws_ok = realtime::ws_accept_transport(ws, t, head, trail, relay_protocol_version_str(ver));
-    if !ws_ok {
+    if !realtime::ws_accept_transport(ws, t, head, trail, relay_protocol_version_str(ver)) {
         t.close();
         return RelayAcceptOutcome.IoClosed;
     }
     var mech = RelayAuthMechanism.SignedKeyMaterial;
     if ekm_res != EkmPrecheckResult.Authed {
         let ch_out = run_server_challenge_auth_outcome(ws, ver, cfg, peer_id, timeout_ms);
-        if ch_out != RelayAcceptOutcome.Accepted {
-            realtime::ws_close(ws);
-            return ch_out;
-        }
+        if ch_out != RelayAcceptOutcome.Accepted { realtime::ws_close(ws); return ch_out; }
         mech = RelayAuthMechanism.SignedChallenge;
     }
     return finish_accepted_ws_session(ws, ver, peer_id, mech, allow_access, out_sess);
@@ -401,19 +389,23 @@ fn srv_consume_buffered_frame(
     return if is_data { 1 } else { 2 };
 }
 
-fn srv_ws_fill_rx(s: RelayServerSession&, timeout_ms: u32) -> i32 {
-    var chunk: u8[4096] = [0; 4096];
-    let n = s.tr.recv_slice(chunk[..], timeout_ms);
-    if n == -2 { return -2; }
+fn append_srv_ws_rx(s: RelayServerSession&, chunk: const u8[:], n: i32) -> i32 {
     if n <= 0 {
         s.open = false;
         return if n == 0 { 0 } else { -1 };
     }
-    guard s.rx_buf.try_append(chunk[..n]) else {
+    guard n <= chunk.len && s.rx_buf.try_append(chunk[..n]) else {
         srv_ws_close_sess(s);
         return -1;
     }
     return 1;
+}
+
+fn srv_ws_fill_rx(s: RelayServerSession&, timeout_ms: u32) -> i32 {
+    var chunk: u8[4096] = [0; 4096];
+    let n = s.tr.recv_slice(chunk[..], timeout_ms);
+    if n == -2 { return -2; }
+    return append_srv_ws_rx(s, chunk[..], n);
 }
 
 fn srv_ws_recv_frame(
@@ -453,20 +445,23 @@ fn record_hub_sent_peer(sess: RelayServerSession&, dst: const ib::EndpointId&) {
     let _ = sess.sent_to.try_push(dst);
 }
 
+fn retire_replaced_hub_session(hub: RelayServerHub&, prev: i64) {
+    guard prev >= 0 && prev < hub.sessions.len else { return; }
+    let p .= hub.sessions[prev];
+    p.active = false;
+    if p.protocol_version == RelayProtocolVersion.V1 { return; }
+    var st_wire: u8[>..] = [];
+    if encode_relay_status_frame(RelayStatusCode.SameEndpointIdConnected, 0, st_wire) {
+        var ws_scratch: u8[>..] = [];
+        let _ = srv_ws_send_binary(p, st_wire[..], ws_scratch);
+    }
+}
+
 // Registers an authenticated server session in `hub`, notifying any replaced active duplicate ID.
 fn relay_hub_add_session(hub: RelayServerHub&, sess: RelayServerSession&) -> bool {
     guard hub.sessions.len < MAX_RELAY_HUB_SESSIONS else { return false; }
     let prev = find_hub_active_idx(hub, sess.peer_id);
-    if prev >= 0 {
-        hub.sessions[prev].active = false;
-        if hub.sessions[prev].protocol_version != RelayProtocolVersion.V1 {
-            var st_wire: u8[>..] = [];
-            if encode_relay_status_frame(RelayStatusCode.SameEndpointIdConnected, 0, st_wire) {
-                var ws_scratch: u8[>..] = [];
-                let _ = srv_ws_send_binary(hub.sessions[prev], st_wire[..], ws_scratch);
-            }
-        }
-    }
+    if prev >= 0 { retire_replaced_hub_session(hub, prev); }
     hub.sessions.push(sess);
     return true;
 }
@@ -514,53 +509,101 @@ fn relay_hub_accept_transport(
     );
 }
 
-fn notify_hub_endpoint_gone(hub: RelayServerHub&, src_idx: i64, gone_wire: u8[>..]&) {
-    let src .= hub.sessions[src_idx];
-    guard encode_relay_endpoint_gone_frame(src.peer_id, gone_wire) else { return; }
-    var ws_scratch: u8[>..] = [];
-    for j in src.sent_to.len {
-        let dst_idx = find_hub_active_idx(hub, src.sent_to[j]);
-        if dst_idx >= 0 && dst_idx != src_idx {
-            let _ = srv_ws_send_binary(hub.sessions[dst_idx], gone_wire[..], ws_scratch);
-        }
+fn notify_peer_endpoint_gone(
+    hub: RelayServerHub&, peer: const ib::EndpointId&, src_idx: i64, gone: const u8[:], ws: u8[>..]&,
+) {
+    let dst_idx = find_hub_active_idx(hub, peer);
+    if dst_idx >= 0 && dst_idx < hub.sessions.len && dst_idx != src_idx {
+        let _ = srv_ws_send_binary(hub.sessions[dst_idx], gone, ws);
     }
 }
 
-fn process_hub_client_frame(
-    hub:     RelayServerHub&,
-    src_idx: i64,
-    rx:      const u8[:],
-    tx_wire: u8[>..]&,
-    ws_wire: u8[>..]&,
+fn notify_hub_endpoint_gone(hub: RelayServerHub&, src_idx: i64, gone_wire: u8[>..]&) {
+    guard src_idx >= 0 && src_idx < hub.sessions.len else { return; }
+    let src_id = hub.sessions[src_idx].peer_id;
+    let peers = hub.sessions[src_idx].sent_to;
+    guard encode_relay_endpoint_gone_frame(src_id, gone_wire) else { return; }
+    var ws_scratch: u8[>..] = [];
+    for &peer in peers {
+        notify_peer_endpoint_gone(hub, peer, src_idx, gone_wire[..], ws_scratch);
+    }
+}
+
+fn send_forwarded_hub_datagram(
+    hub: RelayServerHub&, src_idx: i64, dst_idx: i64, payload: const u8[:],
+    msg: const ClientToRelayMsg&, tx_wire: u8[>..]&, ws_wire: u8[>..]&,
 ) {
+    guard src_idx >= 0 && src_idx < hub.sessions.len && dst_idx >= 0 && dst_idx < hub.sessions.len else {
+        return;
+    }
+    let src_id = hub.sessions[src_idx].peer_id;
+    guard encode_relay_to_client_datagrams(src_id, payload, tx_wire, msg.ecn, msg.segment_size) else {
+        hub.datagrams_dropped = core::add_sat_u64(hub.datagrams_dropped, 1);
+        return;
+    }
+    guard dst_idx >= 0 && dst_idx < hub.sessions.len
+        && srv_ws_send_binary(hub.sessions[dst_idx], tx_wire[..], ws_wire) else {
+        hub.datagrams_dropped = core::add_sat_u64(hub.datagrams_dropped, 1);
+        return;
+    }
+    hub.datagrams_forwarded = core::add_sat_u64(hub.datagrams_forwarded, 1);
+    hub.bytes_forwarded = core::add_sat_u64(hub.bytes_forwarded, payload.len as u64);
+    if src_idx < hub.sessions.len { record_hub_sent_peer(hub.sessions[src_idx], msg.dst_id); }
+}
+
+fn forward_hub_datagrams(
+    hub: RelayServerHub&, src_idx: i64, rx: const u8[:],
+    msg: const ClientToRelayMsg&, tx_wire: u8[>..]&, ws_wire: u8[>..]&,
+) {
+    let dst_idx = find_hub_active_idx(hub, msg.dst_id);
+    guard dst_idx >= 0 && dst_idx < hub.sessions.len else {
+        hub.datagrams_dropped = core::add_sat_u64(hub.datagrams_dropped, 1);
+        return;
+    }
+    let off = msg.payload_off;
+    let plen = msg.payload_len;
+    guard off >= 0 && plen >= 0 && off <= rx.len else { return; }
+    let tail = rx[off..];
+    guard plen <= tail.len else { return; }
+    send_forwarded_hub_datagram(hub, src_idx, dst_idx, tail[..plen], msg, tx_wire, ws_wire);
+}
+
+fn process_hub_client_frame(
+    hub: RelayServerHub&, src_idx: i64, rx: const u8[:], tx_wire: u8[>..]&, ws_wire: u8[>..]&,
+) {
+    guard src_idx >= 0 && src_idx < hub.sessions.len else { return; }
     let msg, ok_dec = decode_client_to_relay_msg(rx);
     guard ok_dec else { return; }
     if msg.kind == ClientToRelayKind.Ping {
         hub.pings_received = core::add_sat_u64(hub.pings_received, 1);
-        if encode_relay_pong_frame(msg.ping_data, tx_wire) &&
-            srv_ws_send_binary(hub.sessions[src_idx], tx_wire[..], ws_wire)
-        {
+        guard encode_relay_pong_frame(msg.ping_data, tx_wire) else { return; }
+        guard src_idx >= 0 && src_idx < hub.sessions.len else { return; }
+        if srv_ws_send_binary(hub.sessions[src_idx], tx_wire[..], ws_wire) {
             hub.pongs_sent = core::add_sat_u64(hub.pongs_sent, 1);
         }
         return;
     }
-    guard msg.kind == ClientToRelayKind.Datagrams else { return; }
-    let dst_idx = find_hub_active_idx(hub, msg.dst_id);
-    guard dst_idx >= 0 else {
-        hub.datagrams_dropped = core::add_sat_u64(hub.datagrams_dropped, 1);
-        return;
+    if msg.kind == ClientToRelayKind.Datagrams {
+        forward_hub_datagrams(hub, src_idx, rx, msg, tx_wire, ws_wire);
     }
-    let src_id = hub.sessions[src_idx].peer_id;
-    let payload = rx[msg.payload_off..msg.payload_off + msg.payload_len];
-    if encode_relay_to_client_datagrams(src_id, payload, tx_wire, msg.ecn, msg.segment_size) &&
-        srv_ws_send_binary(hub.sessions[dst_idx], tx_wire[..], ws_wire)
-    {
-        hub.datagrams_forwarded = core::add_sat_u64(hub.datagrams_forwarded, 1);
-        hub.bytes_forwarded = core::add_sat_u64(hub.bytes_forwarded, payload.len as u64);
-        record_hub_sent_peer(hub.sessions[src_idx], msg.dst_id);
-        return;
+}
+
+fn step_single_hub_session(
+    hub:             RelayServerHub&, i: i64, op: u8&, rx: u8[>..]&, tx_wire: u8[>..]&, ws_wire: u8[>..]&,
+    poll_timeout_ms: u32,
+) -> i64 {
+    guard i >= 0 && i < hub.sessions.len && hub.sessions[i].open else { return 0; }
+    let rc = srv_ws_recv_frame(hub.sessions[i], op, rx, poll_timeout_ms);
+    if rc == 1 && op == rfc::WS_OPCODE_BINARY {
+        process_hub_client_frame(hub, i, rx[..], tx_wire, ws_wire);
+        return 1;
     }
-    hub.datagrams_dropped = core::add_sat_u64(hub.datagrams_dropped, 1);
+    if rc == -2 || rc == 1 { return 1; }
+    if i < hub.sessions.len {
+        srv_ws_close_sess(hub.sessions[i]);
+        notify_hub_endpoint_gone(hub, i, tx_wire);
+    }
+    return 0;
 }
 
 // Polls every open session in `hub`, forwarding datagrams/pings and emitting `EndpointGone`.
@@ -571,25 +614,15 @@ fn relay_hub_step(hub: RelayServerHub&, poll_timeout_ms: u32 = 5) -> i64 {
     var rx:           u8[>..] = [];
     var tx_wire:      u8[>..] = [];
     var ws_wire:      u8[>..] = [];
-    for i in hub.sessions.len {
-        if !hub.sessions[i].open { continue; }
-        let rc = srv_ws_recv_frame(hub.sessions[i], op, rx, poll_timeout_ms);
-        if rc == 1 && op == rfc::WS_OPCODE_BINARY {
-            process_hub_client_frame(hub, i, rx[..], tx_wire, ws_wire);
-            active_count += 1;
-        } else if rc == -2 || rc == 1 {
-            active_count += 1;
-        } else {
-            srv_ws_close_sess(hub.sessions[i]);
-            notify_hub_endpoint_gone(hub, i, tx_wire);
-        }
+    let count = hub.sessions.len;
+    for i in count {
+        if i >= hub.sessions.len { break; }
+        active_count += step_single_hub_session(hub, i, op, rx, tx_wire, ws_wire, poll_timeout_ms);
     }
     return active_count;
 }
 
 // Closes all relay server sessions inside `hub`.
 fn relay_hub_close_all(hub: RelayServerHub&) {
-    for i in hub.sessions.len {
-        if hub.sessions[i].open { srv_ws_close_sess(hub.sessions[i]); }
-    }
+    for &s in hub.sessions { if s.open { srv_ws_close_sess(s); } }
 }

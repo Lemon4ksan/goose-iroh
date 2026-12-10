@@ -259,6 +259,14 @@ fn parse_relay_status_code(raw: const u8[:]) -> RelayStatusCode, u8, bool {
     return st, b, true;
 }
 
+fn append_relay_varint_tag(tag: u64, out: u8[>..]&) -> bool {
+    if tag < 64 { out.push(tag as u8); return true; }
+    var hdr: u8[..8] = [];
+    guard rfc::encode_varint(tag, hdr) else { return false; }
+    out.append(hdr[..]);
+    return true;
+}
+
 fn encode_relay_datagram_body(
     tag:          u64,
     id:           const ib::EndpointId&,
@@ -268,64 +276,35 @@ fn encode_relay_datagram_body(
     out:          u8[>..]&,
 ) -> bool {
     out.clear();
-    var committed = false;
-    defer if !committed { out.clear(); };
     let extra_len = 32 + 1 + (if segment_size > 0 { 2 } else { 0 });
     guard payload.len > 0 && extra_len + payload.len < RELAY_MAX_PACKET_SIZE else { return false; }
 
-    var hdr: u8[..40] = [];
-    guard rfc::encode_varint(tag, hdr) else { return false; }
-    for b in id.bytes { hdr.push(b); }
-    hdr.push(ecn & 0x03);
-    if segment_size > 0 {
-        hdr.push(((segment_size >> 8) & 0xFF) as u8);
-        hdr.push((segment_size & 0xFF) as u8);
-    }
-    out.append(hdr[..]);
+    guard append_relay_varint_tag(tag, out) else { out.clear(); return false; }
+    out.append(id.bytes[..]);
+    out.push(ecn & 0x03);
+    if segment_size > 0 { core::append_u16_be(out, segment_size); }
     out.append(payload);
-    committed = true;
     return true;
 }
 
 fn encode_client_to_relay_datagrams(
-    dst_id:       const ib::EndpointId&,
-    payload:      const u8[:],
-    out:          u8[>..]&,
-    ecn:          u8  = 0,
-    segment_size: u16 = 0,
+    dst_id: const ib::EndpointId&, payload: const u8[:], out: u8[>..]&, ecn: u8 = 0, seg: u16 = 0,
 ) -> bool {
-    let tag = if segment_size > 0 {
-        RELAY_TAG_CLIENT_TO_RELAY_BATCH
-    } else {
-        RELAY_TAG_CLIENT_TO_RELAY_DGRAM
-    };
-    return encode_relay_datagram_body(tag, dst_id, payload, ecn, segment_size, out);
+    let tag = if seg > 0 { RELAY_TAG_CLIENT_TO_RELAY_BATCH } else { RELAY_TAG_CLIENT_TO_RELAY_DGRAM };
+    return encode_relay_datagram_body(tag, dst_id, payload, ecn, seg, out);
 }
 
 fn encode_relay_to_client_datagrams(
-    remote_id:    const ib::EndpointId&,
-    payload:      const u8[:],
-    out:          u8[>..]&,
-    ecn:          u8  = 0,
-    segment_size: u16 = 0,
+    remote_id: const ib::EndpointId&, payload: const u8[:], out: u8[>..]&, ecn: u8 = 0, seg: u16 = 0,
 ) -> bool {
-    let tag = if segment_size > 0 {
-        RELAY_TAG_RELAY_TO_CLIENT_BATCH
-    } else {
-        RELAY_TAG_RELAY_TO_CLIENT_DGRAM
-    };
-    return encode_relay_datagram_body(tag, remote_id, payload, ecn, segment_size, out);
+    let tag = if seg > 0 { RELAY_TAG_RELAY_TO_CLIENT_BATCH } else { RELAY_TAG_RELAY_TO_CLIENT_DGRAM };
+    return encode_relay_datagram_body(tag, remote_id, payload, ecn, seg, out);
 }
 
 fn encode_relay_ping_or_pong(tag: u64, data: const u8[8]&, out: u8[>..]&) -> bool {
     out.clear();
-    var committed = false;
-    defer if !committed { out.clear(); };
-    var buf: u8[..16] = [];
-    guard rfc::encode_varint(tag, buf) else { return false; }
-    for b in data { buf.push(b); }
-    out.append(buf[..]);
-    committed = true;
+    guard append_relay_varint_tag(tag, out) else { out.clear(); return false; }
+    out.append(data[..]);
     return true;
 }
 
@@ -339,60 +318,59 @@ fn encode_relay_pong_frame(data: const u8[8]&, out: u8[>..]&) -> bool {
 
 fn encode_relay_endpoint_gone_frame(id: const ib::EndpointId&, out: u8[>..]&) -> bool {
     out.clear();
-    var committed = false;
-    defer if !committed { out.clear(); };
-    var buf: u8[..40] = [];
-    guard rfc::encode_varint(RELAY_TAG_ENDPOINT_GONE, buf) else { return false; }
-    for b in id.bytes { buf.push(b); }
-    out.append(buf[..]);
-    committed = true;
+    guard append_relay_varint_tag(RELAY_TAG_ENDPOINT_GONE, out) else { out.clear(); return false; }
+    out.append(id.bytes[..]);
     return true;
 }
 
 fn encode_relay_health_frame(problem: const u8[:], out: u8[>..]&) -> bool {
     out.clear();
-    var committed = false;
-    defer if !committed { out.clear(); };
     guard problem.len <= RELAY_MAX_PACKET_SIZE && core::validate_utf8(problem) else { return false; }
-    var tag_buf: u8[..8] = [];
-    guard rfc::encode_varint(RELAY_TAG_HEALTH, tag_buf) else { return false; }
-    out.append(tag_buf[..]);
+    guard append_relay_varint_tag(RELAY_TAG_HEALTH, out) else { out.clear(); return false; }
     out.append(problem);
-    committed = true;
     return true;
 }
 
 fn encode_relay_restarting_frame(reconnect_in_ms: u32, try_for_ms: u32, out: u8[>..]&) -> bool {
     out.clear();
-    var committed = false;
-    defer if !committed { out.clear(); };
-    var b = core::builder_init();
-    var hdr: u8[..8] = [];
-    guard rfc::encode_varint(RELAY_TAG_RESTARTING, hdr) else { return false; }
-    core::put_bytes(b, hdr[..]);
-    core::put_u32(b, reconnect_in_ms);
-    core::put_u32(b, try_for_ms);
-    out.append(b.buf[..]);
-    committed = true;
+    guard append_relay_varint_tag(RELAY_TAG_RESTARTING, out) else { out.clear(); return false; }
+    var times: u8[8] = [0; 8];
+    core::write_be_u32_at(times[..], 0, reconnect_in_ms);
+    core::write_be_u32_at(times[..], 4, try_for_ms);
+    out.append(times[..]);
     return true;
 }
 
 fn encode_relay_status_frame(st: RelayStatusCode, unknown_raw: u8, out: u8[>..]&) -> bool {
     out.clear();
-    var committed = false;
-    defer if !committed { out.clear(); };
     let b: u8 = match st {
         Healthy => 0,
         SameEndpointIdConnected => 1,
         RateLimited => 2,
         Unknown => unknown_raw,
     };
-    var buf: u8[..8] = [];
-    guard rfc::encode_varint(RELAY_TAG_STATUS, buf) else { return false; }
-    buf.push(b);
-    out.append(buf[..]);
-    committed = true;
+    guard append_relay_varint_tag(RELAY_TAG_STATUS, out) else { out.clear(); return false; }
+    out.push(b);
     return true;
+}
+
+// Reads `[endpoint_id(32)][ecn(1)][opt u16 seg_size]` from `cur` for a relay datagram.
+//
+// Example:
+//   read_datagram_meta(cur, false) -> (id, ecn, 0, true)
+fn read_datagram_meta(cur: core::ByteCursor&, is_batch: bool) -> ib::EndpointId, u8, u16, bool {
+    let id_slice, ok_id = core::read_bytes(cur, ib::ENDPOINT_ID_LEN);
+    guard ok_id else { return ib::EndpointId { .. }, 0, 0, false; }
+    let id, ok_pk = ib::parse_endpoint_id_bytes(id_slice);
+    let ecn_raw, ok_ecn = core::read_u8(cur);
+    guard ok_pk && ok_ecn else { return ib::EndpointId { .. }, 0, 0, false; }
+    var seg_size: u16 = 0;
+    if is_batch {
+        let seg, ok_seg = core::read_u16(cur);
+        guard ok_seg else { return ib::EndpointId { .. }, 0, 0, false; }
+        seg_size = seg;
+    }
+    return id, ecn_raw & 0x03, seg_size, true;
 }
 
 // Parses `<32B id><1B ECN>[<2B segment_size>]<payload>` inside `wire[off..]`.
@@ -405,25 +383,15 @@ fn decode_relay_datagram_fields(
     off:      i64,
     is_batch: bool,
 ) -> ib::EndpointId, u8, u16, i64, i64, bool {
-    var cur = core::cursor_from(wire[off..]);
-    let id_slice, ok_id = core::read_bytes(cur, ib::ENDPOINT_ID_LEN);
-    guard ok_id else { return ib::EndpointId { .. }, 0, 0, 0, 0, false; }
-    let id, ok_pk = ib::parse_endpoint_id_bytes(id_slice);
-    guard ok_pk else { return ib::EndpointId { .. }, 0, 0, 0, 0, false; }
-
-    let ecn_raw, ok_ecn = core::read_u8(cur);
-    guard ok_ecn else { return ib::EndpointId { .. }, 0, 0, 0, 0, false; }
-
-    var seg_size: u16 = 0;
-    if is_batch {
-        let seg, ok_seg = core::read_u16(cur);
-        guard ok_seg else { return ib::EndpointId { .. }, 0, 0, 0, 0, false; }
-        seg_size = seg;
+    guard off >= 0 && off <= wire.len else {
+        return ib::EndpointId { .. }, 0, 0, 0, 0, false;
     }
-    let header_consumed = wire[off..].len - core::cursor_len(cur);
-    let payload_off = off + header_consumed;
-    let payload_len = wire.len - payload_off;
-    return id, ecn_raw & 0x03, seg_size, payload_off, payload_len, true;
+    var cur = core::cursor_from(wire[off..]);
+    let id, ecn, seg_size, ok = read_datagram_meta(cur, is_batch);
+    guard ok else { return ib::EndpointId { .. }, 0, 0, 0, 0, false; }
+    let payload_len = core::cursor_len(cur);
+    let payload_off = wire.len - payload_len;
+    return id, ecn, seg_size, payload_off, payload_len, true;
 }
 
 fn copy_8_bytes(src: const u8[:], dst: u8[8]&) -> bool {
@@ -447,24 +415,9 @@ fn decode_relay_restarting_fields(rem: const u8[:], out: RelayToClientMsg&) -> b
     return true;
 }
 
-// Decodes non-datagram control frames (`EndpointGone`, `Ping`/`Pong`, `Health`, `Restarting`, `Status`).
-//
-// Example:
-//   typ = RelayFrameType.Status, proto_ver = V2, rem = [0x01] -> returns true
-fn decode_relay_to_client_ctrl(
-    typ:       RelayFrameType,
-    proto_ver: RelayProtocolVersion,
-    idx:       i64,
-    rem:       const u8[:],
-    out:       RelayToClientMsg&,
+fn decode_relay_ping_pong_or_meta(
+    typ: RelayFrameType, proto_ver: RelayProtocolVersion, idx: i64, rem: const u8[:], out: RelayToClientMsg&,
 ) -> bool {
-    if typ == RelayFrameType.EndpointGone {
-        let id, ok_id = ib::parse_endpoint_id_bytes(rem);
-        guard ok_id else { return false; }
-        out.kind = RelayToClientKind.EndpointGone;
-        out.remote_id = id;
-        return true;
-    }
     if typ == RelayFrameType.Ping || typ == RelayFrameType.Pong {
         guard copy_8_bytes(rem, out.ping_data) else { return false; }
         out.kind = if typ == RelayFrameType.Ping { RelayToClientKind.Ping } else { RelayToClientKind.Pong };
@@ -477,18 +430,31 @@ fn decode_relay_to_client_ctrl(
         out.payload_len = rem.len;
         return true;
     }
-    if typ == RelayFrameType.Restarting {
-        return decode_relay_restarting_fields(rem, out);
-    }
-    if typ == RelayFrameType.Status && proto_ver != RelayProtocolVersion.V1 {
-        let st, raw_b, ok_s = parse_relay_status_code(rem);
-        guard ok_s else { return false; }
-        out.kind = RelayToClientKind.Status;
-        out.status_code = st;
-        out.status_raw = raw_b;
+    guard typ == RelayFrameType.Status && proto_ver != RelayProtocolVersion.V1 else { return false; }
+    let st, raw_b, ok_s = parse_relay_status_code(rem);
+    guard ok_s else { return false; }
+    out.kind = RelayToClientKind.Status;
+    out.status_code = st;
+    out.status_raw = raw_b;
+    return true;
+}
+
+// Decodes non-datagram control frames (`EndpointGone`, `Ping`/`Pong`, `Health`, `Restarting`, `Status`).
+//
+// Example:
+//   typ = RelayFrameType.Status, proto_ver = V2, rem = [0x01] -> returns true
+fn decode_relay_to_client_ctrl(
+    typ: RelayFrameType, proto_ver: RelayProtocolVersion, idx: i64, rem: const u8[:], out: RelayToClientMsg&,
+) -> bool {
+    if typ == RelayFrameType.EndpointGone {
+        let id, ok_id = ib::parse_endpoint_id_bytes(rem);
+        guard ok_id else { return false; }
+        out.kind = RelayToClientKind.EndpointGone;
+        out.remote_id = id;
         return true;
     }
-    return false;
+    if typ == RelayFrameType.Restarting { return decode_relay_restarting_fields(rem, out); }
+    return decode_relay_ping_pong_or_meta(typ, proto_ver, idx, rem, out);
 }
 
 // Decodes a binary server-to-client WebSocket relay frame under `proto_ver`.
@@ -499,7 +465,9 @@ fn decode_relay_to_client_msg(wire: const u8[:], proto_ver: RelayProtocolVersion
     var out = RelayToClientMsg { .. };
     var idx: i64 = 0;
     let typ, ok_t = parse_relay_frame_type(wire, idx);
-    guard ok_t && (wire.len - idx) <= RELAY_MAX_PACKET_SIZE else { return out, false; }
+    guard ok_t && idx >= 0 && idx <= wire.len && (wire.len - idx) <= RELAY_MAX_PACKET_SIZE else {
+        return out, false;
+    }
 
     if typ == RelayFrameType.RelayToClientDatagram || typ == RelayFrameType.RelayToClientDatagramBatch {
         let id, ecn, seg, p_off, p_len, ok_d = decode_relay_datagram_fields(
@@ -518,6 +486,27 @@ fn decode_relay_to_client_msg(wire: const u8[:], proto_ver: RelayProtocolVersion
     return out, ok_ctrl;
 }
 
+// Populates `out` from `wire[off..]` for `ClientToRelayDatagram` / `ClientToRelayDatagramBatch`.
+//
+// Example:
+//   decode_client_datagram_msg(wire, 1, false, out) -> true
+fn decode_client_datagram_msg(
+    wire:     const u8[:],
+    off:      i64,
+    is_batch: bool,
+    out:      ClientToRelayMsg&,
+) -> bool {
+    let id, ecn, seg, p_off, p_len, ok_d = decode_relay_datagram_fields(wire, off, is_batch);
+    guard ok_d else { return false; }
+    out.kind = ClientToRelayKind.Datagrams;
+    out.dst_id = id;
+    out.ecn = ecn;
+    out.segment_size = seg;
+    out.payload_off = p_off;
+    out.payload_len = p_len;
+    return true;
+}
+
 // Decodes a binary client-to-relay WebSocket frame (`ClientToRelayDatagram*`, `Ping`, `Pong`).
 //
 // Example:
@@ -527,19 +516,12 @@ fn decode_client_to_relay_msg(wire: const u8[:]) -> ClientToRelayMsg, bool {
     guard wire.len <= RELAY_MAX_PACKET_SIZE else { return out, false; }
     var idx: i64 = 0;
     let typ, ok_t = parse_relay_frame_type(wire, idx);
-    guard ok_t else { return out, false; }
+    guard ok_t && idx >= 0 && idx <= wire.len else { return out, false; }
     if typ == RelayFrameType.ClientToRelayDatagram || typ == RelayFrameType.ClientToRelayDatagramBatch {
-        let id, ecn, seg, p_off, p_len, ok_d = decode_relay_datagram_fields(
-            wire, idx, typ == RelayFrameType.ClientToRelayDatagramBatch,
+        let ok_d = decode_client_datagram_msg(
+            wire, idx, typ == RelayFrameType.ClientToRelayDatagramBatch, out,
         );
-        guard ok_d else { return out, false; }
-        out.kind = ClientToRelayKind.Datagrams;
-        out.dst_id = id;
-        out.ecn = ecn;
-        out.segment_size = seg;
-        out.payload_off = p_off;
-        out.payload_len = p_len;
-        return out, true;
+        return out, ok_d;
     }
     if typ == RelayFrameType.Ping || typ == RelayFrameType.Pong {
         guard copy_8_bytes(wire[idx..], out.ping_data) else { return out, false; }

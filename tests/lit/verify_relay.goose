@@ -792,6 +792,59 @@ fn parse_cli_port(raw: const u8[:]) -> u16 {
     return port as u16;
 }
 
+fn test_relay_control_and_uvarint_edges() {
+    let seed9: u8[32] = [9; 32];
+    let sk, _ = ib::secret_key_from_bytes(seed9[..]);
+    let peer = ib::secret_key_public(sk);
+    var wire: u8[>..] = [];
+
+    // Health UTF-8 validation & endpoint_gone/restarting roundtrips and rejections.
+    let bad_utf8: u8[2] = [0xFF, 0xFE];
+    assert(!ir::encode_relay_health_frame(bad_utf8[..], wire));
+    assert(ir::encode_relay_restarting_frame(120, 4500, wire));
+    let rm, ok_rm = ir::decode_relay_to_client_msg(wire[..], ir::RelayProtocolVersion.V3);
+    assert(ok_rm && rm.kind == ir::RelayToClientKind.Restarting);
+    assert(rm.reconnect_in_ms == 120 && rm.try_for_ms == 4500);
+    let _, bad_rm = ir::decode_relay_to_client_msg(wire[..wire.len - 1], ir::RelayProtocolVersion.V3);
+    assert(!bad_rm);
+
+    assert(ir::encode_relay_endpoint_gone_frame(peer, wire));
+    let gm, ok_gm = ir::decode_relay_to_client_msg(wire[..], ir::RelayProtocolVersion.V2);
+    assert(ok_gm && gm.kind == ir::RelayToClientKind.EndpointGone);
+    assert(core::ct_eq_bytes(gm.remote_id.bytes[..], peer.bytes[..]));
+    wire[1] = 0xFF;
+    let _, bad_gm = ir::decode_relay_to_client_msg(wire[..], ir::RelayProtocolVersion.V2);
+    assert(!bad_gm);
+
+    assert(ir::encode_relay_status_frame(ir::RelayStatusCode.Unknown, 99, wire));
+    let sm, ok_sm = ir::decode_relay_to_client_msg(wire[..], ir::RelayProtocolVersion.V3);
+    assert(ok_sm && sm.status_code == ir::RelayStatusCode.Unknown && sm.status_raw == 99);
+    wire.push(0x00);
+    let _, bad_sm = ir::decode_relay_to_client_msg(wire[..], ir::RelayProtocolVersion.V3);
+    assert(!bad_sm);
+
+    // Client-to-relay Ping/Pong exact 8-byte guard and wrong-direction tag rejection.
+    let ping_d: u8[8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    assert(ir::encode_relay_ping_frame(ping_d, wire));
+    let pm, ok_pm = ir::decode_client_to_relay_msg(wire[..]);
+    assert(ok_pm && pm.kind == ir::ClientToRelayKind.Ping);
+    let _, bad_pm = ir::decode_client_to_relay_msg(wire[..wire.len - 1]);
+    assert(!bad_pm);
+    assert(ir::encode_relay_pong_frame(ping_d, wire));
+    let qm, ok_qm = ir::decode_client_to_relay_msg(wire[..]);
+    assert(ok_qm && qm.kind == ir::ClientToRelayKind.Pong);
+
+    // Postcard uvarint 10th-byte overflow (b=2) and truncated EOF rollback checks.
+    let trunc_uv: u8[2] = [0x80, 0x80];
+    var idx: i64 = 1;
+    let _, ok_tuv = ir::decode_postcard_uvarint_cursor(trunc_uv[..], idx);
+    assert(!ok_tuv && idx == 1);
+    let ovf_b2: u8[10] = [0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x02];
+    idx = 0;
+    let _, ok_ovf = ir::decode_postcard_uvarint_cursor(ovf_b2[..], idx);
+    assert(!ok_ovf && idx == 0);
+}
+
 fn main() {
     let argv = args();
     if argv.len == 4 && argv[1] == "--write-test-pem" {
@@ -816,5 +869,6 @@ fn main() {
     test_relay_handshake_codecs_and_auth();
     test_relay_ws_challenge_and_wss_ekm();
     test_relay_hub_accept_outcomes();
+    test_relay_control_and_uvarint_edges();
     print("IROH_RELAY_OK\n");
 }

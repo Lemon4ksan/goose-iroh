@@ -124,19 +124,15 @@ struct Endpoint {
 
 fn is_valid_alpn_wire(alpn_wire: const u8[:]) -> bool {
     guard alpn_wire.len <= 255 else { return false; }
-    var cursor: i64 = 0;
+    var cur = core::cursor_from(alpn_wire);
     for _ in alpn_wire.len {
-        if cursor >= alpn_wire.len { break; }
-        let llen = alpn_wire[cursor] as i64;
-        guard llen > 0 && llen <= 254 && llen <= alpn_wire.len - cursor - 1 else {
-            return false;
-        }
-        let start = cursor + 1;
-        let end = start + llen;
-        guard !core::contains_byte(alpn_wire[start..end], ',') else { return false; }
-        cursor = end;
+        if core::cursor_len(cur) == 0 { break; }
+        let llen, ok_l = core::read_u8(cur);
+        guard ok_l && llen > 0 && llen <= 254 else { return false; }
+        let item, ok_s = core::read_bytes(cur, llen);
+        guard ok_s && !core::contains_byte(item, ',') else { return false; }
     }
-    return cursor == alpn_wire.len;
+    return core::cursor_len(cur) == 0;
 }
 
 fn is_unspecified_ip(ip: const core::IpAddr&) -> bool {
@@ -492,7 +488,7 @@ fn step_ep_udp_rx(ep: Endpoint&, now_ns: u64) {
         if got == -2 {
             break;
         }
-        if got <= 0 || peer_len <= 0 || peer_len > 128 {
+        if got <= 0 || got > rx_buf.len || peer_len <= 0 || peer_len > 128 {
             continue;
         }
         let canon_addr, ok_ip = net::canonicalize_udp_peer_ip(peer_ip[..peer_len]);
@@ -506,27 +502,29 @@ fn step_ep_udp_rx(ep: Endpoint&, now_ns: u64) {
     }
 }
 
+fn feed_ep_relay_datagram(
+    ep: Endpoint&, ev: const ir::RelayToClientMsg&, rx_buf: const u8[:], vloc_ip: u8[..64]&, now_ns: u64,
+) {
+    guard ev.kind == ir::RelayToClientKind.Datagrams else { return; }
+    guard alloc_or_get_relay_route(ep.relay_routes, ev.remote_id, vloc_ip) else { return; }
+    let off = ev.payload_off;
+    let plen = ev.payload_len;
+    guard off >= 0 && plen >= 0 && off <= rx_buf.len else { return; }
+    let tail = rx_buf[off..];
+    guard plen <= tail.len else { return; }
+    let _ = quic::quic_endpoint_feed_datagram(
+        ep.quic, tail[..plen], vloc_ip[..], IROH_RELAY_VLOC_PORT, now_ns,
+    );
+}
+
 fn step_ep_relay_rx_once(
-    ep:      Endpoint&,
-    now_ns:  u64,
-    ev:      ir::RelayToClientMsg&,
-    rx_buf:  u8[>..]&,
-    vloc_ip: u8[..64]&,
+    ep: Endpoint&, now_ns: u64, ev: ir::RelayToClientMsg&, rx_buf: u8[>..]&, vloc_ip: u8[..64]&,
 ) -> bool {
     guard relay_rx_ready(ep) else { return false; }
     let rc = ir::relay_client_recv(ep.relay_client, 5, ev, rx_buf);
     if rc == -2 { return false; }
-    if rc <= 0 {
-        ep.relay_connected = false;
-        return false;
-    }
-    if ev.kind == ir::RelayToClientKind.Datagrams &&
-        alloc_or_get_relay_route(ep.relay_routes, ev.remote_id, vloc_ip) {
-        let dgram = rx_buf[ev.payload_off..ev.payload_off + ev.payload_len];
-        let _ = quic::quic_endpoint_feed_datagram(
-            ep.quic, dgram, vloc_ip[..], IROH_RELAY_VLOC_PORT, now_ns,
-        );
-    }
+    if rc <= 0 { ep.relay_connected = false; return false; }
+    feed_ep_relay_datagram(ep, ev, rx_buf[..], vloc_ip, now_ns);
     return true;
 }
 
@@ -540,20 +538,11 @@ fn step_ep_relay_rx(ep: Endpoint&, now_ns: u64) {
     }
 }
 
-fn send_ep_outbound_dgram(
-    ep:       Endpoint&,
-    dst_ip:   const u8[:],
-    dst_port: u16,
-    pkt:      const u8[:],
-) -> i32 {
+fn send_ep_outbound_dgram(ep: Endpoint&, dst_ip: const u8[:], dst_port: u16, pkt: const u8[:]) -> i32 {
     var peer_id = iroh_base::EndpointId { .. };
     if resolve_relay_route_peer(ep.relay_routes, dst_ip, dst_port, peer_id) {
         guard ep.relay_connected else { return -1; }
-        return if ir::relay_client_send_datagram(ep.relay_client, peer_id, pkt) {
-            pkt.len as i32
-        } else {
-            -1
-        };
+        return if ir::relay_client_send_datagram(ep.relay_client, peer_id, pkt) { pkt.len as i32 } else { -1 };
     }
     guard ep.sock_fd > 0 else { return -1; }
     return net::udp_sendto_dual(ep.sock_fd, pkt, dst_ip, dst_port);
@@ -561,17 +550,26 @@ fn send_ep_outbound_dgram(
 
 fn flush_ep_pending_tx(ep: Endpoint&) -> bool {
     guard ep.has_pending_tx else { return true; }
-    let sent = send_ep_outbound_dgram(
-        ep, ep.pending_tx_ip[..], ep.pending_tx_port, ep.pending_tx_pkt[..],
-    );
-    if sent == -2 {
-        return false;
-    }
-    if sent < 0 {
-        ep.tx_errors = core::add_sat_u64(ep.tx_errors, 1);
-    }
+    let sent = send_ep_outbound_dgram(ep, ep.pending_tx_ip[..], ep.pending_tx_port, ep.pending_tx_pkt[..]);
+    if sent == -2 { return false; }
+    if sent < 0 { ep.tx_errors = core::add_sat_u64(ep.tx_errors, 1); }
     ep.has_pending_tx = false;
     ep.pending_tx_pkt.clear();
+    return true;
+}
+
+fn dispatch_ep_tx_pkt(
+    ep: Endpoint&, pkt: const u8[:], dst_ip: const u8[:], dst_port: u16, tx_errs: i64&,
+) -> bool {
+    let sent = send_ep_outbound_dgram(ep, dst_ip, dst_port, pkt);
+    if sent == -2 {
+        if ep.pending_tx_pkt.try_set(pkt) && ep.pending_tx_ip.try_set(dst_ip) {
+            ep.pending_tx_port = dst_port;
+            ep.has_pending_tx = true;
+        }
+        return false;
+    }
+    if sent < 0 { tx_errs += 1; }
     return true;
 }
 
@@ -584,20 +582,8 @@ fn step_ep_udp_tx(ep: Endpoint&, now_ns: u64) {
     defer if tx_errs > 0 { ep.tx_errors = core::add_sat_u64(ep.tx_errors, tx_errs as u64); };
 
     for _ in IROH_EP_UDP_BATCH_MAX {
-        if !quic::quic_endpoint_poll_transmit(ep.quic, now_ns, pkt, dst_ip, dst_port) {
-            break;
-        }
-        let sent = send_ep_outbound_dgram(ep, dst_ip[..], dst_port, pkt[..]);
-        if sent == -2 {
-            if ep.pending_tx_pkt.try_set(pkt[..]) && ep.pending_tx_ip.try_set(dst_ip[..]) {
-                ep.pending_tx_port = dst_port;
-                ep.has_pending_tx = true;
-            }
-            return;
-        }
-        if sent < 0 {
-            tx_errs += 1;
-        }
+        if !quic::quic_endpoint_poll_transmit(ep.quic, now_ns, pkt, dst_ip, dst_port) { break; }
+        if !dispatch_ep_tx_pkt(ep, pkt[..], dst_ip[..], dst_port, tx_errs) { return; }
     }
 }
 

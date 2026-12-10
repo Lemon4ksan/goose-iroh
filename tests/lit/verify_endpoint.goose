@@ -384,11 +384,46 @@ fn test_family_selection_and_config_bounds() {
     assert(st_c.connected && st_s.incoming);
 }
 
+fn test_alpn_wire_and_relay_route_edges() {
+    // Rejects >255B ALPN wire, zero-length label, comma label, and truncated label.
+    var over_buf: u8[256] = [1; 256];
+    assert(!ie::is_valid_alpn_wire(over_buf[..]));
+
+    var bad_trunc = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_udp: false, .. };
+    assert(bad_trunc.alpn_wire.try_push(5) && bad_trunc.alpn_wire.try_append("ab"));
+    let _, e_trunc = ie::endpoint_bind(bad_trunc);
+    assert(e_trunc == ie::IrohEndpointError.InvalidConfig);
+
+    var bad_zero = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_udp: false, .. };
+    assert(bad_zero.alpn_wire.try_push(0));
+    let _, e_zero = ie::endpoint_bind(bad_zero);
+    assert(e_zero == ie::IrohEndpointError.InvalidConfig);
+
+    var bad_comma = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_udp: false, .. };
+    assert(bad_comma.alpn_wire.try_push(3) && bad_comma.alpn_wire.try_append("a,b"));
+    let _, e_comma = ie::endpoint_bind(bad_comma);
+    assert(e_comma == ie::IrohEndpointError.InvalidConfig);
+
+    var routes: ie::RelayPeerRoute[..32] = [];
+    let seed1: u8[32] = [0x51; 32];
+    let sk, ok_sk = iroh_base::secret_key_from_bytes(seed1[..]);
+    assert(ok_sk);
+    let id1 = iroh_base::secret_key_public(sk);
+    var vloc: u8[..64] = [];
+    assert(ie::alloc_or_get_relay_route(routes, id1, vloc));
+    var resolved = iroh_base::EndpointId { .. };
+    assert(ie::resolve_relay_route_peer(routes, vloc[..], ie::IROH_RELAY_VLOC_PORT, resolved));
+    assert(core::ct_eq_bytes(resolved.bytes[..], id1.bytes[..]));
+    assert(!ie::resolve_relay_route_peer(routes, vloc[..], 999, resolved));
+    assert(!ie::resolve_relay_route_peer(routes, "127.0.0.1", ie::IROH_RELAY_VLOC_PORT, resolved));
+}
+
 fn main() {
     test_udp_loopback_and_streams();
     test_concurrent_udp_bidirectional_dial();
     test_wire_sni_omitted();
     test_negative_boundaries();
     test_family_selection_and_config_bounds();
+    test_alpn_wire_and_relay_route_edges();
     print("IROH_ENDPOINT_OK\n");
 }

@@ -115,19 +115,31 @@ fn relay_health_rank(h: RelayHealthState) -> i64 {
     };
 }
 
-fn find_pool_entry_idx(pool: const RelayPool&, url: const ib::RelayUrl&) -> i64 {
-    for i in pool.entries.len {
-        if pool.entries[i].relay_url.raw[..] == url.raw[..] { return i; }
-    }
-    return -1;
-}
-
 // Closes the active relay connection and securely wipes key/token material inside `pool`.
 fn relay_pool_clear_secrets(pool: RelayPool&) {
     relay_client_close(pool.client);
     pool.active_idx = -1;
     ib::zeroize_secret_key(pool.cfg.secret_key);
     core::secure_zeroize_slice(pool.cfg.auth_token[..]);
+}
+
+fn update_existing_pool_candidate(
+    pool:          RelayPool&,
+    norm:          const ib::RelayUrl&,
+    rtt_ns:        i64,
+    priority_bias: i64,
+) -> bool {
+    for &e in pool.entries {
+        if core::ct_eq_bytes(e.relay_url.raw[..], norm.raw[..]) {
+            if rtt_ns > 0 {
+                e.rtt_ns = rtt_ns;
+                e.has_rtt = true;
+            }
+            e.priority_bias = priority_bias;
+            return true;
+        }
+    }
+    return false;
 }
 
 // Adds or updates a relay candidate URL and measured RTT (`ns`, or `0` if unknown).
@@ -140,15 +152,7 @@ fn relay_pool_add_candidate(
     guard rtt_ns >= 0 else { return false; }
     var norm = ib::RelayUrl { .. };
     guard ib::parse_relay_url(raw_url, norm) else { return false; }
-    let idx = find_pool_entry_idx(pool, norm);
-    if idx >= 0 {
-        if rtt_ns > 0 {
-            pool.entries[idx].rtt_ns = rtt_ns;
-            pool.entries[idx].has_rtt = true;
-        }
-        pool.entries[idx].priority_bias = priority_bias;
-        return true;
-    }
+    if update_existing_pool_candidate(pool, norm, rtt_ns, priority_bias) { return true; }
     return pool.entries.try_push(RelayPoolEntry {
         relay_url:     norm,
         rtt_ns:        rtt_ns,
@@ -158,65 +162,79 @@ fn relay_pool_add_candidate(
     });
 }
 
+fn is_pool_entry_slower(pool: const RelayPool&, idx: i64, worst_idx: i64) -> bool {
+    guard idx >= 0 && idx < pool.entries.len else { return false; }
+    if worst_idx < 0 || worst_idx >= pool.entries.len { return true; }
+    let cur .= pool.entries[idx];
+    let wst .= pool.entries[worst_idx];
+    return (!cur.has_rtt && wst.has_rtt) || (cur.has_rtt && wst.has_rtt && cur.rtt_ns > wst.rtt_ns);
+}
+
 fn find_slowest_replaceable_idx(pool: const RelayPool&) -> i64 {
     var worst_idx: i64 = -1;
     for i in pool.entries.len {
-        if i == pool.active_idx { continue; }
-        if worst_idx < 0 {
-            worst_idx = i;
-            continue;
-        }
-        let cur .= pool.entries[i];
-        let wst .= pool.entries[worst_idx];
-        let cur_unmeasured = !cur.has_rtt && wst.has_rtt;
-        let cur_slower = cur.has_rtt && wst.has_rtt && cur.rtt_ns > wst.rtt_ns;
-        if cur_unmeasured || cur_slower {
+        if i != pool.active_idx && is_pool_entry_slower(pool, i, worst_idx) {
             worst_idx = i;
         }
     }
     return worst_idx;
 }
 
+fn should_replace_slowest_entry(wst: const RelayPoolEntry&, best_ns: i64) -> bool {
+    return !wst.has_rtt || best_ns < wst.rtt_ns;
+}
+
 fn maybe_replace_slowest_candidate(pool: RelayPool&, lat: const inr::RelayLatencyEntry&) {
     guard lat.best_ns > 0 else { return; }
     let worst_idx = find_slowest_replaceable_idx(pool);
-    guard worst_idx >= 0 else { return; }
-    let wst .= pool.entries[worst_idx];
-    if !wst.has_rtt || lat.best_ns < wst.rtt_ns {
+    guard worst_idx >= 0 && worst_idx < pool.entries.len else { return; }
+    if should_replace_slowest_entry(pool.entries[worst_idx], lat.best_ns) {
         pool.entries[worst_idx] = RelayPoolEntry {
-            relay_url: lat.relay_url,
-            rtt_ns:    lat.best_ns,
-            has_rtt:   true,
-            ..
+            relay_url: lat.relay_url, rtt_ns: lat.best_ns, has_rtt: true, ..
         };
     }
 }
 
+fn sync_net_latency_entry(pool: RelayPool&, lat: const inr::RelayLatencyEntry&) -> bool {
+    if update_existing_pool_candidate(pool, lat.relay_url, lat.best_ns, 0) {
+        return true;
+    }
+    if pool.entries.len < RELAY_POOL_MAX_CANDIDATES {
+        return relay_pool_add_candidate(pool, lat.relay_url.raw[..], lat.best_ns);
+    }
+    maybe_replace_slowest_candidate(pool, lat);
+    return true;
+}
+
 // Synchronizes candidate relay RTT rankings and preferred relay hint from `NetReport`.
 fn relay_pool_sync_net_report(pool: RelayPool&, rep: const inr::NetReport&) -> bool {
-    for i in rep.relay_latencies.len {
-        let lat .= rep.relay_latencies[i];
-        let existing = find_pool_entry_idx(pool, lat.relay_url);
-        if existing >= 0 {
-            if lat.best_ns > 0 {
-                pool.entries[existing].rtt_ns = lat.best_ns;
-                pool.entries[existing].has_rtt = true;
-            }
-            continue;
-        }
-        if pool.entries.len < RELAY_POOL_MAX_CANDIDATES {
-            guard relay_pool_add_candidate(pool, lat.relay_url.raw[..], lat.best_ns) else {
-                return false;
-            }
-            continue;
-        }
-        maybe_replace_slowest_candidate(pool, lat);
+    for &lat in rep.relay_latencies {
+        guard sync_net_latency_entry(pool, lat) else { return false; }
     }
     if rep.has_preferred_relay {
         pool.home_relay = rep.preferred_relay;
         pool.has_home_relay = true;
     }
     return true;
+}
+
+fn apply_pool_entry_health(
+    e:           RelayPoolEntry&,
+    status:      RelayStatusCode,
+    cooldown_ns: i64,
+    t_now:       i64,
+) {
+    e.last_status = status;
+    if status == RelayStatusCode.Healthy {
+        e.health = RelayHealthState.Ready;
+        e.consecutive_failures = 0;
+        e.reconnect_at_ns = 0;
+        return;
+    }
+    e.health = RelayHealthState.Degraded;
+    if status == RelayStatusCode.RateLimited {
+        e.reconnect_at_ns = core::add_sat_i64(t_now, cooldown_ns);
+    }
 }
 
 // Applies a received `RelayStatusCode` health update to candidate `url`.
@@ -226,21 +244,14 @@ fn relay_pool_update_health(
     status: RelayStatusCode,
     now_ns: i64 = 0,
 ) -> bool {
-    let idx = find_pool_entry_idx(pool, url);
-    guard idx >= 0 else { return false; }
     let t_now = resolve_pool_now_ns(now_ns);
-    pool.entries[idx].last_status = status;
-    if status == RelayStatusCode.Healthy {
-        pool.entries[idx].health = RelayHealthState.Ready;
-        pool.entries[idx].consecutive_failures = 0;
-        pool.entries[idx].reconnect_at_ns = 0;
-        return true;
+    for &e in pool.entries {
+        if core::ct_eq_bytes(e.relay_url.raw[..], url.raw[..]) {
+            apply_pool_entry_health(e, status, pool.cfg.cooldown_base_ns, t_now);
+            return true;
+        }
     }
-    pool.entries[idx].health = RelayHealthState.Degraded;
-    if status == RelayStatusCode.RateLimited {
-        pool.entries[idx].reconnect_at_ns = core::add_sat_i64(t_now, pool.cfg.cooldown_base_ns);
-    }
-    return true;
+    return false;
 }
 
 fn is_pool_entry_better(
@@ -265,18 +276,38 @@ fn is_entry_eligible(entry: const RelayPoolEntry&, t_now: i64) -> bool {
     return entry.reconnect_at_ns == 0 || t_now >= entry.reconnect_at_ns;
 }
 
-fn insert_ranked_idx(pool: const RelayPool&, out_indices: i64[..8]&, pos: i64) {
-    let key_idx = out_indices[pos];
-    var j = pos - 1;
-    while j >= 0 {
-        let cur_idx = out_indices[j];
-        if !is_pool_entry_better(pool.entries[key_idx], key_idx, pool.entries[cur_idx], cur_idx) {
-            break;
-        }
-        out_indices[j + 1] = cur_idx;
-        j -= 1;
+fn should_shift_ranked_left(pool: const RelayPool&, key_idx: i64, cur_idx: i64) -> bool {
+    guard key_idx >= 0 && key_idx < pool.entries.len else { return false; }
+    guard cur_idx >= 0 && cur_idx < pool.entries.len else { return false; }
+    return is_pool_entry_better(pool.entries[key_idx], key_idx, pool.entries[cur_idx], cur_idx);
+}
+
+fn try_shift_ranked_slot(
+    pool:        const RelayPool&,
+    out_indices: i64[..8]&,
+    key_idx:     i64,
+    j:           i64,
+    dst_pos:     i64,
+) -> bool {
+    guard j >= 0 && j < out_indices.len && dst_pos >= 0 && dst_pos < out_indices.len else {
+        return false;
     }
-    out_indices[j + 1] = key_idx;
+    let cur_idx = out_indices[j];
+    guard should_shift_ranked_left(pool, key_idx, cur_idx) else { return false; }
+    out_indices[dst_pos] = cur_idx;
+    return true;
+}
+
+fn insert_ranked_idx(pool: const RelayPool&, out_indices: i64[..8]&, pos: i64) {
+    guard pos > 0 && pos < out_indices.len else { return; }
+    let key_idx = out_indices[pos];
+    var dst_pos = pos;
+    for step in pos {
+        let j = pos - 1 - step;
+        if !try_shift_ranked_slot(pool, out_indices, key_idx, j, dst_pos) { break; }
+        dst_pos = j;
+    }
+    if dst_pos >= 0 && dst_pos < out_indices.len { out_indices[dst_pos] = key_idx; }
 }
 
 // Populates `out_indices` with eligible relay candidate indices ordered best-first.
@@ -340,6 +371,22 @@ fn mark_pool_entry_failure(
     e.reconnect_at_ns = core::add_sat_i64(t_now, backoff_ns);
 }
 
+fn commit_pool_candidate_dial(pool: RelayPool&, next_cli: RelayClient&, cand_idx: i64) -> bool {
+    relay_client_close(pool.client);
+    pool.client = copy(next_cli);
+    pool.active_idx = cand_idx;
+    guard cand_idx >= 0 && cand_idx < pool.entries.len else { return false; }
+    let e .= pool.entries[cand_idx];
+    e.health = RelayHealthState.Ready;
+    e.last_status = RelayStatusCode.Healthy;
+    e.consecutive_failures = 0;
+    e.reconnect_at_ns = 0;
+    e.last_connect_ok = true;
+    pool.home_relay = e.relay_url;
+    pool.has_home_relay = true;
+    return true;
+}
+
 fn dial_pool_candidate(pool: RelayPool&, cand_idx: i64, t_now: i64) -> bool {
     guard cand_idx >= 0 && cand_idx < pool.entries.len else { return false; }
     var dial_cfg = RelayClientConfig {
@@ -363,29 +410,47 @@ fn dial_pool_candidate(pool: RelayPool&, cand_idx: i64, t_now: i64) -> bool {
         mark_pool_entry_failure(pool, cand_idx, RelayFailoverReason.DialFailed, 0, t_now);
         return false;
     }
-    relay_client_close(pool.client);
-    pool.client = copy(next_cli);
-    pool.active_idx = cand_idx;
-    pool.entries[cand_idx].health = RelayHealthState.Ready;
-    pool.entries[cand_idx].last_status = RelayStatusCode.Healthy;
-    pool.entries[cand_idx].consecutive_failures = 0;
-    pool.entries[cand_idx].reconnect_at_ns = 0;
-    pool.entries[cand_idx].last_connect_ok = true;
-    pool.home_relay = pool.entries[cand_idx].relay_url;
+    return commit_pool_candidate_dial(pool, next_cli, cand_idx);
+}
+
+fn is_within_hysteresis_pct(
+    act:            const RelayPoolEntry&,
+    cand:           const RelayPoolEntry&,
+    hysteresis_pct: i64,
+) -> bool {
+    guard act.health == RelayHealthState.Ready && act.has_rtt && cand.has_rtt else {
+        return false;
+    }
+    let pct = min(max(hysteresis_pct, 0), RELAY_POOL_HYSTERESIS_MAX_PCT);
+    return pct > 0 && cand.rtt_ns * 100 >= act.rtt_ns * (100 - pct);
+}
+
+fn should_keep_active_hysteresis(pool: const RelayPool&, best_idx: i64) -> bool {
+    let aidx = pool.active_idx;
+    guard aidx >= 0 && aidx < pool.entries.len else { return false; }
+    if best_idx == aidx { return true; }
+    guard best_idx >= 0 && best_idx < pool.entries.len else { return false; }
+    return is_within_hysteresis_pct(pool.entries[aidx], pool.entries[best_idx], pool.cfg.hysteresis_pct);
+}
+
+fn select_ranked_pool_head(pool: RelayPool&, ranked: const i64[..8]&) -> bool {
+    guard ranked.len > 0 else { return false; }
+    let first_idx = ranked[0];
+    guard first_idx >= 0 && first_idx < pool.entries.len else { return false; }
+    pool.active_idx = first_idx;
+    pool.home_relay = pool.entries[first_idx].relay_url;
     pool.has_home_relay = true;
     return true;
 }
 
-fn should_keep_active_hysteresis(pool: const RelayPool&, best_idx: i64) -> bool {
-    guard pool.active_idx >= 0 && pool.active_idx < pool.entries.len else { return false; }
-    if best_idx == pool.active_idx { return true; }
-    let act .= pool.entries[pool.active_idx];
-    let cand .= pool.entries[best_idx];
-    guard act.health == RelayHealthState.Ready && act.has_rtt && cand.has_rtt else {
-        return false;
+fn connect_ranked_pool(pool: RelayPool&, ranked: const i64[..8]&, t_now: i64) -> bool {
+    if !pool.cfg.dial_enabled {
+        return select_ranked_pool_head(pool, ranked);
     }
-    let pct = min(max(pool.cfg.hysteresis_pct, 0), RELAY_POOL_HYSTERESIS_MAX_PCT);
-    return pct > 0 && cand.rtt_ns * 100 >= act.rtt_ns * (100 - pct);
+    for r_idx in ranked {
+        if dial_pool_candidate(pool, r_idx, t_now) { return true; }
+    }
+    return false;
 }
 
 // Connects to the highest-ranked healthy relay candidate, falling back on dial failure/timeout.
@@ -394,18 +459,9 @@ fn relay_pool_connect_best(pool: RelayPool&, now_ns: i64 = 0) -> bool {
     var ranked: i64[..8] = [];
     relay_pool_ranked_indices(pool, t_now, -1, ranked);
     guard ranked.len > 0 else { return false; }
-    if !pool.cfg.dial_enabled {
-        if pool.active_idx >= 0 && should_keep_active_hysteresis(pool, ranked[0]) { return true; }
-        pool.active_idx = ranked[0];
-        pool.home_relay = pool.entries[ranked[0]].relay_url;
-        pool.has_home_relay = true;
-        return true;
-    }
-    if pool.client.open && should_keep_active_hysteresis(pool, ranked[0]) { return true; }
-    for i in ranked.len {
-        if dial_pool_candidate(pool, ranked[i], t_now) { return true; }
-    }
-    return false;
+    let can_keep = if pool.cfg.dial_enabled { pool.client.open } else { pool.active_idx >= 0 };
+    if can_keep && should_keep_active_hysteresis(pool, ranked[0]) { return true; }
+    return connect_ranked_pool(pool, ranked, t_now);
 }
 
 // Closes the active relay connection, records cooldown for `reason`, and fails over to the next
@@ -427,39 +483,25 @@ fn relay_pool_failover_next(
     }
     var ranked: i64[..8] = [];
     relay_pool_ranked_indices(pool, t_now, failed_idx, ranked);
-    if !pool.cfg.dial_enabled {
-        guard ranked.len > 0 else { return false; }
-        pool.active_idx = ranked[0];
-        pool.home_relay = pool.entries[ranked[0]].relay_url;
-        pool.has_home_relay = true;
-        return true;
-    }
-    for i in ranked.len {
-        if dial_pool_candidate(pool, ranked[i], t_now) { return true; }
-    }
-    return false;
+    return connect_ranked_pool(pool, ranked, t_now);
 }
 
 fn handle_restarting_outcome(pool: RelayPool&, ev: const RelayToClientMsg&, t_now: i64) -> i32 {
-    if ev.try_for_ms > 0 && pool.active_idx >= 0 && pool.active_idx < pool.entries.len {
+    let aidx = pool.active_idx;
+    if ev.try_for_ms > 0 && aidx >= 0 && aidx < pool.entries.len {
         let tf_ms = min(ev.try_for_ms, RELAY_POOL_MAX_SERVER_WAIT_MS);
-        pool.entries[pool.active_idx].try_for_until_ns = core::add_sat_i64(
-            t_now,
-            (tf_ms as i64) * 1000000,
-        );
+        pool.entries[aidx].try_for_until_ns = core::add_sat_i64(t_now, (tf_ms as i64) * 1000000);
     }
     let ok_fo = relay_pool_failover_next(
-        pool,
-        RelayFailoverReason.ServerRestarting,
-        ev.reconnect_in_ms,
-        t_now,
+        pool, RelayFailoverReason.ServerRestarting, ev.reconnect_in_ms, t_now,
     );
     return if ok_fo { 2 } else { 0 };
 }
 
 fn record_active_msg_outcome(pool: RelayPool&, ev: const RelayToClientMsg&, t_now: i64) {
-    if ev.kind == RelayToClientKind.Status && pool.active_idx >= 0 {
-        let url = pool.entries[pool.active_idx].relay_url;
+    let aidx = pool.active_idx;
+    if ev.kind == RelayToClientKind.Status && aidx >= 0 && aidx < pool.entries.len {
+        let url = pool.entries[aidx].relay_url;
         let _ = relay_pool_update_health(pool, url, ev.status_code, t_now);
         return;
     }
@@ -562,95 +604,39 @@ struct PromMetricRow {
 fn append_prom_metric<B>(row: const PromMetricRow&, out: B&) -> bool {
     var num_buf: u8[..32] = [];
     core::format_u64_dec(row.val, num_buf);
-    return out.try_append("# HELP ") &&
-        out.try_append(row.name) &&
-        out.try_push(' ') &&
-        out.try_append(row.help) &&
-        out.try_append("\n# TYPE ") &&
-        out.try_append(row.name) &&
-        out.try_push(' ') &&
-        out.try_append(row.kind) &&
-        out.try_push('\n') &&
-        out.try_append(row.name) &&
-        out.try_push(' ') &&
-        out.try_append(num_buf[..]) &&
-        out.try_push('\n');
+    return out.try_append("# HELP ") && out.try_append(row.name) && out.try_push(' ')
+        && out.try_append(row.help) && out.try_append("\n# TYPE ") && out.try_append(row.name)
+        && out.try_push(' ') && out.try_append(row.kind) && out.try_push('\n')
+        && out.try_append(row.name) && out.try_push(' ') && out.try_append(num_buf[..])
+        && out.try_push('\n');
+}
+
+const PROM_H_DISC:      const u8[:] = "Total relay client sessions disconnected.";
+const PROM_H_DGFWD:     const u8[:] = "Total relayed datagram frames forwarded.";
+const PROM_H_DGDROP:    const u8[:] = "Total relayed datagrams dropped.";
+const PROM_H_BYTES:     const u8[:] = "Total relayed datagram payload bytes forwarded.";
+const PROM_H_FAILOVERS: const u8[:] = "Total active relay pool failover transitions.";
+const PROM_H_HEALTHY:   const u8[:] = "Healthy candidate relays currently tracked in pool.";
+
+fn pr(is_gauge: bool, n: const u8[:], h: const u8[:], v: u64) -> PromMetricRow {
+    let k = if is_gauge { "gauge" } else { "counter" };
+    return PromMetricRow { name: n, kind: k, help: h, val: v };
 }
 
 fn build_prom_rows(snap: const RelayMetricsSnapshot&) -> PromMetricRow[12] {
     return [
-        PromMetricRow {
-            name: "iroh_relay_sessions_active",
-            kind: "gauge",
-            help: "Currently open relay client sessions.",
-            val:  snap.active_sessions,
-        },
-        PromMetricRow {
-            name: "iroh_relay_sessions_accepted_total",
-            kind: "counter",
-            help: "Total relay client sessions accepted.",
-            val:  snap.sessions_accepted,
-        },
-        PromMetricRow {
-            name: "iroh_relay_sessions_disconnected_total",
-            kind: "counter",
-            help: "Total relay client sessions disconnected.",
-            val:  snap.sessions_disconnected,
-        },
-        PromMetricRow {
-            name: "iroh_relay_datagrams_forwarded_total",
-            kind: "counter",
-            help: "Total relayed datagram frames forwarded.",
-            val:  snap.datagrams_forwarded,
-        },
-        PromMetricRow {
-            name: "iroh_relay_datagrams_dropped_total",
-            kind: "counter",
-            help: "Total relayed datagrams dropped.",
-            val:  snap.datagrams_dropped,
-        },
-        PromMetricRow {
-            name: "iroh_relay_bytes_forwarded_total",
-            kind: "counter",
-            help: "Total relayed datagram payload bytes forwarded.",
-            val:  snap.bytes_forwarded,
-        },
-        PromMetricRow {
-            name: "iroh_relay_pings_received_total",
-            kind: "counter",
-            help: "Total relay Ping frames received.",
-            val:  snap.pings_received,
-        },
-        PromMetricRow {
-            name: "iroh_relay_pongs_sent_total",
-            kind: "counter",
-            help: "Total relay Pong frames sent.",
-            val:  snap.pongs_sent,
-        },
-        PromMetricRow {
-            name: "iroh_relay_auth_failures_total",
-            kind: "counter",
-            help: "Total relay authentication failures.",
-            val:  snap.auth_failures,
-        },
-        PromMetricRow {
-            name: "iroh_relay_active_failovers_total",
-            kind: "counter",
-            help: "Total active relay pool failover transitions.",
-            val:  snap.active_failovers,
-        },
-        PromMetricRow {
-            name: "iroh_relay_restarting_frames_total",
-            kind: "counter",
-            help: "Total server Restarting frames handled.",
-            val:  snap.restarting_frames,
-        },
-        PromMetricRow {
-            name: "iroh_relay_pool_healthy_relays",
-            kind: "gauge",
-            help: "Healthy candidate relays currently tracked in pool.",
-            val:  snap.healthy_relays,
-        },
+        pr(true, "iroh_relay_sessions_active", "Currently open relay client sessions.", snap.active_sessions),
+        pr(false, "iroh_relay_sessions_accepted_total", "Total relay client sessions accepted.", snap.sessions_accepted),
+        pr(false, "iroh_relay_sessions_disconnected_total", PROM_H_DISC, snap.sessions_disconnected),
+        pr(false, "iroh_relay_datagrams_forwarded_total", PROM_H_DGFWD, snap.datagrams_forwarded),
+        pr(false, "iroh_relay_datagrams_dropped_total", PROM_H_DGDROP, snap.datagrams_dropped),
+        pr(false, "iroh_relay_bytes_forwarded_total", PROM_H_BYTES, snap.bytes_forwarded),
+        pr(false, "iroh_relay_pings_received_total", "Total relay Ping frames received.", snap.pings_received),
+        pr(false, "iroh_relay_pongs_sent_total", "Total relay Pong frames sent.", snap.pongs_sent),
+        pr(false, "iroh_relay_auth_failures_total", "Total relay authentication failures.", snap.auth_failures),
+        pr(false, "iroh_relay_active_failovers_total", PROM_H_FAILOVERS, snap.active_failovers),
+        pr(false, "iroh_relay_restarting_frames_total", "Total server Restarting frames handled.", snap.restarting_frames),
+        pr(true, "iroh_relay_pool_healthy_relays", PROM_H_HEALTHY, snap.healthy_relays),
     ];
 }
 

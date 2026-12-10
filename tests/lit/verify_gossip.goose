@@ -830,6 +830,51 @@ fn test_coalesced_stream_drain_over_32() {
     }
 }
 
+fn test_cache_eviction_and_rx_rejection_edges() {
+    let sk1, id1 = make_peer_key(0x71);
+    let _, id2 = make_peer_key(0x72);
+    let topic = ip::gossip_topic_from_name("swarm:cache-edge");
+    var ep = ie::Endpoint { .. };
+    var node = ip::GossipNode { .. };
+    ip::gossip_node_init(node, ep, ip::GossipConfig { .. });
+    assert(ip::gossip_subscribe(node, ep, topic));
+
+    // Fill cache beyond GOSSIP_MSG_CACHE_CAP (32) and verify oldest slot evicts cleanly.
+    var first_mid = ip::GossipMsgId { .. };
+    var last_mid = ip::GossipMsgId { .. };
+    for k in 35 {
+        let ev, mid, ok_s = ip::gossip_sign_event(sk1, topic, (k + 1) as u64, "cache-entry");
+        assert(ok_s);
+        if k == 0 { first_mid = mid; }
+        last_mid = mid;
+        ip::gossip_store_cached_msg(node, mid, ev, (1000 + k) as u64);
+    }
+    var out_ev = ip::GossipEventPayload { .. };
+    assert(!ip::gossip_lookup_cached_msg(node, first_mid, out_ev));
+    assert(ip::gossip_lookup_cached_msg(node, last_mid, out_ev));
+
+    // Truncated stream RX (<4B) with fin_seen=true rejects and frees slot; overflow rejects too.
+    let sidx = ip::alloc_gossip_stream_slot(node, 555, 9);
+    assert(sidx >= 0);
+    let base = ip::GOSSIP_ARENA_RX_BASE + sidx * ip::GOSSIP_MAX_STREAM_RX;
+    node.arena[base] = 0xAA;
+    node.streams[sidx].rx_len = 1;
+    node.streams[sidx].fin_seen = true;
+    var f_out = ip::GossipFrame { .. };
+    assert(!ip::pop_gossip_stream_frame(node, ep, sidx, f_out));
+    assert(node.rejected_frames == 1 && !node.streams[sidx].active);
+
+    // GossipMsg with mismatched inner event topic is rejected without panicking.
+    let bad_topic = ip::gossip_topic_from_name("wrong");
+    let ev_bad, _, ok_b = ip::gossip_sign_event(sk1, bad_topic, 1, "m");
+    assert(ok_b);
+    let bad_f = ip::GossipFrame {
+        kind: ip::GossipFrameKind.GossipMsg, topic: topic, sender: id2, event: ev_bad, ..
+    };
+    var bad_wire: u8[>..] = [];
+    assert(!ip::encode_gossip_frame(bad_f, bad_wire));
+}
+
 fn main() {
     test_wire_codecs_and_signing();
     test_malformed_and_forged_rejections();
@@ -839,5 +884,6 @@ fn main() {
     test_tx_queue_slot_reuse_fifo_order();
     test_forward_join_non_overwrite();
     test_coalesced_stream_drain_over_32();
+    test_cache_eviction_and_rx_rejection_edges();
     print("IROH_GOSSIP_OK\n");
 }

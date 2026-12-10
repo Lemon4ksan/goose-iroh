@@ -416,9 +416,37 @@ fn test_relay_plus_nonblocking_direct_path() {
     net::tcp_close(rfd);
 }
 
+fn test_mp_coord_path_selection_and_events() {
+    var cfg = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_udp: true, enable_multipath: true, .. };
+    var ep, err_b = ie::endpoint_bind(cfg);
+    assert(err_b == ie::IrohEndpointError.None);
+    defer ie::endpoint_close(ep);
+
+    var coord = ie::MultipathEndpointCoord { .. };
+    let _, zero_ok = ie::mp_coord_find_best_path(coord, ep, 0, true);
+    let _, no_conn = ie::mp_coord_find_best_path(coord, ep, 42, true);
+    assert(!zero_ok && !no_conn);
+
+    let peer_seed: u8[32] = [0x61; 32];
+    let peer_sk, ok_psk = ib::secret_key_from_bytes(peer_seed[..]);
+    assert(ok_psk);
+    let peer_pub = ib::secret_key_public(peer_sk);
+    assert(ie::mp_coord_register_conn(coord, 42, peer_pub, ie::MultipathTransport.Relay, "", 0));
+
+    let ev_ab = ie::IrohEndpointEvent {
+        kind: ie::IrohEndpointEventKind.PathAbandoned, conn_id: 42, path_id: 0, error_code: 77, ..
+    };
+    assert(ie::mp_coord_on_event(coord, ev_ab));
+    let ev_close = ie::IrohEndpointEvent { kind: ie::IrohEndpointEventKind.ConnectionClosed, conn_id: 42, .. };
+    assert(ie::mp_coord_on_event(coord, ev_close));
+    let ev_other = ie::IrohEndpointEvent { kind: ie::IrohEndpointEventKind.DatagramReceived, conn_id: 42, .. };
+    assert(!ie::mp_coord_on_event(coord, ev_other));
+}
+
 fn main() {
     test_app_datagram_codec();
     test_live_udp_multipath_and_datagrams();
     test_relay_plus_nonblocking_direct_path();
+    test_mp_coord_path_selection_and_events();
     print("IROH_QUIC_MP_OK\n");
 }

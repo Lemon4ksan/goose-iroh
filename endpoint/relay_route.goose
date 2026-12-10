@@ -36,9 +36,9 @@ fn alloc_or_get_relay_route(
     out_ip:  u8[..64]&,
 ) -> bool {
     out_ip.clear();
-    for i in routes.len {
-        if routes[i].active && core::ct_eq_bytes(routes[i].peer_id.bytes[..], peer_id.bytes[..]) {
-            return out_ip.try_set(routes[i].vloc_ip[..]);
+    for &rt in routes {
+        if rt.active && core::ct_eq_bytes(rt.peer_id.bytes[..], peer_id.bytes[..]) {
+            return out_ip.try_set(rt.vloc_ip[..]);
         }
     }
     guard routes.len < IROH_RELAY_ROUTE_CAP else { return false; }
@@ -60,9 +60,9 @@ fn resolve_relay_route_peer(
     guard dst_port == IROH_RELAY_VLOC_PORT && core::starts_with(dst_ip, "fd7a:115c:a1e0::") else {
         return false;
     }
-    for i in routes.len {
-        if routes[i].active && core::ct_eq_bytes(routes[i].vloc_ip[..], dst_ip) {
-            out_peer_id = routes[i].peer_id;
+    for &rt in routes {
+        if rt.active && core::ct_eq_bytes(rt.vloc_ip[..], dst_ip) {
+            out_peer_id = rt.peer_id;
             return true;
         }
     }

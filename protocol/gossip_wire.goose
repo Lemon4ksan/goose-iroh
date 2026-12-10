@@ -338,8 +338,8 @@ fn put_gossip_peer_addr(b: core::ByteBuilder&, frame: const GossipFrame&) -> boo
 fn put_gossip_msg_ids(b: core::ByteBuilder&, ids: const GossipMsgId[..16]&) -> bool {
     guard ids.len > 0 && ids.len <= GOSSIP_MAX_MSG_IDS else { return false; }
     core::put_u8(b, ids.len as u8);
-    for i in ids.len {
-        core::put_bytes(b, ids[i].bytes[..]);
+    for &id in ids {
+        core::put_bytes(b, id.bytes[..]);
     }
     return true;
 }
@@ -406,6 +406,21 @@ fn encode_gossip_frame<B>(frame: const GossipFrame&, out: B&) -> bool {
     return true;
 }
 
+// Reads `[ip_len(1), ip, port(2)]` from `cur` into `out`.
+//
+// Example:
+//   read_gossip_present_peer_addr(cur, frame) -> true
+fn read_gossip_present_peer_addr(cur: core::ByteCursor&, out: GossipFrame&) -> bool {
+    let ip_len, ok_il = core::read_u8(cur);
+    guard ok_il && ip_len > 0 && ip_len <= GOSSIP_MAX_PEER_IP else { return false; }
+    let ip_slice, ok_ip = core::read_bytes(cur, ip_len);
+    let port, ok_p = core::read_u16(cur);
+    guard ok_ip && ok_p && port > 0 else { return false; }
+    out.has_peer_addr = true;
+    out.peer_port = port;
+    return out.peer_ip.try_set(ip_slice);
+}
+
 // Decodes optional `[has_addr(1), ip_len(1), ip, port(2)]` from `src[idx..]`.
 //
 // Example:
@@ -424,18 +439,9 @@ fn decode_gossip_peer_addr(src: const u8[:], idx: i64&, out: GossipFrame&) -> bo
         out.has_peer_addr = false;
         out.peer_ip.clear();
         out.peer_port = 0;
-        idx = saved_idx + (rest.len - core::cursor_len(cur));
-        committed = true;
-        return true;
+    } else {
+        guard read_gossip_present_peer_addr(cur, out) else { return false; }
     }
-    let ip_len, ok_il = core::read_u8(cur);
-    guard ok_il && ip_len > 0 && ip_len <= GOSSIP_MAX_PEER_IP else { return false; }
-    let ip_slice, ok_ip = core::read_bytes(cur, ip_len);
-    let port, ok_p = core::read_u16(cur);
-    guard ok_ip && ok_p && port > 0 else { return false; }
-    out.has_peer_addr = true;
-    guard out.peer_ip.try_set(ip_slice) else { return false; }
-    out.peer_port = port;
     idx = saved_idx + (rest.len - core::cursor_len(cur));
     committed = true;
     return true;

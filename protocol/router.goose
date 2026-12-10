@@ -58,21 +58,24 @@ struct Router {
 }
 
 fn find_route_idx(routes: const RouterRoute[..16]&, alpn: const u8[:]) -> i64 {
-    for i in routes.len {
-        if routes[i].alpn[..] == alpn {
-            return i;
-        }
+    for &rt, i in routes {
+        if rt.alpn[..] == alpn { return i; }
     }
     return -1;
 }
 
-fn find_router_conn_idx(conns: const RouterConn[..64]&, conn_id: u64) -> i64 {
-    for i in conns.len {
-        if conns[i].active && conns[i].conn_id == conn_id {
-            return i;
+fn update_existing_router_route(
+    routes:     RouterRoute[..16]&,
+    alpn:       const u8[:],
+    handler_id: u32,
+) -> bool {
+    for &rt in routes {
+        if rt.alpn[..] == alpn {
+            rt.handler_id = handler_id;
+            return true;
         }
     }
-    return -1;
+    return false;
 }
 
 // Registers `alpn` -> `handler_id` (`!= 0`) on `b`, updating an existing route if already present.
@@ -81,27 +84,20 @@ fn router_builder_accept(b: RouterBuilder&, alpn: const u8[:], handler_id: u32) 
     guard alpn.len > 0 && alpn.len <= 254 && !core::contains_byte(alpn, ',') else {
         return false;
     }
-    let idx = find_route_idx(b.routes, alpn);
-    if idx >= 0 {
-        b.routes[idx].handler_id = handler_id;
-        return true;
-    }
+    if update_existing_router_route(b.routes, alpn, handler_id) { return true; }
     var route = RouterRoute { handler_id: handler_id, .. };
     guard route.alpn.try_set(alpn) else { return false; }
     return b.routes.try_push(route);
 }
 
 fn alpn_wire_contains_label(alpn_wire: const u8[:], label: const u8[:]) -> bool {
-    let total = alpn_wire.len;
-    var cursor: i64 = 0;
-    while cursor < total {
-        let llen = alpn_wire[cursor] as i64;
-        let rem = total - cursor - 1;
-        guard llen > 0 && llen <= rem else { return false; }
-        let start = cursor + 1;
-        let end = start + llen;
-        if alpn_wire[start..end] == label { return true; }
-        cursor = end;
+    var cur = core::cursor_from(alpn_wire);
+    while core::cursor_len(cur) > 0 {
+        let llen_u8, ok_l = core::read_u8(cur);
+        guard ok_l && llen_u8 > 0 else { return false; }
+        let item, ok_s = core::read_bytes(cur, llen_u8);
+        guard ok_s else { return false; }
+        if item == label { return true; }
     }
     return false;
 }
@@ -157,8 +153,24 @@ fn router_from_endpoint(ep: ie::Endpoint&, b: const RouterBuilder&) -> Router {
 // Resolves the handler ID registered for `alpn`, returning `false` if unsupported.
 fn router_lookup_handler(r: const Router&, alpn: const u8[:]) -> u32, bool {
     let idx = find_route_idx(r.routes, alpn);
-    guard idx >= 0 else { return ROUTER_HANDLER_NONE, false; }
+    guard idx >= 0 && idx < r.routes.len else { return ROUTER_HANDLER_NONE, false; }
     return r.routes[idx].handler_id, true;
+}
+
+fn update_existing_router_conn(
+    conns:      RouterConn[..64]&,
+    conn_id:    u64,
+    handler_id: u32,
+    ev:         const ie::IrohEndpointEvent&,
+) -> bool, bool {
+    for &c in conns {
+        if c.active && c.conn_id == conn_id {
+            c.handler_id = handler_id;
+            c.remote_id = ev.remote_id;
+            return c.alpn.try_set(ev.alpn[..]), true;
+        }
+    }
+    return false, false;
 }
 
 fn register_router_conn(
@@ -167,12 +179,8 @@ fn register_router_conn(
     handler_id: u32,
     ev:         const ie::IrohEndpointEvent&,
 ) -> bool {
-    let existing = find_router_conn_idx(r.conns, conn_id);
-    if existing >= 0 {
-        r.conns[existing].handler_id = handler_id;
-        r.conns[existing].remote_id = ev.remote_id;
-        return r.conns[existing].alpn.try_set(ev.alpn[..]);
-    }
+    let updated, found = update_existing_router_conn(r.conns, conn_id, handler_id, ev);
+    if found { return updated; }
     var entry = RouterConn {
         active:     true,
         conn_id:    conn_id,
@@ -181,9 +189,9 @@ fn register_router_conn(
         ..
     };
     guard entry.alpn.try_set(ev.alpn[..]) else { return false; }
-    for i in r.conns.len {
-        if !r.conns[i].active {
-            r.conns[i] = entry;
+    for &c in r.conns {
+        if !c.active {
+            c = entry;
             return true;
         }
     }
@@ -217,23 +225,25 @@ fn handle_router_incoming(
     out_ev = RouterEvent { has_route: true, handler_id: hid, ev: ep_ev };
 }
 
+fn take_router_conn_handler(conns: RouterConn[..64]&, conn_id: u64, remove: bool) -> u32, bool {
+    for &c in conns {
+        if c.active && c.conn_id == conn_id {
+            let hid = c.handler_id;
+            if remove { c.active = false; }
+            return hid, true;
+        }
+    }
+    return ROUTER_HANDLER_NONE, false;
+}
+
 fn route_tracked_conn_event(
     r:      Router&,
     ep_ev:  const ie::IrohEndpointEvent&,
     out_ev: RouterEvent&,
     remove: bool,
 ) {
-    let idx = find_router_conn_idx(r.conns, ep_ev.conn_id);
-    if idx >= 0 {
-        out_ev = RouterEvent {
-            has_route:  true,
-            handler_id: r.conns[idx].handler_id,
-            ev:         ep_ev,
-        };
-        if remove { r.conns[idx].active = false; }
-        return;
-    }
-    out_ev = RouterEvent { has_route: false, handler_id: ROUTER_HANDLER_NONE, ev: ep_ev };
+    let hid, found = take_router_conn_handler(r.conns, ep_ev.conn_id, remove);
+    out_ev = RouterEvent { has_route: found, handler_id: hid, ev: ep_ev };
 }
 
 // Polls the next event from `r.ep`, mapping incoming ALPNs and tracked connections to handler IDs.
@@ -302,12 +312,12 @@ fn router_step_all<F: fn(u32, bool, ie::Endpoint&, const ie::IrohEndpointEvent&)
 fn router_shutdown(r: Router&, now_ns: u64) {
     guard !r.is_shutdown else { return; }
     r.shutdown_requested = true;
-    for i in r.conns.len {
-        if r.conns[i].active {
+    for &c in r.conns {
+        if c.active {
             ie::endpoint_close_conn(
-                r.ep, r.conns[i].conn_id, ROUTER_ERR_SHUTDOWN, "router shutdown",
+                r.ep, c.conn_id, ROUTER_ERR_SHUTDOWN, "router shutdown",
             );
-            r.conns[i].active = false;
+            c.active = false;
         }
     }
     for _ in 4 {

@@ -288,8 +288,9 @@ fn parse_peer_cap_token_at(raw: const u8[:], idx: i64&) -> PeerCapToken, bool {
     let saved_idx = idx;
     var committed = false;
     defer if !committed { idx = saved_idx; };
-    guard idx >= 0 && idx <= raw.len else { return PeerCapToken { .. }, false; }
-    var c = core::cursor_from(raw[idx..]);
+    let start_pos = idx;
+    guard start_pos >= 0 && start_pos <= raw.len else { return PeerCapToken { .. }, false; }
+    var c = core::cursor_from(raw[start_pos..]);
     let rem_before = core::cursor_len(c);
     let sub_bytes, ok_sub = core::read_u16_prefixed(c);
     guard ok_sub && sub_bytes.len == PEER_CAP_TOKEN_PAYLOAD_LEN else {
@@ -336,9 +337,9 @@ fn peer_policy_set_rule(policy: PeerPolicy&, rule: const PeerRule&) -> bool {
         policy.rules[existing] = entry;
         return true;
     }
-    for i in policy.rules.len {
-        if !policy.rules[i].active {
-            policy.rules[i] = entry;
+    for &r in policy.rules {
+        if !r.active {
+            r = entry;
             return true;
         }
     }
@@ -459,75 +460,75 @@ fn find_active_rate_bucket(
     return -1;
 }
 
-fn pick_evict_rate_slot(buckets: PeerRateState[..128]&) -> i64 {
+fn is_bucket_older_at(buckets: const PeerRateState[..128]&, i: i64, oldest_idx: i64) -> bool {
+    guard i >= 0 && i < buckets.len && oldest_idx >= 0 && oldest_idx < buckets.len else {
+        return false;
+    }
+    return buckets[i].last_seen_ns < buckets[oldest_idx].last_seen_ns;
+}
+
+fn find_oldest_rate_bucket_idx(buckets: const PeerRateState[..128]&) -> i64 {
     var oldest_idx: i64 = 0;
     for i in buckets.len {
-        let b .= buckets[i];
-        if !b.active {
-            return i;
-        }
-        if b.last_seen_ns < buckets[oldest_idx].last_seen_ns {
-            oldest_idx = i;
-        }
+        if i > 0 && is_bucket_older_at(buckets, i, oldest_idx) { oldest_idx = i; }
+    }
+    return oldest_idx;
+}
+
+fn pick_evict_rate_slot(buckets: PeerRateState[..128]&) -> i64 {
+    for i in buckets.len {
+        if !buckets[i].active { return i; }
     }
     if buckets.len < MAX_PEER_RULES {
         let idx = buckets.len;
         guard buckets.try_push(PeerRateState { .. }) else { return -1; }
         return idx;
     }
-    return oldest_idx;
+    return find_oldest_rate_bucket_idx(buckets);
 }
 
-fn find_rate_bucket_slot(
-    buckets: PeerRateState[..128]&,
-    peer_id: const ib::EndpointId&,
-    now_ns:  u64,
-) -> i64 {
+fn find_rate_bucket_slot(buckets: PeerRateState[..128]&, peer_id: const ib::EndpointId&, now_ns: u64) -> i64 {
     let existing = find_active_rate_bucket(buckets, peer_id);
-    if existing >= 0 {
-        return existing;
-    }
+    if existing >= 0 { return existing; }
     let slot = pick_evict_rate_slot(buckets);
     guard slot >= 0 && slot < buckets.len else { return -1; }
     buckets[slot] = PeerRateState {
-        active:          true,
-        peer_id:         peer_id,
-        window_start_ns: now_ns,
-        last_seen_ns:    now_ns,
-        ..
+        active: true, peer_id: peer_id, window_start_ns: now_ns, last_seen_ns: now_ns, ..
     };
     return slot;
 }
 
+fn rate_bucket_rem_ns(now_ns: u64, start_ns: u64, window_ns: u64) -> u64 {
+    return if now_ns >= start_ns { window_ns - (now_ns - start_ns) } else { window_ns };
+}
+
+fn bump_rate_bucket_counter(b: PeerRateState&, now_ns: u64, is_stream: bool) {
+    if is_stream { b.curr_streams += 1; } else { b.curr_conns += 1; }
+    b.last_seen_ns = now_ns;
+}
+
+fn rate_bucket_allows_and_bump(
+    b: PeerRateState&, now_ns: u64, window_ns: u64, limit: u32, is_stream: bool,
+) -> bool {
+    advance_rate_window(b, now_ns, window_ns);
+    let rem_ns = rate_bucket_rem_ns(now_ns, b.window_start_ns, window_ns);
+    let prev = if is_stream { b.prev_streams } else { b.prev_conns };
+    let curr = if is_stream { b.curr_streams } else { b.curr_conns };
+    guard curr + sliding_prev_weight(prev, rem_ns, window_ns) < limit else { return false; }
+    bump_rate_bucket_counter(b, now_ns, is_stream);
+    return true;
+}
+
 fn check_and_bump_rate(
-    policy:    PeerPolicy&,
-    peer_id:   const ib::EndpointId&,
-    now_ns:    u64,
-    limit:     u32,
-    is_stream: bool,
+    policy: PeerPolicy&, peer_id: const ib::EndpointId&, now_ns: u64, limit: u32, is_stream: bool,
 ) -> bool {
     guard policy.enforce_rate_limit && policy.rate_window_ns > 0 else { return true; }
     guard limit > 0 else { return false; }
     let slot = find_rate_bucket_slot(policy.rate_buckets, peer_id, now_ns);
     guard slot >= 0 && slot < policy.rate_buckets.len else { return false; }
-    let b .= policy.rate_buckets[slot];
-    advance_rate_window(b, now_ns, policy.rate_window_ns);
-    let rem_ns = if now_ns >= b.window_start_ns {
-        policy.rate_window_ns - (now_ns - b.window_start_ns)
-    } else {
-        policy.rate_window_ns
-    };
-    let prev = if is_stream { b.prev_streams } else { b.prev_conns };
-    let curr = if is_stream { b.curr_streams } else { b.curr_conns };
-    let prev_w = sliding_prev_weight(prev, rem_ns, policy.rate_window_ns);
-    guard curr + prev_w < limit else { return false; }
-    if is_stream {
-        b.curr_streams += 1;
-    } else {
-        b.curr_conns += 1;
-    }
-    b.last_seen_ns = now_ns;
-    return true;
+    return rate_bucket_allows_and_bump(
+        policy.rate_buckets[slot], now_ns, policy.rate_window_ns, limit, is_stream,
+    );
 }
 
 // ---- Policy Screening & Endpoint Enforcement -------------------------------
@@ -593,55 +594,40 @@ fn check_policy_alpn(policy: const PeerPolicy&, rule_idx: i64, alpn: const u8[:]
     return true;
 }
 
+fn rule_rate_limit(policy: const PeerPolicy&, rule_idx: i64, is_stream: bool) -> u32 {
+    var limit = if is_stream { policy.default_max_streams } else { policy.default_max_conns };
+    if rule_idx >= 0 && rule_idx < policy.rules.len {
+        let rule .= policy.rules[rule_idx];
+        let rule_lim = if is_stream { rule.max_streams_per_window } else { rule.max_conns_per_window };
+        if rule_lim > 0 { limit = rule_lim; }
+    }
+    return limit;
+}
+
 // Screens an incoming peer connection against ACL rules, token, ALPN, caps, and rate limit.
 fn peer_policy_screen_conn(
-    policy:       PeerPolicy&,
-    peer_id:      const ib::EndpointId&,
-    alpn:         const u8[:],
-    required_cap: u32,
-    now_ns:       u64,
-    token_wire:   const u8[:] = "",
+    policy:       PeerPolicy&, peer_id: const ib::EndpointId&, alpn: const u8[:],
+    required_cap: u32, now_ns: u64, token_wire: const u8[:] = "",
 ) -> ScreenDecision {
     let auth = resolve_peer_auth(policy, peer_id, now_ns, token_wire);
     guard auth.decision == ScreenDecision.Allow else { return auth.decision; }
-    guard check_policy_alpn(policy, auth.rule_idx, alpn) else {
-        return ScreenDecision.DenyAlpn;
-    }
-    guard (auth.cap_mask & required_cap) == required_cap else {
-        return ScreenDecision.DenyMissingCap;
-    }
-    var limit = policy.default_max_conns;
-    if auth.rule_idx >= 0 && auth.rule_idx < policy.rules.len {
-        let rule .= policy.rules[auth.rule_idx];
-        if rule.max_conns_per_window > 0 { limit = rule.max_conns_per_window; }
-    }
-    guard check_and_bump_rate(policy, peer_id, now_ns, limit, false) else {
-        return ScreenDecision.DenyRateLimited;
-    }
+    guard check_policy_alpn(policy, auth.rule_idx, alpn) else { return ScreenDecision.DenyAlpn; }
+    guard (auth.cap_mask & required_cap) == required_cap else { return ScreenDecision.DenyMissingCap; }
+    let limit = rule_rate_limit(policy, auth.rule_idx, false);
+    guard check_and_bump_rate(policy, peer_id, now_ns, limit, false) else { return ScreenDecision.DenyRateLimited; }
     return ScreenDecision.Allow;
 }
 
 // Screens a stream open/request against authorization, capability mask, and stream rate limit.
 fn peer_policy_screen_stream(
-    policy:       PeerPolicy&,
-    peer_id:      const ib::EndpointId&,
-    required_cap: u32,
-    now_ns:       u64,
-    token_wire:   const u8[:] = "",
+    policy:       PeerPolicy&, peer_id: const ib::EndpointId&,
+    required_cap: u32, now_ns: u64, token_wire: const u8[:] = "",
 ) -> ScreenDecision {
     let auth = resolve_peer_auth(policy, peer_id, now_ns, token_wire);
     guard auth.decision == ScreenDecision.Allow else { return auth.decision; }
-    guard (auth.cap_mask & required_cap) == required_cap else {
-        return ScreenDecision.DenyMissingCap;
-    }
-    var limit = policy.default_max_streams;
-    if auth.rule_idx >= 0 && auth.rule_idx < policy.rules.len {
-        let rule .= policy.rules[auth.rule_idx];
-        if rule.max_streams_per_window > 0 { limit = rule.max_streams_per_window; }
-    }
-    guard check_and_bump_rate(policy, peer_id, now_ns, limit, true) else {
-        return ScreenDecision.DenyRateLimited;
-    }
+    guard (auth.cap_mask & required_cap) == required_cap else { return ScreenDecision.DenyMissingCap; }
+    let limit = rule_rate_limit(policy, auth.rule_idx, true);
+    guard check_and_bump_rate(policy, peer_id, now_ns, limit, true) else { return ScreenDecision.DenyRateLimited; }
     return ScreenDecision.Allow;
 }
 

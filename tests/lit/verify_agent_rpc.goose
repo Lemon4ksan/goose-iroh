@@ -479,9 +479,43 @@ fn test_e2e_quic_router_rpc() {
     assert(srv_peer.rejected_frames > 0);
 }
 
+fn test_chunk_edge_cases_and_router_alpn() {
+    var peer = ip::AgentRpcPeer { .. };
+    var out_f = ip::AgentFrame { .. };
+    // Empty non-fin chunk is a no-op; empty fin clears a newly allocated slot.
+    assert(ip::peer_feed_rx_chunk(peer, 88, 2, "", false));
+    assert(ip::peer_feed_rx_chunk(peer, 88, 2, "", true));
+    let sidx = ip::find_stream_rx_slot(peer, 88, 2);
+    assert(sidx >= 0 && !ip::try_pop_stream_frame(peer, sidx, out_f));
+    assert(ip::find_stream_rx_slot(peer, 88, 2) < 0);
+
+    // Truncated <4B frame with fin=true triggers rejected_frames.
+    let short_rx: u8[2] = [0x00, 0x01];
+    assert(ip::peer_feed_rx_chunk(peer, 89, 4, short_rx[..], true));
+    let s2 = ip::find_stream_rx_slot(peer, 89, 4);
+    assert(s2 >= 0 && !ip::try_pop_stream_frame(peer, s2, out_f));
+    assert(peer.rejected_frames == 1);
+
+    // Chunk exceeding AGENT_RPC_MAX_STREAM_RX rejects slot.
+    var big: u8[>..] = [];
+    big.resize(ip::AGENT_RPC_MAX_STREAM_RX + 1, 0x41);
+    assert(!ip::peer_feed_rx_chunk(peer, 90, 6, big[..], false));
+    assert(peer.rejected_frames == 2);
+
+    // Router multi-label ALPN wire lookup + truncated label rejection.
+    let wire_ok:    u8[10] = [2, 'h', '2', 6, 'i', 'r', 'o', 'h', '-', '1'];
+    let wire_bad:   u8[4]  = [2, 'h', '2', 5];
+    let wire_trunc: u8[2]  = [5, 'h'];
+    assert(ip::alpn_wire_contains_label(wire_ok[..], "iroh-1"));
+    assert(!ip::alpn_wire_contains_label(wire_ok[..], "other"));
+    assert(!ip::alpn_wire_contains_label(wire_bad[..], "other"));
+    assert(!ip::alpn_wire_contains_label(wire_trunc[..], "h"));
+}
+
 fn main() {
     test_wire_codec_and_rejections();
     test_peer_state_machine_guards();
     test_e2e_quic_router_rpc();
+    test_chunk_edge_cases_and_router_alpn();
     print("IROH_AGENT_RPC_OK\n");
 }

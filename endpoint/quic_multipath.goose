@@ -568,31 +568,29 @@ fn is_path_send_ready(
         && info.local_status == quic::QuicPathStatus.Available;
 }
 
-// Selects the best validated, locally available `path_id` for `conn_id`.
-fn mp_coord_find_best_path(
-    coord:         const MultipathEndpointCoord&,
-    ep:            const Endpoint&,
-    conn_id:       u64,
-    prefer_direct: bool,
+fn select_mp_path_in_conn(
+    ep: const Endpoint&, conn: const MultipathConnState&, conn_id: u64, target: MultipathTransport,
 ) -> u64, bool {
-    guard ep.quic.generation != 0 && conn_id > 0 else { return 0, false; }
-    let c_idx = find_mp_conn_idx(coord, conn_id);
-    guard c_idx >= 0 && c_idx < coord.conns.len else { return 0, false; }
-    let conn .= coord.conns[c_idx];
-    let target = if prefer_direct {
-        MultipathTransport.DirectUdp
-    } else {
-        MultipathTransport.Relay
-    };
     var fallback_idx: i64 = -1;
-    for i in conn.paths.len {
-        let slot .= conn.paths[i];
+    for &slot, i in conn.paths {
         if !is_path_send_ready(ep, conn_id, slot) { continue; }
         if slot.transport == target { return slot.path_id, true; }
         if fallback_idx < 0 { fallback_idx = i; }
     }
     if fallback_idx >= 0 && fallback_idx < conn.paths.len {
-        return conn.paths[fallback_idx].path_id, true;
+        let fb .= conn.paths[fallback_idx];
+        return fb.path_id, true;
     }
     return 0, false;
+}
+
+// Selects the best validated, locally available `path_id` for `conn_id`.
+fn mp_coord_find_best_path(
+    coord: const MultipathEndpointCoord&, ep: const Endpoint&, conn_id: u64, prefer_direct: bool,
+) -> u64, bool {
+    guard ep.quic.generation != 0 && conn_id > 0 else { return 0, false; }
+    let c_idx = find_mp_conn_idx(coord, conn_id);
+    guard c_idx >= 0 && c_idx < coord.conns.len else { return 0, false; }
+    let target = if prefer_direct { MultipathTransport.DirectUdp } else { MultipathTransport.Relay };
+    return select_mp_path_in_conn(ep, coord.conns[c_idx], conn_id, target);
 }

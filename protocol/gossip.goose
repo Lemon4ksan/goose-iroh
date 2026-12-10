@@ -45,43 +45,24 @@ fn handle_rx_join(
     }
 }
 
-fn handle_rx_forward_join(
-    node:      GossipNode&,
-    ep:        ie::Endpoint&,
-    tidx:      i64,
-    remote_id: const ib::EndpointId&,
-    frame:     const GossipFrame&,
-    now_ns:    u64,
+fn accept_forward_join_as_active(
+    node: GossipNode&, ep: ie::Endpoint&, tidx: i64, frame: const GossipFrame&, active_cnt: i64, now_ns: u64,
 ) {
+    let prio = if active_cnt == 0 { NeighborPriority.High } else { NeighborPriority.Low };
+    guard add_active_peer(node, ep, tidx, frame.sender, now_ns) else { return; }
+    var nb = GossipFrame {
+        kind: GossipFrameKind.Neighbor, topic: frame.topic, sender: node.local_id, priority: prio, ..
+    };
+    attach_local_addr_to_frame(node, nb);
+    let _ = gossip_send_frame_to_peer(node, ep, frame.sender, nb, now_ns);
+}
+
+fn relay_forward_join_hop(
+    node:  GossipNode&, ep: ie::Endpoint&, tidx: i64, remote_id: const ib::EndpointId&,
+    frame: const GossipFrame&, now_ns: u64,
+) {
+    if frame.ttl == node.cfg.prwl { add_passive_peer_entry(node, tidx, frame.sender, now_ns); }
     guard tidx >= 0 && tidx < node.topics.len else { return; }
-    guard !core::ct_eq_bytes(frame.sender.bytes[..], node.local_id.bytes[..]) else { return; }
-    guard find_active_peer_idx(node.topics[tidx], frame.sender) < 0 else { return; }
-    if find_known_peer_idx(node, frame.sender) < 0 {
-        let _ = remember_gossip_peer_addr(
-            node, frame.sender, frame.has_peer_addr, frame.peer_ip[..], frame.peer_port,
-        );
-    }
-    guard tidx < node.topics.len else { return; }
-    let active_cnt = count_active_peers(node.topics[tidx]);
-    if frame.ttl == 0 || active_cnt == 0 {
-        let prio = if active_cnt == 0 { NeighborPriority.High } else { NeighborPriority.Low };
-        if add_active_peer(node, ep, tidx, frame.sender, now_ns) {
-            var nb = GossipFrame {
-                kind:     GossipFrameKind.Neighbor,
-                topic:    frame.topic,
-                sender:   node.local_id,
-                priority: prio,
-                ..
-            };
-            attach_local_addr_to_frame(node, nb);
-            let _ = gossip_send_frame_to_peer(node, ep, frame.sender, nb, now_ns);
-        }
-        return;
-    }
-    if frame.ttl == node.cfg.prwl {
-        add_passive_peer_entry(node, tidx, frame.sender, now_ns);
-    }
-    guard tidx < node.topics.len else { return; }
     let hop_idx = pick_random_active_idx(node, node.topics[tidx], remote_id);
     guard tidx < node.topics.len else { return; }
     let st .= node.topics[tidx];
@@ -94,6 +75,25 @@ fn handle_rx_forward_join(
     var fwd = frame;
     fwd.ttl = frame.ttl - 1;
     let _ = gossip_send_frame_to_peer(node, ep, next_peer, fwd, now_ns);
+}
+
+fn handle_rx_forward_join(
+    node:  GossipNode&, ep: ie::Endpoint&, tidx: i64, remote_id: const ib::EndpointId&,
+    frame: const GossipFrame&, now_ns: u64,
+) {
+    guard tidx >= 0 && tidx < node.topics.len else { return; }
+    guard !core::ct_eq_bytes(frame.sender.bytes[..], node.local_id.bytes[..]) else { return; }
+    guard find_active_peer_idx(node.topics[tidx], frame.sender) < 0 else { return; }
+    if find_known_peer_idx(node, frame.sender) < 0 {
+        let _ = remember_gossip_peer_addr(node, frame.sender, frame.has_peer_addr, frame.peer_ip[..], frame.peer_port);
+    }
+    guard tidx < node.topics.len else { return; }
+    let active_cnt = count_active_peers(node.topics[tidx]);
+    if frame.ttl == 0 || active_cnt == 0 {
+        accept_forward_join_as_active(node, ep, tidx, frame, active_cnt, now_ns);
+        return;
+    }
+    relay_forward_join_hop(node, ep, tidx, remote_id, frame, now_ns);
 }
 
 fn handle_rx_neighbor(
@@ -134,13 +134,20 @@ fn handle_rx_disconnect(
     let _ = promote_passive_peer(node, ep, tidx, remote_id, now_ns);
 }
 
+fn handle_dup_gossip_msg(
+    node:  GossipNode&, ep: ie::Endpoint&, tidx: i64, remote_id: const ib::EndpointId&,
+    topic: const u8[32]&, now_ns: u64,
+) {
+    guard tidx >= 0 && tidx < node.topics.len else { return; }
+    node.duplicate_msgs += 1;
+    let _ = set_active_peer_eager(node.topics[tidx], remote_id, false);
+    let prune_f = GossipFrame { kind: GossipFrameKind.Prune, topic: topic, sender: node.local_id, .. };
+    let _ = gossip_send_frame_to_peer(node, ep, remote_id, prune_f, now_ns);
+}
+
 fn handle_rx_gossip_msg(
-    node:      GossipNode&,
-    ep:        ie::Endpoint&,
-    tidx:      i64,
-    remote_id: const ib::EndpointId&,
-    frame:     const GossipFrame&,
-    now_ns:    u64,
+    node:  GossipNode&, ep: ie::Endpoint&, tidx: i64, remote_id: const ib::EndpointId&,
+    frame: const GossipFrame&, now_ns: u64,
 ) {
     guard tidx >= 0 && tidx < node.topics.len else { return; }
     guard core::ct_eq_bytes(frame.topic[..], frame.event.topic[..]) else {
@@ -148,12 +155,8 @@ fn handle_rx_gossip_msg(
         return;
     }
     let mid, ok_sig = gossip_verify_event(frame.event);
-    guard ok_sig else {
-        node.invalid_signatures += 1;
-        node.rejected_frames += 1;
-        return;
-    }
-    guard tidx >= 0 && tidx < node.topics.len else { return; }
+    guard ok_sig else { node.invalid_signatures += 1; node.rejected_frames += 1; return; }
+    guard tidx < node.topics.len else { return; }
     let st .= node.topics[tidx];
     if is_gossip_replay_rejected(st, frame.event.sender, frame.event.seq) {
         node.replayed_frames += 1;
@@ -161,15 +164,7 @@ fn handle_rx_gossip_msg(
     }
     if is_msg_id_in_seen_ring(st, mid)
         || is_sender_seq_in_seen_ring(st, frame.event.sender, frame.event.seq) {
-        node.duplicate_msgs += 1;
-        let _ = set_active_peer_eager(st, remote_id, false);
-        let prune_f = GossipFrame {
-            kind:   GossipFrameKind.Prune,
-            topic:  frame.topic,
-            sender: node.local_id,
-            ..
-        };
-        let _ = gossip_send_frame_to_peer(node, ep, remote_id, prune_f, now_ns);
+        handle_dup_gossip_msg(node, ep, tidx, remote_id, frame.topic, now_ns);
         return;
     }
     let _ = set_active_peer_eager(st, remote_id, true);
@@ -287,13 +282,21 @@ fn dispatch_gossip_frame(
     }
 }
 
+fn fill_shuffle_adv_from_passive(node: GossipNode&, tidx: i64, target_peer: const ib::EndpointId&, adv: GossipFrame&) {
+    let pidx = pick_passive_candidate_idx(node, tidx, target_peer);
+    guard tidx >= 0 && tidx < node.topics.len else { return; }
+    let st_p .= node.topics[tidx];
+    guard pidx >= 0 && pidx < st_p.passive_peers.len else { return; }
+    let p .= st_p.passive_peers[pidx];
+    adv.sender = p.peer;
+    adv.has_peer_addr = p.has_addr;
+    if p.has_addr { let _ = adv.peer_ip.try_set(p.ip[..]); adv.peer_port = p.port; }
+}
+
 fn step_topic_shuffle(node: GossipNode&, ep: ie::Endpoint&, tidx: i64, now_ns: u64) {
     guard tidx >= 0 && tidx < node.topics.len else { return; }
     let st .= node.topics[tidx];
-    if st.last_shuffle_ns == 0 {
-        st.last_shuffle_ns = now_ns;
-        return;
-    }
+    if st.last_shuffle_ns == 0 { st.last_shuffle_ns = now_ns; return; }
     let next_at = core::add_sat_u64(st.last_shuffle_ns, node.cfg.shuffle_interval_ns);
     guard node.cfg.shuffle_interval_ns > 0 && now_ns >= next_at else { return; }
     st.last_shuffle_ns = now_ns;
@@ -306,23 +309,10 @@ fn step_topic_shuffle(node: GossipNode&, ep: ie::Endpoint&, tidx: i64, now_ns: u
     let target_peer = st_a.active_peers[target_idx].peer;
 
     var adv = GossipFrame {
-        kind:   GossipFrameKind.ForwardJoin, topic: topic,
-        sender: node.local_id, ttl: node.cfg.arwl, ..
+        kind: GossipFrameKind.ForwardJoin, topic: topic, sender: node.local_id, ttl: node.cfg.arwl, ..
     };
     attach_local_addr_to_frame(node, adv);
-    let pidx = pick_passive_candidate_idx(node, tidx, target_peer);
-    if tidx < node.topics.len {
-        let st_p .= node.topics[tidx];
-        if pidx >= 0 && pidx < st_p.passive_peers.len {
-            let p .= st_p.passive_peers[pidx];
-            adv.sender = p.peer;
-            adv.has_peer_addr = p.has_addr;
-            if p.has_addr {
-                let _ = adv.peer_ip.try_set(p.ip[..]);
-                adv.peer_port = p.port;
-            }
-        }
-    }
+    fill_shuffle_adv_from_passive(node, tidx, target_peer, adv);
     let _ = gossip_send_frame_to_peer(node, ep, target_peer, adv, now_ns);
 }
 
