@@ -776,6 +776,25 @@ fn pick_test_root(raw_arg: const u8[:], out: u8[>..]&) {
     assert(make_dir(out[..]));
 }
 
+fn test_disk_finalize_rollback(base_dir: const u8[:]) {
+    // BLOB_C05: disk_finalize_staged_blob deletes `.blob` when `.obao` rename fails.
+    var rb_dir: u8[>..] = [];
+    join_path(base_dir, "finalize_rb", rb_dir);
+    var store, ok_s = iblob::disk_store_init(rb_dir[..]);
+    assert(ok_s);
+
+    var part_path: u8[>..] = [];
+    join_path(rb_dir[..], "fake.blob.part", part_path);
+    assert(write_file(part_path[..], "staged-bytes"));
+    var missing_obao: u8[>..] = [];
+    join_path(rb_dir[..], "does_not_exist.obao.part", missing_obao);
+    let h = iblob::BlobHash { bytes: [0x9E; 32] };
+    assert(!iblob::disk_finalize_staged_blob(store, h, part_path[..], missing_obao[..]));
+    var blob_final: u8[..384] = [];
+    assert(iblob::disk_store_entry_path(store, h, ".blob", blob_final));
+    assert(!file_exists(blob_final[..]));
+}
+
 fn main() {
     var raw_arg: u8[>..] = [];
     if arg_count() >= 2 {
@@ -796,6 +815,7 @@ fn main() {
     test_persistent_tags_and_reopen(base_dir[..]);
     test_collection_gc_and_parts(base_dir[..]);
     test_disk_store_edge_cases(base_dir[..]);
+    test_disk_finalize_rollback(base_dir[..]);
 
     if arg_count() >= 3 {
         var mode: u8[>..] = [];

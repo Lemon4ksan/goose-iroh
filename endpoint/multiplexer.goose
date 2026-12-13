@@ -29,10 +29,17 @@ fn endpoint_dial_relay(
         return 0, IrohEndpointError.DialFailed;
     }
     var vloc_ip: u8[..64] = [];
-    guard alloc_or_get_relay_route(ep.relay_routes, peer_id, vloc_ip) else {
+    var created = false;
+    guard alloc_relay_route_slot(ep.relay_routes, peer_id, false, vloc_ip, created) else {
         return 0, IrohEndpointError.DialFailed;
     }
-    return dial_ep_quic_target(ep, peer_id, vloc_ip[..], IROH_RELAY_VLOC_PORT, alpn, now_ns);
+    let cid, err = dial_ep_quic_target(ep, peer_id, vloc_ip[..], IROH_RELAY_VLOC_PORT, alpn, now_ns);
+    if err != IrohEndpointError.None || cid == 0 {
+        if created { release_relay_route(ep.relay_routes, peer_id); }
+        return cid, err;
+    }
+    mark_relay_route_conn(ep.relay_routes, peer_id, cid, false);
+    return cid, err;
 }
 
 // Resolves `peer_id` via Pkarr HTTP relay and dials with direct UDP + relay fallback.

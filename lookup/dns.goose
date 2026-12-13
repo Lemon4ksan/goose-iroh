@@ -50,7 +50,9 @@ fn lookup_endpoint_by_id_udp(
     guard build_iroh_lookup_qname(id, origin, qname) else { return false; }
 
     var query: u8[..512] = [];
-    let tx_id: u16 = ((id.bytes[0] as u16) << 8) | id.bytes[1];
+    let rnd, ok_rng = core::csprng_u64();
+    guard ok_rng else { return false; }
+    let tx_id: u16 = (rnd & 0xFFFF) as u16;
     guard build_dns_txt_query(qname[..], tx_id, query) else { return false; }
 
     var raw_resp: u8[1500] = [0; 1500];

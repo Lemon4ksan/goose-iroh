@@ -200,6 +200,7 @@ struct GossipNode {
     topics:              GossipTopicState[..4]     = [],
     conns:               GossipConn[..32]          = [],
     known_peers:         GossipPeerAddr[..32]      = [],
+    known_evict_cursor:  i64                       = 0,
     streams:             GossipStreamRxSlot[..16]  = [],
     cache:               GossipCachedSlot[..32]    = [],
     cache_head:          i64                       = 0,
@@ -316,6 +317,27 @@ fn find_known_peer_idx(node: const GossipNode&, peer: const ib::EndpointId&) -> 
     return -1;
 }
 
+fn evict_known_peer_slot(node: GossipNode&, entry: const GossipPeerAddr&) -> bool {
+    guard node.known_peers.len >= GOSSIP_MAX_KNOWN_PEERS && node.known_peers.len > 0 else {
+        return false;
+    }
+    var evict_idx: i64 = -1;
+    for i in node.known_peers.len {
+        let p_id = node.known_peers[i].peer;
+        if find_connected_peer_conn(node, p_id) < 0 {
+            evict_idx = i;
+            break;
+        }
+    }
+    if evict_idx < 0 {
+        evict_idx = node.known_evict_cursor % node.known_peers.len;
+        node.known_evict_cursor = (evict_idx + 1) % node.known_peers.len;
+    }
+    guard evict_idx >= 0 && evict_idx < node.known_peers.len else { return false; }
+    node.known_peers[evict_idx] = entry;
+    return true;
+}
+
 fn remember_gossip_peer_addr(
     node:     GossipNode&,
     peer:     const ib::EndpointId&,
@@ -347,8 +369,10 @@ fn remember_gossip_peer_addr(
             return true;
         }
     }
-    guard node.known_peers.len < GOSSIP_MAX_KNOWN_PEERS else { return false; }
-    return node.known_peers.try_push(entry);
+    if node.known_peers.len < GOSSIP_MAX_KNOWN_PEERS {
+        return node.known_peers.try_push(entry);
+    }
+    return evict_known_peer_slot(node, entry);
 }
 
 fn remember_gossip_endpoint_addr(node: GossipNode&, addr: const ib::EndpointAddr&) -> bool {
@@ -565,6 +589,33 @@ fn ensure_conn_tx_stream(node: GossipNode&, ep: ie::Endpoint&, cidx: i64) -> u64
     return cid, c.tx_stream_id, true;
 }
 
+fn has_free_tx_queue_slot(node: const GossipNode&) -> bool {
+    if node.tx_queue.len < GOSSIP_MAX_TX_QUEUE { return true; }
+    for &s in node.tx_queue {
+        if !s.active { return true; }
+    }
+    return false;
+}
+
+fn handle_partial_gossip_write(
+    node:    GossipNode&,
+    ep:      ie::Endpoint&,
+    peer:    const ib::EndpointId&,
+    cidx:    i64,
+    cid:     u64,
+    written: i64,
+) -> bool {
+    let ok_rem = enqueue_scratch_tx(node, peer, written);
+    node.scratch_tx.clear();
+    if !ok_rem {
+        if cidx >= 0 && cidx < node.conns.len {
+            node.conns[cidx].has_tx_stream = false;
+        }
+        ie::endpoint_close_conn(ep, cid, GOSSIP_ERR_OVERFLOW, "gossip tx desync");
+    }
+    return ok_rem;
+}
+
 fn gossip_send_frame_to_peer(
     node:   GossipNode&,
     ep:     ie::Endpoint&,
@@ -576,7 +627,7 @@ fn gossip_send_frame_to_peer(
     node.scratch_tx.clear();
     guard encode_gossip_frame(frame, node.scratch_tx) else { return false; }
     let total = node.scratch_tx.len;
-    if !has_pending_tx_for_peer(node, peer) {
+    if !has_pending_tx_for_peer(node, peer) && has_free_tx_queue_slot(node) {
         let cidx = find_connected_peer_conn(node, peer);
         let cid, sid, ok_st = ensure_conn_tx_stream(node, ep, cidx);
         if ok_st {
@@ -588,9 +639,7 @@ fn gossip_send_frame_to_peer(
                 return true;
             }
             if ok_w && written > 0 && written < total {
-                let ok_rem = enqueue_scratch_tx(node, peer, written);
-                node.scratch_tx.clear();
-                return ok_rem;
+                return handle_partial_gossip_write(node, ep, peer, cidx, cid, written);
             }
         }
     }

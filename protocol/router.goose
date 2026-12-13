@@ -125,6 +125,7 @@ fn router_spawn(
     cfg: const ie::EndpointConfig&,
 ) -> Router, ie::IrohEndpointError {
     var bind_cfg = cfg;
+    defer ib::zeroize_secret_key(bind_cfg.secret_key);
     guard router_apply_alpns(b, bind_cfg) else {
         return Router { .. }, ie::IrohEndpointError.InvalidConfig;
     }

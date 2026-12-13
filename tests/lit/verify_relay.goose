@@ -845,6 +845,76 @@ fn test_relay_control_and_uvarint_edges() {
     assert(!ok_ovf && idx == 0);
 }
 
+fn make_audit_relay_id(seed_byte: u8) -> ib::SecretKey, ib::EndpointId {
+    let seed: u8[32] = [seed_byte; 32];
+    let sk, ok = ib::secret_key_from_bytes(seed[..]);
+    assert(ok);
+    return sk, ib::secret_key_public(sk);
+}
+
+fn test_relay_audit_regressions() {
+    // RELAY_C03: multi-header Sec-WebSocket-Protocol negotiation.
+    var scfg = ir::RelayServerConfig { min_protocol_version: ir::RelayProtocolVersion.V2, .. };
+    assert(scfg.relay_canonical_url.try_set("https://relay.example/"));
+    let multi_sub = "GET /relay HTTP/1.1\r\nHost: h\r\nSec-WebSocket-Protocol: chat\r\nSec-WebSocket-Protocol: iroh-relay-v3\r\n\r\n";
+    let ver_m, ok_vm = ir::pick_server_relay_version(multi_sub, scfg);
+    assert(ok_vm && ver_m == ir::RelayProtocolVersion.V3);
+
+    // RELAY_C04: valid decoded EKM header on non-TLS (slot 0xFFFF) falls back to challenge auth.
+    let sk_a, id_a = make_audit_relay_id(0x71);
+    let sig_a = ib::secret_key_sign(sk_a, "test-ekm");
+    let suf: u8[16] = [0x2A; 16];
+    var hdr_val: u8[..256] = [];
+    assert(ir::encode_key_material_auth_value(id_a, sig_a, suf, hdr_val));
+    var ekm_head: u8[..512] = [];
+    assert(ekm_head.try_append("GET /relay HTTP/1.1\r\nHost: h\r\n"));
+    assert(ekm_head.try_append("x-iroh-relay-client-auth-v1: "));
+    assert(ekm_head.try_append(hdr_val[..]));
+    assert(ekm_head.try_append("\r\n\r\n"));
+    var ekm_id = ib::EndpointId { .. };
+    let disc_tr = net::Transport.Disconnected;
+    assert(ir::try_server_ekm_precheck(disc_tr, ekm_head[..], scfg, ekm_id) ==
+        ir::EkmPrecheckResult.NotPresent);
+}
+
+fn test_relay_hub_slot_reuse_and_gone() {
+    let _, id_a = make_audit_relay_id(0x73);
+    var hub = ir::RelayServerHub { .. };
+    for i in 70 {
+        let _, pid = make_audit_relay_id(((i % 60) + 1) as u8);
+        var s = ir::RelayServerSession { peer_id: pid, active: true, open: true, .. };
+        if i >= 64 {
+            hub.sessions[0].open = false;
+        }
+        assert(ir::relay_hub_add_session(hub, s));
+    }
+    assert(hub.sessions.len == 64);
+    ir::relay_hub_close_all(hub);
+    assert(hub.sessions_closed == 64);
+
+    // RELAY_C02: retiring replaced session suppresses spurious EndpointGone while newer active.
+    var hub2 = ir::RelayServerHub { .. };
+    let _, id_b = make_audit_relay_id(0x72);
+    var s_old = ir::RelayServerSession { peer_id: id_a, active: true, open: true, .. };
+    assert(s_old.sent_to.try_push(id_b));
+    var s_new = ir::RelayServerSession { peer_id: id_a, active: true, open: true, .. };
+    var sp_b, cp_b, ok_pb = net::open_virtual_pipe_pair();
+    assert(ok_pb);
+    var s_peer = ir::RelayServerSession { tr: sp_b, peer_id: id_b, active: true, open: true, .. };
+    assert(ir::relay_hub_add_session(hub2, s_old));
+    assert(ir::relay_hub_add_session(hub2, s_new));
+    assert(ir::relay_hub_add_session(hub2, s_peer));
+    assert(!hub2.sessions[0].active && hub2.sessions[1].active);
+    var gone_wire: u8[>..] = [];
+    ir::notify_hub_endpoint_gone(hub2, 0, gone_wire);
+    assert(gone_wire.len == 0);
+    hub2.sessions[1].active = false;
+    ir::notify_hub_endpoint_gone(hub2, 0, gone_wire);
+    assert(gone_wire.len > 0);
+    cp_b.close();
+    ir::relay_hub_close_all(hub2);
+}
+
 fn main() {
     let argv = args();
     if argv.len == 4 && argv[1] == "--write-test-pem" {
@@ -870,5 +940,7 @@ fn main() {
     test_relay_ws_challenge_and_wss_ekm();
     test_relay_hub_accept_outcomes();
     test_relay_control_and_uvarint_edges();
+    test_relay_audit_regressions();
+    test_relay_hub_slot_reuse_and_gone();
     print("IROH_RELAY_OK\n");
 }

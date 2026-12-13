@@ -875,6 +875,40 @@ fn test_cache_eviction_and_rx_rejection_edges() {
     assert(!ip::encode_gossip_frame(bad_f, bad_wire));
 }
 
+fn test_gossip_audit_regressions() {
+    let _, id1 = make_peer_key(0x75);
+    var ep = ie::Endpoint { .. };
+    var node = ip::GossipNode { .. };
+    let gcfg = ip::GossipConfig { .. };
+    ip::gossip_node_init(node, ep, gcfg);
+
+    // PROT_C04: full tx_queue pre-check and handle_partial_gossip_write overflow cleanup.
+    for k in ip::GOSSIP_MAX_TX_QUEUE {
+        let tx_s = ip::GossipTxSlot { active: true, tx_seq: (k + 1) as u64, .. };
+        assert(node.tx_queue.try_push(tx_s));
+    }
+    assert(!ip::has_free_tx_queue_slot(node));
+    let conn_s = ip::GossipConn {
+        active: true, connected: true, conn_id: 42, remote_id: id1, has_tx_stream: true, ..
+    };
+    assert(node.conns.try_push(conn_s));
+    assert(!ip::handle_partial_gossip_write(node, ep, id1, 0, 42, 4));
+    assert(!node.conns[0].has_tx_stream);
+
+    // PROT_C07: evict_known_peer_slot preserves connected peers over disconnected peers.
+    for k in ip::GOSSIP_MAX_KNOWN_PEERS {
+        let _, pid = make_peer_key((0x80 + k) as u8);
+        let kp_s = ip::GossipPeerAddr { active: true, peer: pid, .. };
+        assert(node.known_peers.try_push(kp_s));
+    }
+    let connected_pid = node.known_peers[0].peer;
+    node.conns[0].remote_id = connected_pid;
+    let _, id_fresh = make_peer_key(0xF1);
+    let fresh_kp = ip::GossipPeerAddr { active: true, peer: id_fresh, .. };
+    assert(ip::evict_known_peer_slot(node, fresh_kp));
+    assert(core::ct_eq_bytes(node.known_peers[0].peer.bytes[..], connected_pid.bytes[..]));
+}
+
 fn main() {
     test_wire_codecs_and_signing();
     test_malformed_and_forged_rejections();
@@ -885,5 +919,6 @@ fn main() {
     test_forward_join_non_overwrite();
     test_coalesced_stream_drain_over_32();
     test_cache_eviction_and_rx_rejection_edges();
+    test_gossip_audit_regressions();
     print("IROH_GOSSIP_OK\n");
 }

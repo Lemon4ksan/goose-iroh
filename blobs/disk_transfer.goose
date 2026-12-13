@@ -598,6 +598,15 @@ fn drop_disk_conn_slots(srv: DiskBlobServer&, conn_id: u64) {
         if srv.txs[i].conn_id == conn_id { srv.txs[i].active = false; }
     }
 }
+fn drop_disk_stream_slots(srv: DiskBlobServer&, conn_id: u64, stream_id: u64) {
+    for &r in srv.reqs {
+        if r.active && r.conn_id == conn_id && r.stream_id == stream_id { r.active = false; }
+    }
+    for &t in srv.txs {
+        if t.active && t.conn_id == conn_id && t.stream_id == stream_id { t.active = false; }
+    }
+}
+
 // Processes one routed endpoint event for `IROH_DISK_BLOBS_ALPN`.
 fn disk_blob_server_on_event(
     srv:   DiskBlobServer&,
@@ -608,6 +617,10 @@ fn disk_blob_server_on_event(
     if ev.kind == ie::IrohEndpointEventKind.ConnectionClosed ||
         ev.kind == ie::IrohEndpointEventKind.AuthRejected {
         drop_disk_conn_slots(srv, ev.conn_id);
+        return;
+    }
+    if ev.kind == ie::IrohEndpointEventKind.StreamReset {
+        drop_disk_stream_slots(srv, ev.conn_id, ev.stream_id);
         return;
     }
     guard ev.kind == ie::IrohEndpointEventKind.StreamReadable else { return; }

@@ -760,6 +760,49 @@ fn test_magicsock_guards_and_candidate_eviction() {
     assert(!ie::maybe_check_peer_fallback(ms, ep, 99, 1000));
 }
 
+fn test_probe_active_candidate_autonomous_fallback() {
+    // ENDP_C03: probe_active_direct_candidate increments probe_attempts and falls back at max.
+    let c_a = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_port: 0, .. };
+    let c_b = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_port: 0, .. };
+    var ep_a, err_a = ie::endpoint_bind(c_a);
+    var ep_b, err_b = ie::endpoint_bind(c_b);
+    assert(err_a == ie::IrohEndpointError.None && err_b == ie::IrohEndpointError.None);
+    defer ie::endpoint_close(ep_a);
+    defer ie::endpoint_close(ep_b);
+
+    var now_ns: u64 = 1000000000;
+    let addr_b = ie::endpoint_addr(ep_b);
+    let cid, err_d = ie::endpoint_dial(ep_a, addr_b, TEST_ALPN, now_ns);
+    assert(err_d == ie::IrohEndpointError.None);
+    for _ in 40 {
+        ie::endpoint_step(ep_a, now_ns);
+        ie::endpoint_step(ep_b, now_ns);
+        now_ns += 5000000;
+    }
+
+    var ms = ie::magicsock_init(ep_a);
+    ms.cfg.max_probe_attempts = 2;
+    ms.cfg.direct_stale_ns = 1000;
+    ms.cfg.probe_interval_ns = 1000;
+    ep_a.relay_connected = true;
+    let id_b = ep_b.local_id;
+    let slot = ie::alloc_or_update_magicsock_peer(ms, cid, id_b, ie::MagicPathKind.DirectUdp);
+    assert(slot >= 0);
+    assert(ie::upsert_peer_candidate(ms.peers[slot], "127.0.0.1", ep_b.local_port, 1, now_ns));
+    assert(ms.peers[slot].active_ip.try_set("127.0.0.1"));
+    ms.peers[slot].active_port = ep_b.local_port;
+
+    now_ns += 5000;
+    assert(ie::probe_active_direct_candidate(ms, ep_a, ms.peers[slot], now_ns));
+    assert(ms.peers[slot].candidates[0].probe_attempts == 1);
+    now_ns += 5000;
+    assert(ie::probe_active_direct_candidate(ms, ep_a, ms.peers[slot], now_ns));
+    assert(ms.peers[slot].candidates[0].probe_attempts == 2);
+    now_ns += 5000;
+    assert(ie::probe_active_direct_candidate(ms, ep_a, ms.peers[slot], now_ns));
+    assert(ms.peers[slot].path_kind == ie::MagicPathKind.Relay);
+}
+
 fn main() {
     test_autonomous_relay_to_direct_upgrade();
     test_direct_dial_and_candidate_bounds();
@@ -767,5 +810,6 @@ fn main() {
     test_pkarr_direct_when_relay_and_idle();
     test_non_qad_idle_and_reconnect();
     test_magicsock_guards_and_candidate_eviction();
+    test_probe_active_candidate_autonomous_fallback();
     print("IROH_MAGICSOCK_OK\n");
 }

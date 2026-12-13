@@ -105,15 +105,24 @@ struct AgentStreamRxSlot {
     rx_len:    i64  = 0,
 }
 
+struct AgentRejectedStream {
+    active:    bool = false,
+    conn_id:   u64  = 0,
+    stream_id: u64  = 0,
+}
+
 // Stateful `/iroh-agent/1` session manager for both client invocations and server dispatch.
 struct AgentRpcPeer {
-    next_req_id:     u64                     = 1,
-    inflight:        AgentInflightSlot[..32] = [],
-    streams:         AgentStreamRxSlot[..32] = [],
-    scratch_tx:      u8[..17535]             = [],
-    rejected_frames: i64                     = 0,
-    seq_errors:      i64                     = 0,
-    rx_arena:        u8[>..]                 = [],
+    next_req_id:      u64                       = 1,
+    inflight:         AgentInflightSlot[..32]   = [],
+    streams:          AgentStreamRxSlot[..32]   = [],
+    rejected_streams: AgentRejectedStream[..32] = [],
+    reject_cursor:    i64                       = 0,
+    scratch_tx:       u8[..17535]               = [],
+    rejected_frames:  i64                       = 0,
+    seq_errors:       i64                       = 0,
+    last_err_code:    u64                       = 0,
+    rx_arena:         u8[>..]                   = [],
 }
 
 // Returns `true` when `method` matches one of the canonical `/iroh-agent/1` methods.
@@ -445,6 +454,47 @@ fn scrub_and_clear_rx_slot(peer: AgentRpcPeer&, sidx: i64) {
     peer.streams[sidx] = AgentStreamRxSlot { .. };
 }
 
+fn clear_rejected_streams_for_conn(peer: AgentRpcPeer&, conn_id: u64) {
+    for &r in peer.rejected_streams {
+        if r.active && r.conn_id == conn_id { r = AgentRejectedStream { .. }; }
+    }
+}
+
+fn clear_rejected_stream(peer: AgentRpcPeer&, conn_id: u64, stream_id: u64) {
+    for &r in peer.rejected_streams {
+        if r.active && r.conn_id == conn_id && r.stream_id == stream_id {
+            r = AgentRejectedStream { .. };
+        }
+    }
+}
+
+fn is_stream_rejected(peer: const AgentRpcPeer&, conn_id: u64, stream_id: u64) -> bool {
+    for &r in peer.rejected_streams {
+        if r.active && r.conn_id == conn_id && r.stream_id == stream_id { return true; }
+    }
+    return false;
+}
+
+fn mark_stream_rejected(peer: AgentRpcPeer&, conn_id: u64, stream_id: u64) {
+    if is_stream_rejected(peer, conn_id, stream_id) { return; }
+    let entry = AgentRejectedStream { active: true, conn_id: conn_id, stream_id: stream_id };
+    for &r in peer.rejected_streams {
+        if !r.active {
+            r = entry;
+            return;
+        }
+    }
+    if peer.rejected_streams.len < AGENT_RPC_MAX_INFLIGHT {
+        let _ = peer.rejected_streams.try_push(entry);
+        return;
+    }
+    let idx = peer.reject_cursor % AGENT_RPC_MAX_INFLIGHT;
+    if idx >= 0 && idx < peer.rejected_streams.len {
+        peer.rejected_streams[idx] = entry;
+    }
+    peer.reject_cursor = (idx + 1) % AGENT_RPC_MAX_INFLIGHT;
+}
+
 // Releases stream RX buffers and inflight slots bound to `(conn_id, stream_id)`.
 fn peer_cleanup_stream(peer: AgentRpcPeer&, conn_id: u64, stream_id: u64) {
     for i in peer.streams.len {
@@ -471,6 +521,7 @@ fn peer_cleanup_conn(peer: AgentRpcPeer&, conn_id: u64) {
     for &slot in peer.inflight {
         if slot.active && slot.conn_id == conn_id { slot = AgentInflightSlot { .. }; }
     }
+    clear_rejected_streams_for_conn(peer, conn_id);
 }
 
 fn shift_arena_slot_left(arena: u8[>..]&, base: i64, rlen: i64, consumed: i64) -> bool {
@@ -484,6 +535,7 @@ fn shift_arena_slot_left(arena: u8[>..]&, base: i64, rlen: i64, consumed: i64) -
     guard rem <= src_tail.len else { return false; }
     let src = src_tail[..rem];
     for i in rem { dst[i] = src[i]; }
+    core::secure_zeroize_slice(tail[rem..rlen]);
     return true;
 }
 
@@ -542,14 +594,19 @@ fn apply_rx_invoke_req(
     return true;
 }
 
-fn apply_rx_cancel_req(peer: AgentRpcPeer&, conn_id: u64, frame: const AgentFrame&) -> bool {
+fn apply_rx_cancel_req(
+    peer:      AgentRpcPeer&,
+    conn_id:   u64,
+    stream_id: u64,
+    frame:     const AgentFrame&,
+) -> bool {
     let idx = find_inflight_slot(peer, conn_id, frame.req_id);
     guard idx >= 0 && idx < peer.inflight.len else {
         peer.rejected_frames += 1;
         return false;
     }
     let slot .= peer.inflight[idx];
-    guard !slot.is_outbound else {
+    guard !slot.is_outbound && slot.stream_id == stream_id else {
         peer.rejected_frames += 1;
         return false;
     }
@@ -620,7 +677,7 @@ fn validate_and_apply_rx_frame(
         Ping => true,
         Pong => true,
         InvokeReq => apply_rx_invoke_req(peer, conn_id, stream_id, frame),
-        CancelReq => apply_rx_cancel_req(peer, conn_id, frame),
+        CancelReq => apply_rx_cancel_req(peer, conn_id, stream_id, frame),
         StreamChunk => apply_rx_server_reply(peer, conn_id, stream_id, frame),
         InvokeResp => apply_rx_server_reply(peer, conn_id, stream_id, frame),
         ErrorResp => apply_rx_server_reply(peer, conn_id, stream_id, frame),
@@ -711,6 +768,7 @@ fn commit_chunk_to_slot(
 fn peer_feed_rx_chunk(
     peer: AgentRpcPeer&, conn_id: u64, stream_id: u64, data: const u8[:], fin: bool,
 ) -> bool {
+    guard !is_stream_rejected(peer, conn_id, stream_id) else { return false; }
     if data.len == 0 && !fin { return true; }
     let sidx = get_or_alloc_stream_rx_slot(peer, conn_id, stream_id);
     guard sidx >= 0 && sidx < peer.streams.len else { peer.rejected_frames += 1; return false; }
@@ -732,7 +790,7 @@ fn copy_arena_tail_to_slot(
     if rlen < 0 || n > AGENT_RPC_MAX_STREAM_RX - rlen || base < 0 || base > old_len - AGENT_RPC_MAX_STREAM_RX ||
         !copy_arena_tail_bytes(peer.rx_arena, base + rlen, old_len, n) {
         scrub_arena_tail(peer.rx_arena, old_len);
-        reject_stream_slot(peer, conn_id, stream_id);
+        reject_stream_slot(peer, conn_id, stream_id, AGENT_RPC_ERR_OVERFLOW);
         return false;
     }
     scrub_arena_tail(peer.rx_arena, old_len);
@@ -740,6 +798,13 @@ fn copy_arena_tail_to_slot(
 }
 
 fn peer_ingest_stream_rx(peer: AgentRpcPeer&, ep: ie::Endpoint&, conn_id: u64, stream_id: u64) -> bool {
+    if is_stream_rejected(peer, conn_id, stream_id) {
+        let drop_old = peer.rx_arena.len;
+        var fin_drop = false;
+        let _ = ie::endpoint_stream_read(ep, conn_id, stream_id, peer.rx_arena, fin_drop);
+        scrub_arena_tail(peer.rx_arena, drop_old);
+        return false;
+    }
     let had_slot = find_stream_rx_slot(peer, conn_id, stream_id) >= 0;
     let sidx = get_or_alloc_stream_rx_slot(peer, conn_id, stream_id);
     if sidx < 0 { peer.rejected_frames += 1; return false; }
@@ -755,8 +820,15 @@ fn peer_ingest_stream_rx(peer: AgentRpcPeer&, ep: ie::Endpoint&, conn_id: u64, s
     return copy_arena_tail_to_slot(peer, sidx, old_len, n, fin);
 }
 
-fn reject_stream_slot(peer: AgentRpcPeer&, conn_id: u64, stream_id: u64) {
+fn reject_stream_slot(
+    peer:      AgentRpcPeer&,
+    conn_id:   u64,
+    stream_id: u64,
+    err_code:  u64 = AGENT_RPC_ERR_BAD_FRAME,
+) {
     peer.rejected_frames += 1;
+    peer.last_err_code = err_code;
+    mark_stream_rejected(peer, conn_id, stream_id);
     peer_cleanup_stream(peer, conn_id, stream_id);
 }
 
@@ -832,7 +904,11 @@ fn try_pop_stream_frame(peer: AgentRpcPeer&, sidx: i64, out_frame: AgentFrame&) 
     consume_stream_rx_prefix(peer, sidx, idx);
     if sidx < peer.streams.len {
         let post .= peer.streams[sidx];
-        if post.rx_len == 0 && post.fin_seen { scrub_and_clear_rx_slot(peer, sidx); }
+        if post.fin_seen && post.rx_len == 0 {
+            scrub_and_clear_rx_slot(peer, sidx);
+        } else if post.fin_seen && post.rx_len < 4 {
+            reject_stream_slot(peer, conn_id, stream_id);
+        }
     }
     guard validate_and_apply_rx_frame(peer, conn_id, stream_id, out_frame) else {
         out_frame = AgentFrame { .. };
@@ -851,6 +927,7 @@ fn server_poll_frame(
     out_frame = AgentFrame { .. };
     if ev.kind == ie::IrohEndpointEventKind.StreamReset {
         peer_cleanup_stream(peer, ev.conn_id, ev.stream_id);
+        clear_rejected_stream(peer, ev.conn_id, ev.stream_id);
         return false;
     }
     if ev.kind == ie::IrohEndpointEventKind.ConnectionClosed ||
@@ -858,14 +935,23 @@ fn server_poll_frame(
         peer_cleanup_conn(peer, ev.conn_id);
         return false;
     }
+    let prev_rej = peer.rejected_frames;
+    peer.last_err_code = 0;
     if ev.kind == ie::IrohEndpointEventKind.StreamReadable {
         guard peer_ingest_stream_rx(peer, ep, ev.conn_id, ev.stream_id) else {
+            if peer.rejected_frames > prev_rej && peer.last_err_code != 0 {
+                ie::endpoint_close_conn(ep, ev.conn_id, peer.last_err_code, "agent_rpc overflow");
+            }
             return false;
         }
     }
     let sidx = find_stream_rx_slot(peer, ev.conn_id, ev.stream_id);
     if sidx >= 0 {
-        return try_pop_stream_frame(peer, sidx, out_frame);
+        let ok_pop = try_pop_stream_frame(peer, sidx, out_frame);
+        if !ok_pop && peer.rejected_frames > prev_rej && peer.last_err_code != 0 {
+            ie::endpoint_close_conn(ep, ev.conn_id, peer.last_err_code, "agent_rpc bad frame");
+        }
+        return ok_pop;
     }
     return false;
 }
@@ -883,7 +969,7 @@ fn peer_drain_frame(
     for i in peer.streams.len {
         guard i < peer.streams.len else { break; }
         let s .= peer.streams[i];
-        if s.active && s.rx_len >= 4 {
+        if s.active && (s.rx_len >= 4 || s.fin_seen) {
             let cid = s.conn_id;
             let sid = s.stream_id;
             if try_pop_stream_frame(peer, i, out_frame) {

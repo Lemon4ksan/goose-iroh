@@ -443,10 +443,25 @@ fn test_mp_coord_path_selection_and_events() {
     assert(!ie::mp_coord_on_event(coord, ev_other));
 }
 
+fn test_open_mp_path_failure_rollback() {
+    // ENDP_C05: open_and_track_mp_path does not track a connection/path slot when open fails.
+    let cfg = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_udp: true, enable_multipath: true, .. };
+    var ep, err_b = ie::endpoint_bind(cfg);
+    assert(err_b == ie::IrohEndpointError.None);
+    defer ie::endpoint_close(ep);
+
+    var coord = ie::MultipathEndpointCoord { .. };
+    let pid, ok_p = ie::open_and_track_mp_path(
+        coord, ep, 999999, ie::MultipathTransport.DirectUdp, "127.0.0.1", 4433,
+    );
+    assert(!ok_p && pid == 0 && coord.conns.len == 0);
+}
+
 fn main() {
     test_app_datagram_codec();
     test_live_udp_multipath_and_datagrams();
     test_relay_plus_nonblocking_direct_path();
     test_mp_coord_path_selection_and_events();
+    test_open_mp_path_failure_rollback();
     print("IROH_QUIC_MP_OK\n");
 }

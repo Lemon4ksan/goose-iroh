@@ -39,23 +39,23 @@ protocol primitives:
 
 ## Module overview
 
-| Module | Scope | Status |
-| :--- | :--- | :--- |
-| `base/` (`iroh_base`) | `EndpointId`, `RelayUrl`, `EndpointAddr`, `.iroh.invalid` labels | Implemented |
-| `relay/` (`iroh_relay`) | Postcard frames, `BLAKE3` + TLS EKM auth, WS client & server hub | Implemented |
-| `relay/pool.goose` | `RelayPool` RTT/health failover, `RelayMetricsSnapshot` Prometheus text | Implemented |
-| `lookup/` (`iroh_lookup`) | `Pkarr` (`BEP44`), `_iroh` TXT DNS, `MemoryLookup`, AI `ServiceDirectory` | Implemented |
-| `lookup/mdns.goose` | `_iroh._udp.local.` mDNS discovery, `PkarrAutoPublisher` backoff | Implemented |
-| `net_report/` (`iroh_net_report`) | `/generate_204` probes, NAT-PMP/PCP/UPnP portmapper, `NetReport` | Implemented |
-| `endpoint/` (`iroh_endpoint`) | RPK QUIC endpoint, `fd7a::` mux, QAD, `MagicSockState`, `peer_filter` | Implemented |
-| `endpoint/quic_multipath.goose` | QUIC Multipath UDP + relay paths, RFC 9221 `AppDatagram` channels | Implemented |
-| `protocol/` (`iroh_protocol`) | ALPN `Router` accept/dispatch loop and `/iroh-agent/1` streaming RPC | Implemented |
-| `protocol/gossip.goose` | HyParView + Plumtree topic gossip (`/iroh-gossip/1`) | Implemented |
-| `blobs/` (`iroh_blobs`) | `BlobTicket`, in-memory Bao, `DiskBlobStore` & `BlobCollection` | Implemented |
-| `blobs/disk_transfer.goose` | Disk-to-disk Bao chunk proofs and `BlobCollection` transfer | Implemented |
-| `apps/` | `iroh_relayd` (with `/metrics`), `iroh_cli`, and AI host `iroh_agentd` | Implemented |
-| `interop/` | Cross-implementation wire tests against Rust `vendor/iroh` | Implemented |
-| `examples/` | Direct RPK echo, relay-to-UDP upgrade, and `ai_agent_demo` | Implemented |
+| Module | Scope |
+| :--- | :--- |
+| `base/` (`iroh_base`) | `EndpointId`, `RelayUrl`, `EndpointAddr`, `.iroh.invalid` labels |
+| `relay/` (`iroh_relay`) | Postcard frames, `BLAKE3` + TLS EKM auth, WS client & server hub |
+| `relay/pool.goose` | `RelayPool` RTT/health failover, `RelayMetricsSnapshot` Prometheus text |
+| `lookup/` (`iroh_lookup`) | `Pkarr` (`BEP44`), `_iroh` TXT DNS, `MemoryLookup`, AI `ServiceDirectory` |
+| `lookup/mdns.goose` | `_iroh._udp.local.` mDNS discovery, `PkarrAutoPublisher` backoff |
+| `net_report/` (`iroh_net_report`) | `/generate_204` probes, NAT-PMP/PCP/UPnP portmapper, `NetReport` |
+| `endpoint/` (`iroh_endpoint`) | RPK QUIC endpoint, `fd7a::` mux, QAD, `MagicSockState`, `peer_filter` |
+| `endpoint/quic_multipath.goose` | QUIC Multipath UDP + relay paths, RFC 9221 `AppDatagram` channels |
+| `protocol/` (`iroh_protocol`) | ALPN `Router` accept/dispatch loop and `/iroh-agent/1` streaming RPC |
+| `protocol/gossip.goose` | HyParView + Plumtree topic gossip (`/iroh-gossip/1`) |
+| `blobs/` (`iroh_blobs`) | `BlobTicket`, in-memory Bao, `DiskBlobStore` & `BlobCollection` |
+| `blobs/disk_transfer.goose` | Disk-to-disk Bao chunk proofs and `BlobCollection` transfer |
+| `apps/` | `iroh_relayd` (with `/metrics`), `iroh_cli`, and AI host `iroh_agentd` |
+| `interop/` | Cross-implementation wire tests against Rust `vendor/iroh` |
+| `examples/` | Direct RPK echo, relay-to-UDP upgrade, and `ai_agent_demo` |
 
 ## Prerequisites
 

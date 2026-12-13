@@ -264,17 +264,19 @@ fn open_and_track_mp_path(
     peer_ip:   const u8[:],
     peer_port: u16,
 ) -> u64, bool {
-    let c_idx = ensure_mp_conn_idx(coord, conn_id);
-    guard c_idx >= 0 else { return 0, false; }
+    let existed = find_mp_conn_idx(coord, conn_id) >= 0;
     let pid, ok_open = quic::quic_endpoint_open_path(ep.quic, conn_id, peer_ip, peer_port);
     guard ok_open else { return 0, false; }
+    let c_idx = ensure_mp_conn_idx(coord, conn_id);
     var entry = MultipathPathEntry {
         active:          true, path_id: pid, transport: transport,
         local_available: true, remote_available: true, peer_port: peer_port, ..
     };
-    guard c_idx >= 0 && c_idx < coord.conns.len else { return 0, false; }
-    if entry.peer_ip.try_set(peer_ip) {
+    if c_idx >= 0 && c_idx < coord.conns.len && entry.peer_ip.try_set(peer_ip) {
         if upsert_mp_path_entry(coord.conns[c_idx], entry) { return pid, true; }
+    }
+    if !existed && c_idx >= 0 && c_idx < coord.conns.len {
+        coord.conns[c_idx] = MultipathConnState { .. };
     }
     let _ = quic::quic_endpoint_abandon_path(
         ep.quic, conn_id, pid, rfc::QUIC_MP_ERR_RESOURCE_LIMIT_REACHED,
@@ -320,10 +322,15 @@ fn mp_coord_open_relay_path(
         return 0, false;
     }
     var vloc_ip: u8[..64] = [];
-    guard alloc_or_get_relay_route(ep.relay_routes, peer_id, vloc_ip) else { return 0, false; }
-    return open_and_track_mp_path(
+    var created = false;
+    guard alloc_relay_route_slot(ep.relay_routes, peer_id, false, vloc_ip, created) else {
+        return 0, false;
+    }
+    let pid, ok_open = open_and_track_mp_path(
         coord, ep, conn_id, MultipathTransport.Relay, vloc_ip[..], IROH_RELAY_VLOC_PORT,
     );
+    if !ok_open && created { release_relay_route(ep.relay_routes, peer_id); }
+    return pid, ok_open;
 }
 // Updates scheduling status (`Available` or `Backup`) for `path_id` and records local state.
 fn mp_coord_set_path_status(

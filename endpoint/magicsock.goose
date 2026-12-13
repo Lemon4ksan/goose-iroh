@@ -1001,10 +1001,24 @@ fn probe_active_direct_candidate(ms: MagicSockState&, ep: Endpoint&, p: MagicSoc
     let cidx = find_candidate_idx(p.candidates, p.active_ip[..], aport);
     guard cidx >= 0 && cidx < p.candidates.len else { return false; }
     let cand .= p.candidates[cidx];
+    let max_att = max(ms.cfg.max_probe_attempts, 1);
+    if cand.probe_attempts >= max_att {
+        let pace = max(ms.cfg.probe_interval_ns, 1);
+        guard cand.last_probe_ns == 0 || elapsed_ns(now_ns, cand.last_probe_ns) >= pace else {
+            return false;
+        }
+        return fallback_peer_to_relay(ms, ep, p, now_ns);
+    }
+    let wait_ns = if cand.probe_attempts == 0 {
+        ms.cfg.direct_stale_ns
+    } else {
+        max(ms.cfg.probe_interval_ns, 1)
+    };
     let last_p = cand.last_probe_ns;
-    guard last_p == 0 || elapsed_ns(now_ns, last_p) >= ms.cfg.direct_stale_ns else { return false; }
+    guard last_p == 0 || elapsed_ns(now_ns, last_p) >= wait_ns else { return false; }
     guard endpoint_probe_path(ep, p.conn_id, p.active_ip[..], aport) else { return false; }
     ms.probes_sent = core::add_sat_u64(ms.probes_sent, 1);
+    cand.probe_attempts = core::add_sat_u32(cand.probe_attempts, 1);
     cand.last_probe_ns = now_ns;
     return true;
 }
@@ -1143,12 +1157,25 @@ fn reanchor_direct_on_relay_close(ms: MagicSockState&, ep: Endpoint&) -> bool {
     return sent_cnt > 0;
 }
 
+fn sync_direct_udp_rx_activity(ms: MagicSockState&, ep: const Endpoint&) {
+    for &p in ms.peers {
+        if p.active && p.connected && p.path_kind == MagicPathKind.DirectUdp
+            && p.active_port > 0 && p.active_ip.len > 0 {
+            let rx_ns = endpoint_last_udp_rx_ns(ep, p.active_ip[..], p.active_port);
+            if rx_ns > p.last_direct_activity_ns {
+                record_direct_activity(p, rx_ns);
+            }
+        }
+    }
+}
+
 // Drives `endpoint_step`, drains events, coordinates QAD/NAT probing, and manages fallbacks.
 fn magicsock_step(ms: MagicSockState&, ep: Endpoint&, now_ns: u64) {
     guard ep.quic.generation != 0 else { return; }
     sync_local_addrs_from_ep(ms, ep);
     endpoint_step(ep, now_ns);
     drain_ep_events_into_magicsock(ms, ep, now_ns);
+    sync_direct_udp_rx_activity(ms, ep);
     var queued_tx = reanchor_direct_on_relay_close(ms, ep);
     for i in ms.peers.len {
         if step_magicsock_peer(ms, ep, i, now_ns) {
@@ -1158,5 +1185,6 @@ fn magicsock_step(ms: MagicSockState&, ep: Endpoint&, now_ns: u64) {
     if queued_tx {
         endpoint_step(ep, now_ns);
         drain_ep_events_into_magicsock(ms, ep, now_ns);
+        sync_direct_udp_rx_activity(ms, ep);
     }
 }

@@ -41,15 +41,19 @@ def check_cli_flags(dnsd_bin: str) -> None:
     if st.returncode != 0 or "DNSD_DOCTOR_OK" not in st.stdout:
         raise RuntimeError(f"--self-test failed: rc={st.returncode} out={st.stdout!r}")
 
-    bad = subprocess.run(
-        [dnsd_bin, "--state-dir", "../escape"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=15,
-    )
-    if bad.returncode == 0:
-        raise RuntimeError("expected non-zero exit for --state-dir ../escape")
+    for bad_args in (
+        ["--state-dir", "../escape"],
+        ["--idle-timeout-ms", "999999999999999"],
+    ):
+        bad = subprocess.run(
+            [dnsd_bin, *bad_args],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if bad.returncode == 0:
+            raise RuntimeError(f"expected non-zero exit for {bad_args!r}")
 
 
 def run_daemon_phase(

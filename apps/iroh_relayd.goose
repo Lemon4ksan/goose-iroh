@@ -23,6 +23,7 @@ const RELAYD_MAX_HTTP_HEAD:            i64         = 8192;
 const RELAYD_MAX_HTTP_BODY:            i64         = 2048;
 const RELAYD_MAX_PEM_BYTES:            i64         = 65536;
 const RELAYD_MAX_PKARR_RECORDS:        i64         = 256;
+const RELAYD_MAX_IDLE_MS:              i64         = 9223372036854;
 const RELAYD_NO_CONTENT_CHALLENGE_HDR: const u8[:] = "X-Iroh-Challenge";
 const RELAYD_NO_CONTENT_RESPONSE_HDR:  const u8[:] = "X-Iroh-Response";
 const RELAYD_HEALTHZ_JSON:             const u8[:] =
@@ -163,7 +164,8 @@ fn apply_relayd_kv_opt(
         return true;
     }
     if flag == "--canonical-url" {
-        guard cfg.canonical_url.try_set(val) else {
+        var tmp_url = ib::RelayUrl { .. };
+        guard cfg.canonical_url.try_set(val) && ib::parse_relay_url(val, tmp_url) else {
             return set_relayd_err(cfg, "invalid --canonical-url");
         }
         return true;
@@ -199,6 +201,9 @@ fn apply_relayd_num_opt(
         return true;
     }
     if flag == "--idle-ms" {
+        guard num <= RELAYD_MAX_IDLE_MS else {
+            return set_relayd_err(cfg, "invalid --idle-ms");
+        }
         cfg.idle_timeout_ms = num as u64;
         return true;
     }
@@ -399,7 +404,7 @@ fn sync_relayd_hub_metrics(
         }
     }
     metrics.active_sessions = open_cnt as u64;
-    metrics.sessions_disconnected = closed_cnt as u64;
+    metrics.sessions_disconnected = max(hub.sessions_closed, closed_cnt as u64);
     metrics.datagrams_forwarded = hub.datagrams_forwarded;
     metrics.datagrams_dropped = hub.datagrams_dropped;
     metrics.bytes_forwarded = hub.bytes_forwarded;
@@ -508,7 +513,7 @@ fn accept_relayd_conn(
     handle_accepted_transport(tr, scfg, hub, pkarr_store, pk_metrics, metrics, timeout_ms);
 }
 
-fn build_server_cfg(cfg: const RelaydConfig&, actual_port: u16) -> ir::RelayServerConfig {
+fn build_server_cfg(cfg: const RelaydConfig&, actual_port: u16) -> ir::RelayServerConfig, bool {
     var scfg = ir::RelayServerConfig {
         min_protocol_version: cfg.min_version,
         ..
@@ -516,19 +521,27 @@ fn build_server_cfg(cfg: const RelaydConfig&, actual_port: u16) -> ir::RelayServ
     let _ = scfg.auth_token.try_set(cfg.auth_token[..]);
     if cfg.canonical_url.len > 0 {
         var rurl = ib::RelayUrl { .. };
-        if ib::parse_relay_url(cfg.canonical_url[..], rurl) {
-            let _ = ib::relay_url_signature_canonical(rurl, scfg.relay_canonical_url);
+        guard ib::parse_relay_url(cfg.canonical_url[..], rurl) &&
+            ib::relay_url_signature_canonical(rurl, scfg.relay_canonical_url) else {
+            return scfg, false;
         }
-        return scfg;
+        return scfg, scfg.relay_canonical_url.len > 0;
     }
     var raw_url: u8[..128] = [];
     let scheme = if cfg.tls_cert_path.len > 0 { "https://" } else { "http://" };
-    format(raw_url, scheme, cfg.bind_ip[..], ":", actual_port, "/");
-    var rurl = ib::RelayUrl { .. };
-    if ib::parse_relay_url(raw_url[..], rurl) {
-        let _ = ib::relay_url_signature_canonical(rurl, scfg.relay_canonical_url);
+    let need_brackets = cfg.bind_ip.len > 0 && cfg.bind_ip[0] != '[' &&
+        core::contains_byte(cfg.bind_ip[..], ':');
+    if need_brackets {
+        format(raw_url, scheme, "[", cfg.bind_ip[..], "]:", actual_port, "/");
+    } else {
+        format(raw_url, scheme, cfg.bind_ip[..], ":", actual_port, "/");
     }
-    return scfg;
+    var rurl = ib::RelayUrl { .. };
+    guard ib::parse_relay_url(raw_url[..], rurl) &&
+        ib::relay_url_signature_canonical(rurl, scfg.relay_canonical_url) else {
+        return scfg, false;
+    }
+    return scfg, scfg.relay_canonical_url.len > 0;
 }
 
 fn relayd_should_stop(
@@ -543,7 +556,7 @@ fn relayd_should_stop(
     if cfg.max_requests > 0 && req_cnt >= cfg.max_requests { return true; }
     if cfg.idle_timeout_ms > 0 {
         let now_ns = clock_ns() as u64;
-        let idle_ns: u64 = cfg.idle_timeout_ms * 1000000;
+        let idle_ns = core::mul_sat_u64(cfg.idle_timeout_ms, 1000000);
         if now_ns >= last_act_ns && now_ns - last_act_ns >= idle_ns { return true; }
     }
     return false;
@@ -647,7 +660,11 @@ fn main() {
     defer net::tcp_close(listen_fd);
 
     let actual_port = net::tcp_getsockname_port(listen_fd);
-    let scfg = build_server_cfg(cfg, actual_port);
+    let scfg, ok_scfg = build_server_cfg(cfg, actual_port);
+    if !ok_scfg {
+        write_stderr("iroh_relayd: invalid canonical relay URL\n");
+        exit(1);
+    }
     var banner: u8[..384] = [];
     format(
         banner, "READY_PORT:", actual_port, "\nREADY_URL:", scfg.relay_canonical_url[..], "\n",

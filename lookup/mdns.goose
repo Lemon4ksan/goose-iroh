@@ -319,13 +319,19 @@ fn build_mdns_announce_packet<B>(ann: const MdnsAnnouncement&, out: B&) -> bool 
     return out.try_append(b.buf[..]);
 }
 
+struct MdnsPendingAddr {
+    owner: u8[..256]    = [],
+    ip:    core::IpAddr = core::IpAddr { .. },
+}
+
 struct MdnsParseState {
-    has_id:         bool           = false,
-    has_port:       bool           = false,
-    has_ttl:        bool           = false,
-    has_partial_ai: bool           = false,
-    partial_ai:     AiServiceAttrs = AiServiceAttrs { .. },
-    target_host:    u8[..256]      = [],
+    has_id:         bool                 = false,
+    has_port:       bool                 = false,
+    has_ttl:        bool                 = false,
+    has_partial_ai: bool                 = false,
+    partial_ai:     AiServiceAttrs       = AiServiceAttrs { .. },
+    target_host:    u8[..256]            = [],
+    pending_addrs:  MdnsPendingAddr[..8] = [],
 }
 
 fn bind_mdns_id(state: MdnsParseState&, ann: MdnsAnnouncement&, id: const ib::EndpointId&) -> bool {
@@ -465,7 +471,10 @@ fn step_mdns_txt_chunk(
     state: MdnsParseState&,
     ann:   MdnsAnnouncement&,
 ) -> bool {
-    let p = pos;
+    let saved_pos = pos;
+    var committed = false;
+    defer if !committed { pos = saved_pos; };
+    let p = saved_pos;
     guard p >= 0 && p < sub.len else { return false; }
     let tail = sub[p..];
     let clen = tail[0] as i64;
@@ -473,8 +482,13 @@ fn step_mdns_txt_chunk(
     guard clen <= rest.len else { return false; }
     let chunk = rest[..clen];
     pos = p + 1 + clen;
-    if clen == 0 { return true; }
-    return parse_mdns_txt_entry(chunk, state, ann);
+    if clen == 0 {
+        committed = true;
+        return true;
+    }
+    guard parse_mdns_txt_entry(chunk, state, ann) else { return false; }
+    committed = true;
+    return true;
 }
 
 // Decodes DNS-SD TXT character strings up to `rdata_end`, updating `idx`.
@@ -508,6 +522,9 @@ fn decode_mdns_txt_rdata(
 // Example:
 //   step_mdns_question(wire, idx, out) -> true
 fn step_mdns_question(raw: const u8[:], idx: i64&, out: MdnsParsedPacket&) -> bool {
+    let saved_idx = idx;
+    var committed = false;
+    defer if !committed { idx = saved_idx; };
     var qname: u8[..256] = [];
     guard dns::decode_name(raw, idx, qname) else { return false; }
     let q_off = idx;
@@ -521,6 +538,7 @@ fn step_mdns_question(raw: const u8[:], idx: i64&, out: MdnsParsedPacket&) -> bo
         out.has_iroh_ptr_query = true;
         if (qclass_raw & MDNS_CLASS_QU_BIT) != 0 { out.unicast_reply_requested = true; }
     }
+    committed = true;
     return true;
 }
 
@@ -537,12 +555,19 @@ fn step_mdns_ptr_rr(
     state:     MdnsParseState&,
     ann:       MdnsAnnouncement&,
 ) -> bool {
+    let saved_idx = idx;
+    var committed = false;
+    defer if !committed { idx = saved_idx; };
     var target: u8[..256] = [];
     guard dns::decode_name(raw, idx, target) && idx == rdata_end else { return false; }
-    guard is_mdns_service_name(rr_owner) else { return true; }
+    if !is_mdns_service_name(rr_owner) {
+        committed = true;
+        return true;
+    }
     let id, ok_id = parse_mdns_instance_name(target[..]);
     guard ok_id && bind_mdns_id(state, ann, id) else { return false; }
     bind_mdns_ttl(state, ann, ttl);
+    committed = true;
     return true;
 }
 
@@ -559,43 +584,51 @@ fn step_mdns_srv_rr(
     state:     MdnsParseState&,
     ann:       MdnsAnnouncement&,
 ) -> bool {
-    let s_off = idx;
+    let saved_idx = idx;
+    var committed = false;
+    defer if !committed { idx = saved_idx; };
+    let s_off = saved_idx;
     guard s_off >= 0 && rdata_end <= raw.len && rdata_end - s_off >= 6 else { return false; }
     let port = core::read_be_u16(raw, s_off + 4);
     idx = s_off + 6;
     var host: u8[..256] = [];
     guard dns::decode_name(raw, idx, host) && idx == rdata_end else { return false; }
     let owner_id, ok_own = parse_mdns_instance_name(rr_owner);
-    guard ok_own else { return true; }
+    if !ok_own {
+        committed = true;
+        return true;
+    }
     guard bind_mdns_id(state, ann, owner_id) else { return false; }
     guard ttl == 0 || port != 0 else { return false; }
     if state.has_port && ann.quic_port != port { return false; }
     ann.quic_port = port;
     state.has_port = port != 0;
     bind_mdns_ttl(state, ann, ttl);
-    return state.target_host.try_set(strip_trailing_dot_slice(host[..]));
+    guard state.target_host.try_set(strip_trailing_dot_slice(host[..])) else { return false; }
+    committed = true;
+    return true;
 }
 
-fn append_mdns_ip_addr(addr_bytes: const u8[:], is_v4: bool, ann: MdnsAnnouncement&) {
+// Example:
+//   let ip, ok = parse_mdns_ip_addr(raw[0..4], true);
+fn parse_mdns_ip_addr(addr_bytes: const u8[:], is_v4: bool) -> core::IpAddr, bool {
     let want_len: i64 = if is_v4 { 4 } else { 16 };
-    guard addr_bytes.len == want_len else { return; }
+    guard addr_bytes.len == want_len else { return core::IpAddr { .. }, false; }
     let fam = if is_v4 { core::IpFamily.V4 } else { core::IpFamily.V6 };
     var ip = core::IpAddr { family: fam, .. };
     for j in want_len { ip.bytes[j] = addr_bytes[j]; }
-    let _ = ann.addrs.try_push(ip);
+    return ip, true;
 }
 
-// Parses an mDNS `A` (4B) or `AAAA` (16B) RDATA at `idx`.
-//
 // Example:
-//   step_mdns_addr_rr(wire, "<z32>.local", 1, idx, end_off, state, ann) -> true
+//   let ok = step_mdns_addr_rr(pkt, owner, 1, idx, rdata_end, state, ann);
 fn step_mdns_addr_rr(
     raw:       const u8[:],
     rr_owner:  const u8[:],
     rtype:     u16,
     idx:       i64&,
     rdata_end: i64,
-    state:     const MdnsParseState&,
+    state:     MdnsParseState&,
     ann:       MdnsAnnouncement&,
 ) -> bool {
     let is_v4 = rtype == rfc::DNS_QTYPE_A;
@@ -605,9 +638,18 @@ fn step_mdns_addr_rr(
         rdata_end - a_off == want_len else {
         return false;
     }
+    let ip, ok_ip = parse_mdns_ip_addr(raw[a_off..rdata_end], is_v4);
+    guard ok_ip else { return false; }
     let clean_owner = strip_trailing_dot_slice(rr_owner);
-    if state.target_host.len == 0 || core::eq_ascii_fold(clean_owner, state.target_host[..]) {
-        append_mdns_ip_addr(raw[a_off..rdata_end], is_v4, ann);
+    if state.target_host.len > 0 {
+        if core::eq_ascii_fold(clean_owner, state.target_host[..]) {
+            let _ = ann.addrs.try_push(ip);
+        }
+    } else if state.pending_addrs.len < 8 {
+        var pend = MdnsPendingAddr { ip: ip, .. };
+        if pend.owner.try_set(clean_owner) {
+            let _ = state.pending_addrs.try_push(pend);
+        }
     }
     idx = rdata_end;
     return true;
@@ -699,6 +741,9 @@ fn step_mdns_rr(
     state:        MdnsParseState&,
     ann:          MdnsAnnouncement&,
 ) -> bool {
+    let saved_idx = idx;
+    var committed = false;
+    defer if !committed { idx = saved_idx; };
     rr_owner.clear();
     guard dns::decode_name(raw, idx, rr_owner) else { return false; }
     var rtype:     u16 = 0;
@@ -709,9 +754,14 @@ fn step_mdns_rr(
     let rclass = rcls_raw & 0x7FFF;
     if is_authority || rclass != MDNS_CLASS_IN {
         idx = rdata_end;
+        committed = true;
         return true;
     }
-    return dispatch_mdns_rr_rdata(raw, rr_owner[..], rtype, idx, rdata_end, ttl, state, ann);
+    guard dispatch_mdns_rr_rdata(raw, rr_owner[..], rtype, idx, rdata_end, ttl, state, ann) else {
+        return false;
+    }
+    committed = true;
+    return true;
 }
 
 // Parses `count` RRs in one DNS section starting at `idx`.
@@ -727,10 +777,31 @@ fn parse_mdns_rr_section(
     state:        MdnsParseState&,
     ann:          MdnsAnnouncement&,
 ) -> bool {
+    let saved_idx = idx;
+    var committed = false;
+    defer if !committed { idx = saved_idx; };
     for _ in (count as i64) {
         guard step_mdns_rr(raw, idx, is_authority, rr_owner, state, ann) else { return false; }
     }
+    committed = true;
     return true;
+}
+
+fn commit_pending_mdns_addrs(state: const MdnsParseState&, ann: MdnsAnnouncement&) {
+    guard state.pending_addrs.len > 0 else { return; }
+    var expected_host: u8[..256] = [];
+    if state.target_host.len > 0 {
+        let _ = expected_host.try_set(state.target_host[..]);
+    } else {
+        var z32_buf: u8[..52] = [];
+        guard ib::format_z32(ann.endpoint_id, z32_buf) else { return; }
+        format(expected_host, z32_buf[..], ".local");
+    }
+    for &p in state.pending_addrs {
+        if core::eq_ascii_fold(p.owner[..], expected_host[..]) {
+            let _ = ann.addrs.try_push(p.ip);
+        }
+    }
 }
 
 fn finalize_mdns_announcement(state: MdnsParseState&, out: MdnsParsedPacket&) -> bool {
@@ -743,6 +814,7 @@ fn finalize_mdns_announcement(state: MdnsParseState&, out: MdnsParsedPacket&) ->
     if out.announcement.ttl_sec > 0 {
         guard state.has_port && out.announcement.quic_port != 0 else { return false; }
     }
+    commit_pending_mdns_addrs(state, out.announcement);
     out.has_announcement = true;
     return true;
 }
@@ -1164,9 +1236,7 @@ fn pkarr_auto_publisher_update_info(
 fn pkarr_auto_publisher_should_publish(pub_st: const PkarrAutoPublisher&, now_ns: i64 = 0) -> bool {
     guard pub_st.has_info else { return false; }
     if pub_st.dirty { return true; }
-    if pub_st.state == PkarrPublishState.Idle || pub_st.state == PkarrPublishState.Exhausted {
-        return false;
-    }
+    if pub_st.state == PkarrPublishState.Idle { return false; }
     return resolve_mdns_now_ns(now_ns) >= pub_st.next_publish_ns;
 }
 

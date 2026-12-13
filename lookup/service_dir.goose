@@ -649,7 +649,9 @@ fn build_matching_candidate(
 ) -> bool {
     guard !is_service_expired(rec, now_ms) else { return false; }
     guard rec.attrs.role != AiNodeRole.Unknown && rec.attrs.ready else { return false; }
-    if query.role != AiNodeRole.Unknown && rec.attrs.role != query.role { return false; }
+    if !query.any_role && query.role != AiNodeRole.Unknown && rec.attrs.role != query.role {
+        return false;
+    }
     let headroom = ai_service_headroom(rec.attrs);
     guard headroom >= query.min_headroom else { return false; }
     guard tag_list_matches_query(rec.attrs.model_tags[..], query.model_tag[..]) else {

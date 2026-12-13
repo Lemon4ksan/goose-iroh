@@ -78,10 +78,17 @@ struct BlobGetRequest {
 
 // Stored immutable blob index entry pointing into `BlobStore.bao_arena`.
 struct BlobEntryMeta {
-    hash:    BlobHash   = BlobHash { .. },
-    format:  BlobFormat = BlobFormat.Raw,
-    bao_off: i64        = 0,
-    bao_len: i64        = 0,
+    hash:        BlobHash = BlobHash { .. },
+    format_mask: u8       = 0,
+    bao_off:     i64      = 0,
+    bao_len:     i64      = 0,
+}
+
+fn blob_format_bit(format: BlobFormat) -> u8 {
+    return match format {
+        Raw => 1,
+        HashSeq => 2,
+    };
 }
 
 // Bounded in-memory blob store keyed by 32-byte BLAKE3 hash with contiguous Bao arena.
@@ -514,14 +521,20 @@ fn blob_store_add(
     guard bao_encode(data, bao_wire, hash) else { return false; }
 
     let existing = blob_store_find(store, hash);
-    if existing >= 0 {
+    if existing >= 0 && existing < store.entries.len {
+        store.entries[existing].format_mask |= blob_format_bit(format);
         out_hash = hash;
         return true;
     }
     guard store.entries.len < IROH_BLOBS_MAX_STORE else { return false; }
 
     let off = store.bao_arena.len;
-    let meta = BlobEntryMeta { hash: hash, format: format, bao_off: off, bao_len: bao_wire.len };
+    let meta = BlobEntryMeta {
+        hash:        hash,
+        format_mask: blob_format_bit(format),
+        bao_off:     off,
+        bao_len:     bao_wire.len,
+    };
     guard store.entries.try_push(meta) else { return false; }
     store.bao_arena.append(bao_wire[..]);
     out_hash = hash;
@@ -651,7 +664,8 @@ fn finish_blob_server_req(
         return;
     }
     let b_idx = blob_store_find(store, req.hash);
-    guard b_idx >= 0 && b_idx < store.entries.len && store.entries[b_idx].format == req.format else {
+    guard b_idx >= 0 && b_idx < store.entries.len
+        && (store.entries[b_idx].format_mask & blob_format_bit(req.format)) != 0 else {
         send_blob_error_status(ep, conn_id, stream_id, BLOB_RESP_NOT_FOUND);
         return;
     }
@@ -671,6 +685,15 @@ fn drop_blob_conn_slots(srv: BlobServer&, conn_id: u64) {
     }
 }
 
+fn drop_blob_stream_slots(srv: BlobServer&, conn_id: u64, stream_id: u64) {
+    for &r in srv.reqs {
+        if r.active && r.conn_id == conn_id && r.stream_id == stream_id { r.active = false; }
+    }
+    for &t in srv.txs {
+        if t.active && t.conn_id == conn_id && t.stream_id == stream_id { t.active = false; }
+    }
+}
+
 // Processes one endpoint event destined for `IROH_BLOBS_ALPN`.
 fn blob_server_on_event(
     srv:   BlobServer&,
@@ -683,6 +706,10 @@ fn blob_server_on_event(
         drop_blob_conn_slots(srv, ev.conn_id);
         return;
     }
+    if ev.kind == ie::IrohEndpointEventKind.StreamReset {
+        drop_blob_stream_slots(srv, ev.conn_id, ev.stream_id);
+        return;
+    }
     guard ev.kind == ie::IrohEndpointEventKind.StreamReadable else { return; }
     let s_idx = alloc_blob_req_slot(srv, ev.conn_id, ev.stream_id);
     guard s_idx >= 0 && s_idx < srv.reqs.len else {
@@ -692,6 +719,12 @@ fn blob_server_on_event(
     var tmp: u8[>..] = [];
     var fin = false;
     let n = ie::endpoint_stream_read(ep, ev.conn_id, ev.stream_id, tmp, fin);
+    if n < 0 {
+        if s_idx >= 0 && s_idx < srv.reqs.len {
+            srv.reqs[s_idx].active = false;
+        }
+        return;
+    }
     if n > 0 && n <= tmp.len && s_idx >= 0 && s_idx < srv.reqs.len {
         let rslot .= srv.reqs[s_idx];
         if !rslot.buf.try_append(tmp[..n]) {
@@ -722,16 +755,20 @@ fn blob_client_start(
     req:       const BlobGetRequest&,
     max_bytes: i64 = IROH_BLOBS_MAX_BLOB_BYTES,
 ) -> bool {
-    let stream_id, ok_s = ie::endpoint_open_bidi_stream(ep, conn_id);
-    guard ok_s else { return false; }
-
+    var verifier = BaoVerifier { .. };
+    guard bao_verifier_init(verifier, req.hash, max_bytes) else { return false; }
     var wire: u8[>..] = [];
     guard encode_blob_get_req(req, wire) else { return false; }
+
+    let stream_id, ok_s = ie::endpoint_open_bidi_stream(ep, conn_id);
+    guard ok_s else { return false; }
     let nw, ok_w = ie::endpoint_stream_write(ep, conn_id, stream_id, wire[..], true);
     guard ok_w && nw == wire.len else { return false; }
 
-    cli = BlobClientTransfer { conn_id: conn_id, stream_id: stream_id, .. };
-    return bao_verifier_init(cli.verifier, req.hash, max_bytes);
+    cli = BlobClientTransfer {
+        conn_id: conn_id, stream_id: stream_id, verifier: copy(verifier), ..
+    };
+    return true;
 }
 
 fn handle_client_blob_bytes(

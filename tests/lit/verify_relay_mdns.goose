@@ -732,6 +732,81 @@ fn test_mdns_and_pkarr_publisher_error_branches() {
     assert(core::ct_eq_bytes(pub_st.cfg.secret_key.seed[..], zero_sk[..]));
 }
 
+fn test_relay_pool_and_mdns_audit_regressions() {
+    let sk, id = make_test_key(0x66);
+    var u1 = ib::RelayUrl { .. };
+    assert(ib::parse_relay_url("https://hyst.relay.example/", u1));
+
+    // RELAY_C05: overflow-safe hysteresis at huge RTT values (~9e18 ns).
+    let act = ir::RelayPoolEntry {
+        relay_url: u1, rtt_ns: 9000000000000000000, has_rtt: true,
+        health:    ir::RelayHealthState.Ready, ..
+    };
+    let cand_keep = ir::RelayPoolEntry {
+        relay_url: u1, rtt_ns: 8500000000000000000, has_rtt: true,
+        health:    ir::RelayHealthState.Ready, ..
+    };
+    let cand_drop = ir::RelayPoolEntry {
+        relay_url: u1, rtt_ns: 1000000000000000000, has_rtt: true,
+        health:    ir::RelayHealthState.Ready, ..
+    };
+    assert(ir::is_within_hysteresis_pct(act, cand_keep, 20));
+    assert(!ir::is_within_hysteresis_pct(act, cand_drop, 20));
+
+    // RELAY_C06: invalid empty datagram pre-check never degrades healthy active relay.
+    var pool = ir::RelayPool {
+        cfg: ir::RelayPoolConfig { secret_key: sk, dial_enabled: false, .. }, ..
+    };
+    assert(ir::relay_pool_add_candidate(pool, "https://hyst.relay.example/", 5000000));
+    assert(ir::relay_pool_connect_best(pool, 1000));
+    assert(!ir::relay_pool_send_datagram(pool, id, "", 0, 2000));
+    assert(pool.entries[0].health == ir::RelayHealthState.Ready);
+    assert(pool.entries[0].consecutive_failures == 0 && pool.failover_count == 0);
+
+    // LKUP_C02: A/AAAA before SRV validates owner against SRV target and drops wrong owner.
+    var z32: u8[..64] = [];
+    assert(ib::format_z32(id, z32));
+    var srv_owner: u8[..128] = [];
+    format(srv_owner, z32[..], "._iroh._udp.local");
+    var zhost: u8[..128] = [];
+    format(zhost, z32[..], ".local");
+
+    var pkt: u8[..512] = [];
+    let mh:      u8[12] = [0, 0, 0x84, 0, 0, 0, 0, 3, 0, 0, 0, 0];
+    let a_bad:   u8[14] = [0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 10, 9, 8, 7];
+    let a_good:  u8[14] = [0, 1, 0, 1, 0, 0, 0, 120, 0, 4, 10, 1, 2, 3];
+    let srv_hdr: u8[8]  = [0, 33, 0, 1, 0, 0, 0, 120];
+    let srv_fix: u8[6]  = [0, 0, 0, 0, 0x11, 0xD7];
+    assert(pkt.try_append(mh[..]));
+    assert(dns::encode_name("wrong.local", pkt) && pkt.try_append(a_bad[..]));
+    assert(dns::encode_name(zhost[..], pkt) && pkt.try_append(a_good[..]));
+    assert(il::encode_iroh_dns_name(srv_owner[..], pkt));
+    var target_w: u8[..128] = [];
+    assert(dns::encode_name(zhost[..], target_w));
+    let srv_rdlen = (6 + target_w.len) as u16;
+    assert(pkt.try_append(srv_hdr[..]));
+    assert(pkt.try_push((srv_rdlen >> 8) as u8) && pkt.try_push((srv_rdlen & 0xFF) as u8));
+    assert(pkt.try_append(srv_fix[..]) && pkt.try_append(target_w[..]));
+
+    var parsed = il::MdnsParsedPacket { .. };
+    assert(il::parse_mdns_packet(pkt[..], parsed) && parsed.has_announcement);
+    assert(parsed.announcement.quic_port == 4567 && parsed.announcement.addrs.len == 1);
+    assert(parsed.announcement.addrs[0].bytes[0] == 10 && parsed.announcement.addrs[0].bytes[3] == 3);
+
+    // LKUP_C07: truncated mDNS question cursor rolls back cleanly to saved offset.
+    var q_idx: i64 = 12;
+    var q_out = il::MdnsParsedPacket { .. };
+    assert(!il::step_mdns_question(pkt[..15], q_idx, q_out) && q_idx == 12);
+
+    // LKUP_C03: PkarrAutoPublisher keeps retrying in Exhausted state after backoff instead of bricking.
+    var pub_st = il::PkarrAutoPublisher {
+        cfg:      il::PkarrAutoPublisherConfig { secret_key: sk, retry_base_ns: 1000, max_retries: 3, .. },
+        has_info: true, state: il::PkarrPublishState.Exhausted, next_publish_ns: 5000, failed_attempts: 10, ..
+    };
+    assert(!il::pkarr_auto_publisher_should_publish(pub_st, 4999));
+    assert(il::pkarr_auto_publisher_should_publish(pub_st, 5000));
+}
+
 fn main() {
     test_relay_pool_ranking_cooldown_and_metrics();
     test_live_relay_pool_dual_server_failover();
@@ -739,5 +814,6 @@ fn main() {
     test_live_loopback_mdns_announce_and_probe();
     test_pkarr_auto_publisher_schedule();
     test_mdns_and_pkarr_publisher_error_branches();
+    test_relay_pool_and_mdns_audit_regressions();
     print("IROH_RELAY_MDNS_OK\n");
 }

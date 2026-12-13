@@ -422,7 +422,10 @@ fn is_within_hysteresis_pct(
         return false;
     }
     let pct = min(max(hysteresis_pct, 0), RELAY_POOL_HYSTERESIS_MAX_PCT);
-    return pct > 0 && cand.rtt_ns * 100 >= act.rtt_ns * (100 - pct);
+    guard pct > 0 && act.rtt_ns > 0 && cand.rtt_ns >= 0 else { return false; }
+    let k = 100 - pct;
+    let threshold = (act.rtt_ns / 100) * k + ((act.rtt_ns % 100) * k + 99) / 100;
+    return cand.rtt_ns >= threshold;
 }
 
 fn should_keep_active_hysteresis(pool: const RelayPool&, best_idx: i64) -> bool {
@@ -565,6 +568,8 @@ fn relay_pool_send_datagram(
     segment_size: u16 = 0,
     now_ns:       i64 = 0,
 ) -> bool {
+    let extra: i64 = if segment_size > 0 { 35 } else { 33 };
+    guard payload.len > 0 && payload.len < RELAY_MAX_PACKET_SIZE - extra else { return false; }
     let t_now = resolve_pool_now_ns(now_ns);
     if !pool.client.open {
         guard relay_pool_connect_best(pool, t_now) else { return false; }

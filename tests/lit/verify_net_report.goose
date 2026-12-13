@@ -579,6 +579,18 @@ fn test_codec_and_report_error_branches() {
     assert(inr::probe_relays_http_204(rep_empty, empty_relays[..], empty_cfg) == 0);
 }
 
+fn test_hysteresis_overflow_guard() {
+    // NETR_C01: large RTT values must not overflow fixed-width percentage threshold math.
+    var u1 = ib::RelayUrl { .. };
+    assert(ib::parse_relay_url("https://huge-rtt.example.com/", u1));
+    var rep = inr::NetReport { .. };
+    assert(inr::record_relay_latency(rep, u1, inr::RelayProbeKind.Http, 900000000000000000));
+    let _, ok_b = inr::select_best_relay(rep, 0);
+    assert(ok_b);
+    assert(inr::should_keep_preferred_relay(rep, 850000000000000000, 20));
+    assert(!inr::should_keep_preferred_relay(rep, 100000000000000000, 20));
+}
+
 fn main() {
     test_http_challenge_and_url_helpers();
     test_natpmp_codecs();
@@ -588,5 +600,6 @@ fn main() {
     test_live_http_204_and_captive_portal();
     test_live_portmappers_and_hairpin();
     test_codec_and_report_error_branches();
+    test_hysteresis_overflow_guard();
     print("NET_REPORT_VERIFIED_OK\n");
 }

@@ -587,7 +587,11 @@ fn disk_finalize_staged_blob(
         disk_store_entry_path(store, hash, ".obao", obao_final) else {
         return false;
     }
-    return rename_file(blob_part, blob_final[..]) && rename_file(obao_part, obao_final[..]);
+    let had_blob = file_exists(blob_final[..]);
+    guard rename_file(blob_part, blob_final[..]) else { return false; }
+    if rename_file(obao_part, obao_final[..]) { return true; }
+    if !had_blob { let _ = delete_file(blob_final[..]); }
+    return false;
 }
 
 fn alloc_stage_triple(

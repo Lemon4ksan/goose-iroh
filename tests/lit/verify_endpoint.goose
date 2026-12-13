@@ -418,6 +418,45 @@ fn test_alpn_wire_and_relay_route_edges() {
     assert(!ie::resolve_relay_route_peer(routes, "127.0.0.1", ie::IROH_RELAY_VLOC_PORT, resolved));
 }
 
+fn make_audit_ep_id(seed_byte: u8) -> iroh_base::EndpointId {
+    let seed: u8[32] = [seed_byte; 32];
+    let sk, ok = iroh_base::secret_key_from_bytes(seed[..]);
+    assert(ok);
+    return iroh_base::secret_key_public(sk);
+}
+
+fn test_endpoint_audit_regressions() {
+    // ENDP_C06: bind_udp=false produces bound_port==0 and no valid UDP socket fd.
+    let cfg_no_udp = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_udp: false, .. };
+    var ep, err_bind = ie::endpoint_bind(cfg_no_udp);
+    assert(err_bind == ie::IrohEndpointError.None);
+    assert(ep.local_port == 0 && ep.sock_fd <= 0);
+
+    // ENDP_C02: feed_relay_payload_segments handles empty and multi-segment GSO slices cleanly.
+    var payload: u8[150] = [0x44; 150];
+    assert(!ie::feed_relay_payload_segments(ep, "", 64, "fd7a:115c:a1e0::1", 1000));
+    let _ = ie::feed_relay_payload_segments(ep, payload[..], 64, "fd7a:115c:a1e0::1", 1000);
+    ie::endpoint_close(ep);
+
+    // ENDP_C01: unauthenticated slot eviction + release_relay_route_by_conn reuse.
+    var routes: ie::RelayPeerRoute[..32] = [];
+    var vloc:   u8[..64]                 = [];
+    for i in 32 {
+        let pid = make_audit_ep_id((i + 1) as u8);
+        assert(ie::alloc_or_get_relay_route(routes, pid, vloc));
+    }
+    var created = false;
+    let id_33 = make_audit_ep_id(0x33);
+    let id_34 = make_audit_ep_id(0x34);
+    assert(ie::alloc_relay_route_slot(routes, id_33, true, vloc, created) && created);
+    ie::mark_relay_route_conn(routes, id_33, 77, true);
+    assert(ie::alloc_relay_route_slot(routes, id_34, true, vloc, created));
+    ie::release_relay_route_by_conn(routes, 77);
+    var resolved = iroh_base::EndpointId { .. };
+    assert(!ie::resolve_relay_route_peer(routes, vloc[..], ie::IROH_RELAY_VLOC_PORT, resolved)
+        || !core::ct_eq_bytes(resolved.bytes[..], id_33.bytes[..]));
+}
+
 fn main() {
     test_udp_loopback_and_streams();
     test_concurrent_udp_bidirectional_dial();
@@ -425,5 +464,6 @@ fn main() {
     test_negative_boundaries();
     test_family_selection_and_config_bounds();
     test_alpn_wire_and_relay_route_edges();
+    test_endpoint_audit_regressions();
     print("IROH_ENDPOINT_OK\n");
 }

@@ -561,10 +561,104 @@ fn test_memory_attrs_and_pkarr_store_branches() {
     assert(!il::lookup_endpoint_by_id_udp(bad_dns, id1, "iroh.test.", tmp_out));
 }
 
+struct UdpTxCaptureArg {
+    sock_fd: i64              = -1,
+    info:    il::EndpointInfo = il::EndpointInfo { .. },
+    seen:    i64              = 0,
+}
+
+thread_fn udp_tx_capture_server(arg: UdpTxCaptureArg) {
+    let det_tx = core::read_be_u16(arg.info.endpoint_id.bytes[0..2], 0);
+    var any_diff = false;
+    for _ in 3 {
+        var pkt:        u8[512] = [0; 512];
+        var src_ip:     u8[128] = [0; 128];
+        var src_ip_len: i32     = 0;
+        var src_port:   u16     = 0;
+        var n:          i32     = -2;
+        for _ in 300 {
+            n = net::udp_recvfrom_dual(arg.sock_fd, pkt[..], src_ip[..], src_ip_len, src_port);
+            if n != -2 { break; }
+            sleep_ms(10);
+        }
+        guard n >= 12 && src_ip_len > 0 && src_ip_len <= 128 else { return; }
+        let tx_id = core::read_be_u16(pkt[..n], 0);
+        if tx_id != det_tx { any_diff = true; }
+        var idx:   i64       = 12;
+        var qname: u8[..256] = [];
+        guard dns::decode_name(pkt[..n], idx, qname) else { return; }
+        var txt_list = il::TxtStringList { .. };
+        guard il::endpoint_info_to_txt_strings(arg.info, txt_list) else { return; }
+        var resp: u8[..1000] = [];
+        guard il::build_txt_dns_packet(qname[..], txt_list, 60, tx_id, true, resp) else { return; }
+        let _ = net::udp_sendto_dual(arg.sock_fd, resp[..], src_ip[..src_ip_len], src_port);
+    }
+    assert(any_diff);
+}
+
+fn test_lookup_audit_regressions() {
+    // LKUP_C04: Content-Length overflow / malformed digit rejection.
+    let _, bad_cl_ovf = il::parse_content_length_hdr("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999\r\n\r\n");
+    let _, bad_cl_chr = il::parse_content_length_hdr("POST / HTTP/1.1\r\nContent-Length: 12ab\r\n\r\n");
+    let cl_ok, ok_cl = il::parse_content_length_hdr("POST / HTTP/1.1\r\nContent-Length: 42\r\n\r\n");
+    assert(!bad_cl_ovf && !bad_cl_chr && ok_cl && cl_ok == 42);
+
+    // LKUP_C05: port parsing rejects 0 / >65535 / non-numeric.
+    let _, bad_p0 = il::parse_port_slice("0");
+    let _, bad_p65 = il::parse_port_slice("65536");
+    let p_ok, ok_p = il::parse_port_slice("4433");
+    assert(!bad_p0 && !bad_p65 && ok_p && p_ok == 4433);
+
+    // LKUP_C07: skip_dns_questions rollback & multi-chunk (>255B) TXT RR wire encoding.
+    let trunc_q: u8[15] = [0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 5, 'a', 'b'];
+    var q_idx: i64 = 12;
+    assert(!il::skip_dns_questions(trunc_q[..], 1, q_idx) && q_idx == 12);
+
+    var long_txt: u8[..340] = [];
+    for _ in 320 { assert(long_txt.try_push('x')); }
+    var rr_pkt: u8[..512] = [];
+    let rr_hdr: u8[12] = [0, 7, 0x81, 0x80, 0, 0, 0, 1, 0, 0, 0, 0];
+    assert(rr_pkt.try_append(rr_hdr[..]));
+    assert(il::append_txt_rr_wire("node.iroh.local", false, long_txt[..], 60, rr_pkt));
+    let rd_off = 12 + 17 + 8;
+    assert(rr_pkt.len == rd_off + 2 + 322);
+    assert(core::read_be_u16(rr_pkt[..], rd_off) == 322);
+    assert(rr_pkt[rd_off + 2] == 255 && rr_pkt[rd_off + 2 + 256] == 65);
+
+    // LKUP_C08: init_pkarr_store clamps max_records <= 0 to PKARR_DEFAULT_MAX_RECORDS.
+    var tmp_dir: u8[..256] = [];
+    assert(make_lookup_temp_dir(tmp_dir));
+    defer cleanup_lookup_temp_dir(tmp_dir[..]);
+    var store = il::PkarrStore { .. };
+    var loaded: i64 = -1;
+    assert(il::init_pkarr_store(tmp_dir[..], store, loaded, il::PkarrStoreFormat.FullPacket, 0));
+    assert(store.max_records == il::PKARR_DEFAULT_MAX_RECORDS && loaded == 0);
+
+    // LKUP_C01: UDP DNS query succeeds using randomized tx_id across repeated queries.
+    let seed: u8[32] = [0xA5; 32];
+    let sk, _ = ib::secret_key_from_bytes(seed[..]);
+    let id = ib::secret_key_public(sk);
+    var info = il::EndpointInfo { endpoint_id: id, .. };
+    assert(il::endpoint_info_add_relay(info, "https://r.example/"));
+    let sfd = net::udp_open_dual("127.0.0.1", 0, 0);
+    assert(sfd > 0);
+    let udp_port = net::tcp_getsockname_port(sfd);
+    let th = thread_spawn(udp_tx_capture_server, UdpTxCaptureArg { sock_fd: sfd, info: info });
+    var dcfg = il::DnsLookupConfig { udp_server_port: udp_port, allow_loopback_ssrf: true, timeout_ms: 3000, .. };
+    let _ = dcfg.udp_server_ip.try_set("127.0.0.1");
+    var got = il::EndpointInfo { .. };
+    for _ in 3 {
+        assert(il::lookup_endpoint_by_id_udp(dcfg, id, "iroh.test.", got));
+    }
+    assert(thread_wait(th));
+    net::tcp_close(sfd);
+}
+
 fn main() {
     test_attrs_and_endpoint_info_roundtrip();
     test_pkarr_signed_packet_and_bep44();
     test_live_udp_doh_and_pkarr_relay();
     test_memory_attrs_and_pkarr_store_branches();
+    test_lookup_audit_regressions();
     print("IROH_LOOKUP_OK\n");
 }

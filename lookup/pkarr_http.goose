@@ -89,6 +89,8 @@ fn persist_pkarr_to_disk(
     return write_file_atomic(path[..], wire[..]);
 }
 
+const PKARR_DEFAULT_MAX_RECORDS: i64 = 4096;
+
 // Inserts or updates `pkt` for `id` when newer, persisting to disk if configured.
 fn upsert_pkarr_packet(
     store: PkarrStore&,
@@ -103,7 +105,8 @@ fn upsert_pkarr_packet(
         entry.pkt = pkt;
         return true;
     }
-    if store.max_records > 0 && store.entries.len >= store.max_records { return false; }
+    let cap = if store.max_records > 0 { store.max_records } else { PKARR_DEFAULT_MAX_RECORDS };
+    guard store.entries.len < cap else { return false; }
     guard persist_pkarr_to_disk(store, id, pkt) else { return false; }
     store.entries.push(PkarrStoredEntry { id: id, pkt: pkt });
     return true;
@@ -145,9 +148,10 @@ fn trim_store_trailing_slash(dir: u8[..256]&) {
 fn load_pkarr_dir_entries(listing: const u8[:], store: PkarrStore&) -> i64 {
     var loaded: i64     = 0;
     var raw:    u8[>..] = [];
+    let cap = if store.max_records > 0 { store.max_records } else { PKARR_DEFAULT_MAX_RECORDS };
     var tok = core::make_byte_tokenizer(listing, '\n');
     while true {
-        if store.max_records > 0 && store.entries.len >= store.max_records { break; }
+        if store.entries.len >= cap { break; }
         let entry_raw, ok_tok = core::token_next(tok);
         if !ok_tok { break; }
         let entry, _ = core::strip_suffix(entry_raw, "\r");
@@ -165,9 +169,10 @@ fn init_pkarr_store(
     store:       PkarrStore&,
     out_loaded:  i64&,
     format:      PkarrStoreFormat = PkarrStoreFormat.FullPacket,
-    max_records: i64              = 0,
+    max_records: i64              = PKARR_DEFAULT_MAX_RECORDS,
 ) -> bool {
-    store = PkarrStore { format: format, max_records: max_records, .. };
+    let eff_max = if max_records > 0 { max_records } else { PKARR_DEFAULT_MAX_RECORDS };
+    store = PkarrStore { format: format, max_records: eff_max, .. };
     out_loaded = 0;
     if dir.len == 0 { return true; }
     guard store.dir.try_set(dir) else { return false; }
@@ -247,14 +252,15 @@ fn parse_content_length_hdr(
     head:     const u8[:],
     max_body: i64 = PKARR_HTTP_MAX_BODY,
 ) -> i64, bool {
+    guard max_body >= 0 else { return 0, false; }
     let _, te_cnt = realtime::find_http1_header_counted(head, "Transfer-Encoding");
     guard te_cnt == 0 else { return 0, false; }
     let val, cnt = realtime::find_http1_header_counted(head, "Content-Length");
     if cnt == 0 { return 0, true; }
     guard cnt == 1 else { return 0, false; }
-    let cl, ok = core::parse_i64_dec(val);
-    guard ok && cl >= 0 && cl <= max_body else { return 0, false; }
-    return cl, true;
+    let cl, ok = core::parse_u64_dec(val);
+    guard ok && cl <= (max_body as u64) else { return 0, false; }
+    return cl as i64, true;
 }
 
 fn handle_pkarr_put(

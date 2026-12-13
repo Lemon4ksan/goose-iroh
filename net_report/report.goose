@@ -187,11 +187,14 @@ fn find_best_relay_idx(rep: const NetReport&) -> i64, i64 {
 }
 
 fn should_keep_preferred_relay(rep: const NetReport&, new_ns: i64, pct: i64) -> bool {
-    guard rep.has_preferred_relay && pct > 0 else { return false; }
+    guard rep.has_preferred_relay && pct > 0 && new_ns >= 0 else { return false; }
     let cur_idx = find_relay_entry_idx(rep, rep.preferred_relay);
     guard cur_idx >= 0 && cur_idx < rep.relay_latencies.len else { return false; }
     let cur_ns = rep.relay_latencies[cur_idx].best_ns;
-    return cur_ns > 0 && new_ns * 100 >= cur_ns * (100 - pct);
+    guard cur_ns > 0 else { return false; }
+    let k = 100 - pct;
+    let threshold = (cur_ns / 100) * k + ((cur_ns % 100) * k + 99) / 100;
+    return new_ns >= threshold;
 }
 
 // Selects the lowest-latency relay, preserving the current preference within `hysteresis_pct`.

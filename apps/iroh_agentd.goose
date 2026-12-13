@@ -1219,15 +1219,20 @@ fn run_agentd_call(cfg: const AgentdConfig&) -> bool {
     var sk, ok_sk = load_or_gen_secret(cfg);
     defer ib::zeroize_secret_key(sk);
     guard ok_sk else { return false; }
+    let use_v6 = addr.ip_addrs.len > 0 && addr.ip_addrs[0].ip.family == core::IpFamily.V6;
     var ep_cfg = ie::EndpointConfig {
         secret_key:     sk,
         has_secret_key: true,
-        bind_ip:        "127.0.0.1",
+        bind_ip:        if use_v6 { "::" } else { "0.0.0.0" },
         bind_port:      0,
         ..
     };
     defer ib::zeroize_secret_key(ep_cfg.secret_key);
     var ep, err_e = ie::endpoint_bind(ep_cfg);
+    if err_e == ie::IrohEndpointError.SocketBindFailed && use_v6 {
+        let _ = ep_cfg.bind_ip.try_set("0.0.0.0");
+        ep, err_e = ie::endpoint_bind(ep_cfg);
+    }
     guard err_e == ie::IrohEndpointError.None else { return false; }
     defer ie::endpoint_close(ep);
     var tok_wire: u8[..512] = [];

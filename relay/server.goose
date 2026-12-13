@@ -62,6 +62,7 @@ struct RelayServerHub {
     bytes_forwarded:     u64                     = 0,
     pings_received:      u64                     = 0,
     pongs_sent:          u64                     = 0,
+    sessions_closed:     u64                     = 0,
     sessions:            RelayServerSession[>..] = [],
 }
 
@@ -74,22 +75,41 @@ fn check_server_bearer_auth(head: const u8[:], cfg: const RelayServerConfig&) ->
     return core::ct_eq_bytes(tok, cfg.auth_token[..]);
 }
 
+fn http1_head_has_subprotocol(head: const u8[:], target: const u8[:]) -> bool {
+    var pos: i64 = 0;
+    let first_nl = core::find_crlf(head);
+    if first_nl >= 0 && first_nl + 2 <= head.len { pos = first_nl + 2; }
+    for _ in head.len {
+        guard pos >= 0 && pos < head.len else { break; }
+        let rel = core::find_crlf(head[pos..]);
+        let end = if rel >= 0 { pos + rel } else { head.len };
+        guard pos >= 0 && pos <= end && end <= head.len else { break; }
+        let k, v, ok_col = head[pos..end].split_once_byte(':');
+        if ok_col && k.eq_ascii_fold("Sec-WebSocket-Protocol")
+            && realtime::has_subprotocol_token(v, target) {
+            return true;
+        }
+        if rel < 0 || end + 2 > head.len { break; }
+        pos = end + 2;
+    }
+    return false;
+}
+
 fn pick_server_relay_version(
     head: const u8[:],
     cfg:  const RelayServerConfig&,
 ) -> RelayProtocolVersion, bool {
-    let offered, cnt = realtime::find_http1_header_counted(head, "Sec-WebSocket-Protocol");
+    let _, cnt = realtime::find_http1_header_counted(head, "Sec-WebSocket-Protocol");
     guard cnt >= 1 else { return RelayProtocolVersion.V2, false; }
     let min_rank = relay_version_rank(cfg.min_protocol_version);
 
-    let has_v3 = realtime::has_subprotocol_token(offered, RELAY_PROTO_V3_STR);
-    if cfg.relay_canonical_url.len > 0 && has_v3 {
+    if cfg.relay_canonical_url.len > 0 && http1_head_has_subprotocol(head, RELAY_PROTO_V3_STR) {
         return RelayProtocolVersion.V3, true;
     }
-    if min_rank <= 2 && realtime::has_subprotocol_token(offered, RELAY_PROTO_V2_STR) {
+    if min_rank <= 2 && http1_head_has_subprotocol(head, RELAY_PROTO_V2_STR) {
         return RelayProtocolVersion.V2, true;
     }
-    if min_rank <= 1 && realtime::has_subprotocol_token(offered, RELAY_PROTO_V1_STR) {
+    if min_rank <= 1 && http1_head_has_subprotocol(head, RELAY_PROTO_V1_STR) {
         return RelayProtocolVersion.V1, true;
     }
     return RelayProtocolVersion.V2, false;
@@ -105,15 +125,24 @@ fn try_server_ekm_precheck(
     guard cnt > 0 else { return EkmPrecheckResult.NotPresent; }
     guard cfg.allow_tls_exporter_auth else { return EkmPrecheckResult.NotPresent; }
     guard cnt == 1 else { return EkmPrecheckResult.Failed; }
+
+    var dec_id = ib::EndpointId { .. };
+    var dec_sig:    u8[64] = [0; 64];
+    var dec_suffix: u8[16] = [0; 16];
+    defer core::secure_zeroize_16(dec_suffix);
+    guard decode_key_material_auth_value(hdr_val, dec_id, dec_sig, dec_suffix) else {
+        return EkmPrecheckResult.Failed;
+    }
+
     let slot: u16 = match tr {
         Tls t => t.cipher_slot,
         _ => 0xFFFF,
     };
-    guard slot != 0xFFFF else { return EkmPrecheckResult.Failed; }
+    guard slot != 0xFFFF else { return EkmPrecheckResult.NotPresent; }
     if verify_key_material_auth_header_value(hdr_val, slot, out_id) {
         return EkmPrecheckResult.Authed;
     }
-    return EkmPrecheckResult.Failed;
+    return EkmPrecheckResult.NotPresent;
 }
 
 fn is_valid_ws_upgrade_req_line(head: const u8[:]) -> bool {
@@ -459,9 +488,20 @@ fn retire_replaced_hub_session(hub: RelayServerHub&, prev: i64) {
 
 // Registers an authenticated server session in `hub`, notifying any replaced active duplicate ID.
 fn relay_hub_add_session(hub: RelayServerHub&, sess: RelayServerSession&) -> bool {
-    guard hub.sessions.len < MAX_RELAY_HUB_SESSIONS else { return false; }
+    var free_idx: i64 = -1;
+    for i in hub.sessions.len {
+        if !hub.sessions[i].open {
+            free_idx = i;
+            break;
+        }
+    }
+    guard free_idx >= 0 || hub.sessions.len < MAX_RELAY_HUB_SESSIONS else { return false; }
     let prev = find_hub_active_idx(hub, sess.peer_id);
     if prev >= 0 { retire_replaced_hub_session(hub, prev); }
+    if free_idx >= 0 && free_idx < hub.sessions.len {
+        hub.sessions[free_idx] = sess;
+        return true;
+    }
     hub.sessions.push(sess);
     return true;
 }
@@ -521,6 +561,7 @@ fn notify_peer_endpoint_gone(
 fn notify_hub_endpoint_gone(hub: RelayServerHub&, src_idx: i64, gone_wire: u8[>..]&) {
     guard src_idx >= 0 && src_idx < hub.sessions.len else { return; }
     let src_id = hub.sessions[src_idx].peer_id;
+    guard find_hub_active_idx(hub, src_id) < 0 else { return; }
     let peers = hub.sessions[src_idx].sent_to;
     guard encode_relay_endpoint_gone_frame(src_id, gone_wire) else { return; }
     var ws_scratch: u8[>..] = [];
@@ -599,9 +640,15 @@ fn step_single_hub_session(
         return 1;
     }
     if rc == -2 || rc == 1 { return 1; }
-    if i < hub.sessions.len {
-        srv_ws_close_sess(hub.sessions[i]);
-        notify_hub_endpoint_gone(hub, i, tx_wire);
+    if i >= 0 && i < hub.sessions.len {
+        let s .= hub.sessions[i];
+        let was_active = s.active;
+        let closed_id = s.peer_id;
+        srv_ws_close_sess(s);
+        hub.sessions_closed = core::add_sat_u64(hub.sessions_closed, 1);
+        if was_active && find_hub_active_idx(hub, closed_id) < 0 {
+            notify_hub_endpoint_gone(hub, i, tx_wire);
+        }
     }
     return 0;
 }
@@ -624,5 +671,14 @@ fn relay_hub_step(hub: RelayServerHub&, poll_timeout_ms: u32 = 5) -> i64 {
 
 // Closes all relay server sessions inside `hub`.
 fn relay_hub_close_all(hub: RelayServerHub&) {
-    for &s in hub.sessions { if s.open { srv_ws_close_sess(s); } }
+    var closed_now: i64 = 0;
+    for &s in hub.sessions {
+        if s.open {
+            srv_ws_close_sess(s);
+            closed_now += 1;
+        }
+    }
+    if closed_now > 0 {
+        hub.sessions_closed = core::add_sat_u64(hub.sessions_closed, closed_now as u64);
+    }
 }

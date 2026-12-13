@@ -808,6 +808,19 @@ fn test_adversarial_corruption(base_dir: const u8[:]) {
     assert(!has_stage_files(cli_dir[..]));
 }
 
+fn test_disk_stream_reset_cleanup() {
+    // BLOB_C02: StreamReset cleanup drops DiskBlobServer req and tx stream slots.
+    var srv = iblob::DiskBlobServer { .. };
+    assert(srv.reqs.try_push(iblob::DiskBlobServerReqSlot {
+        active: true, conn_id: 99, stream_id: 16, ..
+    }));
+    assert(srv.txs.try_push(iblob::DiskBlobServerTxSlot {
+        active: true, conn_id: 99, stream_id: 16, ..
+    }));
+    iblob::drop_disk_stream_slots(srv, 99, 16);
+    assert(!srv.reqs[0].active && !srv.txs[0].active);
+}
+
 fn main() {
     var raw_arg: u8[>..] = [];
     if arg_count() >= 2 {
@@ -822,6 +835,7 @@ fn main() {
     test_live_quic_raw_and_range(base_dir[..]);
     test_live_quic_collection(base_dir[..]);
     test_adversarial_corruption(base_dir[..]);
+    test_disk_stream_reset_cleanup();
 
     cleanup_tree(base_dir[..]);
     print("IROH_DISK_TRANSFER_OK\n");

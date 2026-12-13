@@ -1,47 +1,47 @@
 # goose-sloc baseline v1 bce_measured=0
-TOTAL 36 20413 15358 163360 1265 -1 0
+TOTAL 36 20988 15818 167746 1265 -1 0
 DIR . 2 37 37 179 6 0
-DIR apps 4 3658 2632 27633 95 0
+DIR apps 4 3699 2664 27996 95 0
 DIR base 1 305 266 2780 76 0
-DIR blobs 4 3358 2703 27060 215 0
-DIR endpoint 6 3117 2082 23635 158 0
-DIR lookup 7 2854 2298 23708 261 0
-DIR net_report 2 1215 851 9589 89 0
-DIR protocol 5 3723 2881 31569 225 0
-DIR relay 5 2146 1608 17207 140 0
+DIR blobs 4 3409 2741 27432 215 0
+DIR endpoint 6 3313 2219 25129 158 0
+DIR lookup 7 2952 2410 24415 261 0
+DIR net_report 2 1218 855 9623 89 0
+DIR protocol 5 3851 2963 32477 225 0
+DIR relay 5 2204 1663 17715 140 0
 FILE iroh.goose 32 32 156 3 100 -1 0
 FILE workspace.goose 5 5 23 3 100 -1 0
-FILE apps/iroh_agentd.goose 1173 920 9632 39 78 -1 0
-FILE apps/iroh_cli.goose 839 648 6436 7 77 -1 0
-FILE apps/iroh_dnsd.goose 1036 654 7202 37 63 -1 0
-FILE apps/iroh_relayd.goose 610 410 4363 12 67 -1 0
+FILE apps/iroh_agentd.goose 1178 925 9703 39 79 -1 0
+FILE apps/iroh_cli.goose 841 654 6482 7 78 -1 0
+FILE apps/iroh_dnsd.goose 1053 665 7293 37 63 -1 0
+FILE apps/iroh_relayd.goose 627 420 4518 12 67 -1 0
 FILE base/endpoint_id.goose 305 266 2780 76 87 -1 0
-FILE blobs/bao_stream.goose 705 551 5669 34 78 -1 0
-FILE blobs/disk_store.goose 1308 1100 10974 81 84 -1 0
-FILE blobs/disk_transfer.goose 1040 725 7488 48 70 -1 0
+FILE blobs/bao_stream.goose 740 572 5890 34 77 -1 0
+FILE blobs/disk_store.goose 1312 1107 11014 81 84 -1 0
+FILE blobs/disk_transfer.goose 1052 735 7599 48 70 -1 0
 FILE blobs/ticket.goose 305 327 2929 52 107 -1 0
-FILE endpoint/endpoint.goose 785 456 5622 28 58 -1 0
-FILE endpoint/magicsock.goose 1067 767 8407 24 72 -1 0
-FILE endpoint/multiplexer.goose 119 61 811 13 51 -1 0
+FILE endpoint/endpoint.goose 875 520 6299 28 59 -1 0
+FILE endpoint/magicsock.goose 1094 784 8624 24 72 -1 0
+FILE endpoint/multiplexer.goose 126 68 872 13 54 -1 0
 FILE endpoint/peer_filter.goose 558 413 4518 56 74 -1 0
-FILE endpoint/quic_multipath.goose 533 347 3871 30 65 -1 0
-FILE endpoint/relay_route.goose 55 38 406 7 69 -1 0
-FILE lookup/attrs.goose 404 389 3734 60 96 -1 0
-FILE lookup/dns.goose 76 55 636 7 72 -1 0
-FILE lookup/mdns.goose 1076 791 8649 79 74 -1 0
+FILE endpoint/quic_multipath.goose 540 350 3926 30 65 -1 0
+FILE endpoint/relay_route.goose 120 84 890 7 70 -1 0
+FILE lookup/attrs.goose 425 414 3919 60 97 -1 0
+FILE lookup/dns.goose 78 58 641 7 74 -1 0
+FILE lookup/mdns.goose 1144 866 9102 79 76 -1 0
 FILE lookup/memory.goose 131 105 1090 14 80 -1 0
 FILE lookup/pkarr.goose 235 209 2011 27 89 -1 0
-FILE lookup/pkarr_http.goose 294 232 2469 22 79 -1 0
-FILE lookup/service_dir.goose 638 517 5119 52 81 -1 0
+FILE lookup/pkarr_http.goose 299 241 2528 22 81 -1 0
+FILE lookup/service_dir.goose 640 517 5124 52 81 -1 0
 FILE net_report/probe.goose 735 566 6161 67 77 -1 0
-FILE net_report/report.goose 480 285 3428 22 59 -1 0
-FILE protocol/agent_rpc.goose 937 747 7591 68 80 -1 0
+FILE net_report/report.goose 483 289 3462 22 60 -1 0
+FILE protocol/agent_rpc.goose 1018 798 8176 68 78 -1 0
 FILE protocol/gossip.goose 553 391 4830 17 71 -1 0
-FILE protocol/gossip_state.goose 1412 1040 12388 30 74 -1 0
+FILE protocol/gossip_state.goose 1458 1069 12701 30 73 -1 0
 FILE protocol/gossip_wire.goose 539 517 4768 93 96 -1 0
-FILE protocol/router.goose 282 186 1992 17 66 -1 0
+FILE protocol/router.goose 283 188 2002 17 66 -1 0
 FILE relay/client.goose 265 180 1795 11 68 -1 0
 FILE relay/handshake.goose 295 302 2616 47 102 -1 0
-FILE relay/pool.goose 583 364 4493 20 62 -1 0
+FILE relay/pool.goose 588 372 4574 20 63 -1 0
 FILE relay/proto.goose 438 329 3474 48 75 -1 0
-FILE relay/server.goose 565 433 4829 14 77 -1 0
+FILE relay/server.goose 618 480 5256 14 78 -1 0

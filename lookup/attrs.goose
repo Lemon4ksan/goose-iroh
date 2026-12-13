@@ -89,7 +89,7 @@ fn parse_iroh_txt_name(name: const u8[:]) -> ib::EndpointId, bool {
 //   parse_port_slice("4433") -> 4433, true
 fn parse_port_slice(raw: const u8[:]) -> u16, bool {
     guard raw.len > 0 && raw.len <= 5 else { return 0, false; }
-    let val, ok = core::parse_i64_dec(raw);
+    let val, ok = core::parse_u64_dec(raw);
     guard ok && val >= 1 && val <= 65535 else { return 0, false; }
     return val as u16, true;
 }
@@ -306,6 +306,23 @@ fn build_dns_txt_query<B>(qname: const u8[:], tx_id: u16, out: B&) -> bool {
     return true;
 }
 
+fn append_txt_chunks<B>(txt_val: const u8[:], out: B&) -> bool {
+    if txt_val.len == 0 { return out.try_push(0); }
+    var pos: i64 = 0;
+    for _ in txt_val.len {
+        if pos >= txt_val.len { break; }
+        let rem = txt_val.len - pos;
+        let clen = if rem > 255 { 255 } else { rem };
+        let end_off = pos + clen;
+        guard pos >= 0 && pos <= end_off && end_off <= txt_val.len else { return false; }
+        guard out.try_push(clen as u8) && out.try_append(txt_val[pos..end_off]) else {
+            return false;
+        }
+        pos = end_off;
+    }
+    return true;
+}
+
 fn append_txt_rr_wire<B>(
     owner_name: const u8[:],
     use_ptr:    bool,
@@ -313,7 +330,9 @@ fn append_txt_rr_wire<B>(
     ttl:        u32,
     out:        B&,
 ) -> bool {
-    guard txt_val.len <= 255 else { return false; }
+    let nchunks: i64 = if txt_val.len == 0 { 1 } else { (txt_val.len + 254) / 255 };
+    let rdlen = txt_val.len + nchunks;
+    guard rdlen <= 65535 else { return false; }
     if use_ptr {
         guard out.try_push(0xC0) && out.try_push(12) else { return false; }
     } else {
@@ -323,9 +342,8 @@ fn append_txt_rr_wire<B>(
     core::write_be_u16_at(hdr[..], 0, DNS_QTYPE_TXT);
     core::write_be_u16_at(hdr[..], 2, rfc::DNS_QCLASS_IN);
     core::write_be_u32_at(hdr[..], 4, ttl);
-    core::write_be_u16_at(hdr[..], 8, (1 + txt_val.len) as u16);
-    guard out.try_append(hdr[..]) && out.try_push(txt_val.len as u8) else { return false; }
-    return out.try_append(txt_val);
+    core::write_be_u16_at(hdr[..], 8, rdlen as u16);
+    return out.try_append(hdr[..]) && append_txt_chunks(txt_val, out);
 }
 
 // Encodes an RFC 1035 DNS message carrying TXT answer records for `owner_name`.
@@ -400,6 +418,9 @@ fn decode_txt_rdata(dns_msg: const u8[:], idx: i64&, rdlen: i64, out_s: u8[..256
 }
 
 fn skip_dns_questions(dns_msg: const u8[:], qdcount: u16, idx: i64&) -> bool {
+    let saved_idx = idx;
+    var committed = false;
+    defer if !committed { idx = saved_idx; };
     var qname: u8[..256] = [];
     for _ in (qdcount as i64) {
         qname.clear();
@@ -407,6 +428,7 @@ fn skip_dns_questions(dns_msg: const u8[:], qdcount: u16, idx: i64&) -> bool {
         guard idx + 4 <= dns_msg.len else { return false; }
         idx += 4;
     }
+    committed = true;
     return true;
 }
 

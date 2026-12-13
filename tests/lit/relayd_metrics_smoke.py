@@ -17,8 +17,14 @@ import tempfile
 PLAIN_ARGS = ["--port", "0", "--http-timeout-ms", "250", "--max-requests", "8", "--idle-ms", "8000"]
 
 
-def check_cli_rejects_partial_tls(relayd_bin: str) -> bool:
-    for flag, val in (("--tls-cert", "dummy.pem"), ("--tls-key", "dummy.key")):
+def check_cli_rejects_invalid_args(relayd_bin: str) -> bool:
+    bad_invocations = [
+        ("--tls-cert", "dummy.pem"),
+        ("--tls-key", "dummy.key"),
+        ("--canonical-url", "not-a-url"),
+        ("--idle-ms", "9999999999999999"),
+    ]
+    for flag, val in bad_invocations:
         res = subprocess.run(
             [relayd_bin, flag, val],
             check=False,
@@ -27,7 +33,7 @@ def check_cli_rejects_partial_tls(relayd_bin: str) -> bool:
             timeout=10,
         )
         if res.returncode == 0:
-            sys.stderr.write(f"relayd_metrics_smoke: expected failure for lone {flag}\n")
+            sys.stderr.write(f"relayd_metrics_smoke: expected failure for {flag} {val}\n")
             return False
     return True
 
@@ -73,7 +79,7 @@ def run_relayd_case(
 
 def main() -> int:
     relayd_bin, client_bin = sys.argv[1], sys.argv[2]
-    if not check_cli_rejects_partial_tls(relayd_bin):
+    if not check_cli_rejects_invalid_args(relayd_bin):
         return 1
     if not run_relayd_case(relayd_bin, client_bin, PLAIN_ARGS, "--relayd-metrics-smoke"):
         return 1

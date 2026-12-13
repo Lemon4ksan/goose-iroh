@@ -512,10 +512,55 @@ fn test_chunk_edge_cases_and_router_alpn() {
     assert(!ip::alpn_wire_contains_label(wire_trunc[..], "h"));
 }
 
+fn test_agent_rpc_audit_regressions() {
+    // PROT_C02: shift_arena_slot_left wipes vacated trailing bytes to zero.
+    var arena: u8[>..] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+    assert(ip::shift_arena_slot_left(arena, 0, 6, 4));
+    assert(arena[0] == 0x55 && arena[1] == 0x66);
+    assert(arena[2] == 0 && arena[3] == 0 && arena[4] == 0 && arena[5] == 0);
+
+    // PROT_C01: truncated <4B stream with fin_seen=true cleans up stream slot and increments rejected_frames.
+    var peer = ip::AgentRpcPeer { .. };
+    peer.rx_arena.resize(ip::AGENT_RPC_MAX_STREAM_RX, 0);
+    peer.rx_arena[0] = 0xAA;
+    let slot = ip::AgentStreamRxSlot {
+        active: true, conn_id: 10, stream_id: 4, fin_seen: true, rx_len: 2,
+    };
+    assert(peer.streams.try_push(slot));
+    var out_f = ip::AgentFrame { .. };
+    assert(!ip::try_pop_stream_frame(peer, 0, out_f));
+    assert(!peer.streams[0].active && peer.rejected_frames == 1);
+
+    // PROT_C05: apply_rx_cancel_req enforces matching stream_id on matching conn_id/req_id.
+    let infl = ip::AgentInflightSlot {
+        active: true, is_outbound: false, conn_id: 10, stream_id: 4, req_id: 77, ..
+    };
+    assert(peer.inflight.try_push(infl));
+    let cancel_f = ip::AgentFrame { kind: ip::AgentFrameKind.CancelReq, req_id: 77, .. };
+    assert(!ip::apply_rx_cancel_req(peer, 10, 8, cancel_f) && !peer.inflight[0].cancelled);
+    assert(ip::apply_rx_cancel_req(peer, 10, 4, cancel_f) && peer.inflight[0].cancelled);
+
+    // PROT_C03: server_poll_frame rejects bad stream frame and records tombstone.
+    var ep = ie::Endpoint { .. };
+    let bad_hdr: u8[5] = [0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+    for i in 5 { peer.rx_arena[i] = bad_hdr[i]; }
+    peer.streams[0] = ip::AgentStreamRxSlot {
+        active: true, conn_id: 77, stream_id: 12, fin_seen: false, rx_len: 5,
+    };
+    let ev_rx = ie::IrohEndpointEvent {
+        kind: ie::IrohEndpointEventKind.IncomingReady, conn_id: 77, stream_id: 12, ..
+    };
+    assert(!ip::server_poll_frame(peer, ep, ev_rx, out_f));
+    assert(peer.rejected_frames == 3);
+    assert(peer.rejected_streams.len == 2 && ip::is_stream_rejected(peer, 77, 12));
+    assert(!ip::peer_feed_rx_chunk(peer, 77, 12, bad_hdr[..], false));
+}
+
 fn main() {
     test_wire_codec_and_rejections();
     test_peer_state_machine_guards();
     test_e2e_quic_router_rpc();
     test_chunk_edge_cases_and_router_alpn();
+    test_agent_rpc_audit_regressions();
     print("IROH_AGENT_RPC_OK\n");
 }

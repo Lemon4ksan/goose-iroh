@@ -590,10 +590,54 @@ fn test_router_and_blobs_quic_e2e() {
     assert(r2.is_shutdown);
 }
 
+fn test_blob_audit_regressions() {
+    // BLOB_C04: invalid max_bytes <= 0 fails before opening QUIC stream or clobbering state.
+    var store = iblob::BlobStore { .. };
+    var h_raw = iblob::BlobHash { .. };
+    assert(iblob::blob_store_add(store, "raw-payload", iblob::BlobFormat.Raw, h_raw));
+    var h_seq = iblob::BlobHash { .. };
+    let hs_in: iblob::BlobHash[1] = [h_raw];
+    assert(iblob::blob_store_add_hash_seq(store, hs_in[..], h_seq));
+
+    // BLOB_C03: format_mask tracks Raw vs HashSeq bits distinctly.
+    let i_raw = iblob::blob_store_find(store, h_raw);
+    let i_seq = iblob::blob_store_find(store, h_seq);
+    assert(i_raw >= 0 && i_seq >= 0);
+    assert(store.entries[i_raw].format_mask == iblob::blob_format_bit(iblob::BlobFormat.Raw));
+    assert(store.entries[i_seq].format_mask == iblob::blob_format_bit(iblob::BlobFormat.HashSeq));
+
+    var ep = ie::Endpoint { .. };
+    var cli = iblob::BlobClientTransfer { .. };
+    let bad_req = iblob::BlobGetRequest { format: iblob::BlobFormat.Raw, hash: h_raw };
+    assert(!iblob::blob_client_start(cli, ep, 1, bad_req, 0));
+    assert(cli.conn_id == 0);
+
+    // BLOB_C01: StreamReset drops server and client blob stream slots cleanly.
+    var srv = iblob::BlobServer { .. };
+    assert(srv.reqs.try_push(iblob::BlobServerReqSlot {
+        active: true, conn_id: 88, stream_id: 12, ..
+    }));
+    assert(srv.txs.try_push(iblob::BlobServerTxSlot {
+        active: true, conn_id: 88, stream_id: 12, ..
+    }));
+    let ev_rst = ie::IrohEndpointEvent {
+        kind: ie::IrohEndpointEventKind.StreamReset, conn_id: 88, stream_id: 12, ..
+    };
+    iblob::blob_server_on_event(srv, store, ep, ev_rst);
+    assert(!srv.reqs[0].active && !srv.txs[0].active);
+
+    cli.conn_id = 88;
+    cli.stream_id = 12;
+    var cli_out: u8[>..] = [];
+    assert(!iblob::blob_client_on_event(cli, ep, ev_rst, cli_out));
+    assert(cli.failed);
+}
+
 fn main() {
     test_memory_lookup();
     test_blob_tickets_and_base32();
     test_bao_streaming_and_tamper();
     test_router_and_blobs_quic_e2e();
+    test_blob_audit_regressions();
     print("IROH_PROTOCOL_BLOBS_OK\n");
 }

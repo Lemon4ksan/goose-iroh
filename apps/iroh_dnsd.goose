@@ -17,15 +17,17 @@ namespace net = wing_net;
 namespace realtime = wing_realtime;
 namespace rfc = wing_rfc;
 
-const DNSD_VERSION:        const u8[:] = "iroh-dnsd 0.1.0\n";
-const DNSD_DEFAULT_ORIGIN: const u8[:] = "dns.iroh.local";
-const DNSD_DEFAULT_TTL:    u32         = 30;
-const DNSD_MAX_HTTP_HEAD:  i64         = 4096;
-const DNSD_MAX_HTTP_BODY:  i64         = 2048;
-const DNSD_MAX_DNS_WIRE:   i64         = 1500;
-const DNSD_HEALTHZ_JSON:   const u8[:] = "{\"status\":\"ok\",\"service\":\"iroh-dnsd\"}";
-const DNS_QCLASS_ANY:      u16         = 255;
-const DNS_QTYPE_ANY:       u16         = 255;
+const DNSD_VERSION:           const u8[:] = "iroh-dnsd 0.1.0\n";
+const DNSD_DEFAULT_ORIGIN:    const u8[:] = "dns.iroh.local";
+const DNSD_DEFAULT_TTL:       u32         = 30;
+const DNSD_MAX_HTTP_HEAD:     i64         = 4096;
+const DNSD_MAX_HTTP_BODY:     i64         = 2048;
+const DNSD_MAX_DNS_WIRE:      i64         = 1500;
+const DNSD_MAX_PKARR_RECORDS: i64         = 4096;
+const DNSD_MAX_IDLE_MS:       i64         = 9223372036854;
+const DNSD_HEALTHZ_JSON:      const u8[:] = "{\"status\":\"ok\",\"service\":\"iroh-dnsd\"}";
+const DNS_QCLASS_ANY:         u16         = 255;
+const DNS_QTYPE_ANY:          u16         = 255;
 
 enum DnsdCmd {
     Serve,
@@ -187,6 +189,9 @@ fn apply_dnsd_num_opt(flag: const u8[:], val: const u8[:], cfg: DnsdConfig&) -> 
         return true;
     }
     if flag == "--idle-timeout-ms" || flag == "--idle-ms" {
+        guard num <= DNSD_MAX_IDLE_MS else {
+            return set_dnsd_err(cfg, "invalid --idle-timeout-ms");
+        }
         cfg.idle_timeout_ms = num;
         return true;
     }
@@ -400,7 +405,9 @@ fn encode_dns_qname<B>(qname: const u8[:], out: B&) -> bool {
 }
 
 fn append_dns_txt_rr<B>(txt_val: const u8[:], ttl: u32, out: B&) -> bool {
-    guard txt_val.len <= 255 else {
+    let nchunks: i64 = if txt_val.len == 0 { 1 } else { (txt_val.len + 254) / 255 };
+    let rdlen = txt_val.len + nchunks;
+    guard rdlen <= 65535 else {
         return false;
     }
     var hdr: u8[12] = [0; 12];
@@ -409,10 +416,8 @@ fn append_dns_txt_rr<B>(txt_val: const u8[:], ttl: u32, out: B&) -> bool {
     core::write_be_u16_at(hdr[..], 2, il::DNS_QTYPE_TXT);
     core::write_be_u16_at(hdr[..], 4, rfc::DNS_QCLASS_IN);
     core::write_be_u32_at(hdr[..], 6, ttl);
-    core::write_be_u16_at(hdr[..], 10, (1 + txt_val.len) as u16);
-    return out.try_append(hdr[..]) &&
-        out.try_push(txt_val.len as u8) &&
-        out.try_append(txt_val);
+    core::write_be_u16_at(hdr[..], 10, rdlen as u16);
+    return out.try_append(hdr[..]) && il::append_txt_chunks(txt_val, out);
 }
 
 fn build_dns_error_packet<B>(tx_id: u16, rd_bit: u16, rcode: u8, out: B&) -> bool {
@@ -515,7 +520,10 @@ fn resolve_dns_query<B>(
             );
         }
     }
-    return build_dns_response_packet(meta, rfc::DNS_RCODE_NOERROR, vals, cfg.default_ttl, out_resp);
+    if build_dns_response_packet(meta, rfc::DNS_RCODE_NOERROR, vals, cfg.default_ttl, out_resp) {
+        return true;
+    }
+    return build_dns_error_packet(meta.tx_id, meta.rd_bit, rfc::DNS_RCODE_SERVFAIL, out_resp);
 }
 
 fn try_append_http_chunk(
@@ -863,6 +871,9 @@ fn dnsd_should_stop(
         return true;
     }
     if cfg.idle_timeout_ms > 0 {
+        guard cfg.idle_timeout_ms <= DNSD_MAX_IDLE_MS else {
+            return true;
+        }
         let now_ns = clock_ns();
         let idle_ns = cfg.idle_timeout_ms * 1000000;
         if now_ns >= last_act_ns && now_ns - last_act_ns >= idle_ns {
@@ -1091,7 +1102,13 @@ fn main() {
     }
     var store = il::PkarrStore { .. };
     var reloaded: i64 = 0;
-    if !il::init_pkarr_store(cfg.state_dir[..], store, reloaded) {
+    if !il::init_pkarr_store(
+        cfg.state_dir[..],
+        store,
+        reloaded,
+        il::PkarrStoreFormat.FullPacket,
+        DNSD_MAX_PKARR_RECORDS,
+    ) {
         write_stderr("iroh_dnsd: failed to initialize --state-dir\n");
         exit(1);
     }

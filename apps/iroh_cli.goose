@@ -605,6 +605,7 @@ fn doctor_probe_relay(opts: const CliOptions&, ep: const ie::Endpoint&) -> bool 
         read_timeout_ms:     opts.timeout_ms,
         ..
     };
+    defer ib::zeroize_secret_key(rcfg.secret_key);
     var rcli = ir::RelayClient { .. };
     guard ir::relay_client_connect(rcfg, rcli) else { return false; }
     defer ir::relay_client_close(rcli);
@@ -712,7 +713,6 @@ fn doctor_probe_pkarr(opts: const CliOptions&, ep: const ie::Endpoint&) -> bool 
 }
 
 fn doctor_probe_dns(opts: const CliOptions&, id: const ib::EndpointId&) -> bool {
-    var ok_all = true;
     if opts.dns_udp.len > 0 {
         let sa, ok_sa = il::parse_ip_port(opts.dns_udp[..]);
         var ip_buf: u8[..64] = [];
@@ -722,24 +722,26 @@ fn doctor_probe_dns(opts: const CliOptions&, id: const ib::EndpointId&) -> bool 
             timeout_ms:      opts.timeout_ms,
             ..
         };
-        let _ = dcfg.udp_server_ip.try_set(ip_buf[..]);
+        guard dcfg.udp_server_ip.try_set(ip_buf[..]) else { return false; }
         var info = il::EndpointInfo { .. };
         let found = il::lookup_endpoint_by_id_udp(dcfg, id, il::N0_DNS_ENDPOINT_ORIGIN_PROD, info);
         print("DOCTOR_DNS_UDP: resolved=", if found { "true" } else { "false" }, "\n");
     }
     if opts.doh_url.len > 0 {
+        let parsed_url, err_u = core::parse_url(opts.doh_url[..]);
+        guard err_u == core::UrlParseError.None && parsed_url.valid else { return false; }
         var dcfg = il::DnsLookupConfig {
             allow_loopback_ssrf: opts.allow_loopback,
             allow_insecure_tls:  opts.allow_insecure_tls,
             timeout_ms:          opts.timeout_ms,
             ..
         };
-        let _ = dcfg.doh_url.try_set(opts.doh_url[..]);
+        guard dcfg.doh_url.try_set(opts.doh_url[..]) else { return false; }
         var info = il::EndpointInfo { .. };
         let found = il::lookup_endpoint_by_id_doh(dcfg, id, il::N0_DNS_ENDPOINT_ORIGIN_PROD, info);
         print("DOCTOR_DOH: resolved=", if found { "true" } else { "false" }, "\n");
     }
-    return ok_all;
+    return true;
 }
 
 fn execute_doctor_cmd(opts: const CliOptions&) -> i64 {

@@ -573,6 +573,21 @@ fn test_role_rtt_remove_and_hysteresis_branches() {
     assert(ok_s2 && core::ct_eq_bytes(s2.endpoint_id.bytes[..], id_b.bytes[..]));
 }
 
+fn test_service_dir_any_role() {
+    // LKUP_C09: ServiceQuery.any_role == true matches candidates regardless of role.
+    var dir = il::ServiceDirectory { .. };
+    let _, id_inf = make_peer_key(0x69);
+    let info_inf = make_ai_info(0x69, "https://r1.example/", il::AiNodeRole.Inference, "m1", "", 1, 8, true);
+    assert(il::service_dir_upsert(dir, info_inf, 10, true, 1000, 5000));
+    let rep = inr::NetReport { .. };
+    let q_exact = il::ServiceQuery { role: il::AiNodeRole.ToolWorker, any_role: false, min_headroom: 1, .. };
+    let _, miss = il::service_dir_select(dir, q_exact, rep, 1000, 0);
+    assert(!miss);
+    let q_any = il::ServiceQuery { role: il::AiNodeRole.ToolWorker, any_role: true, min_headroom: 1, .. };
+    let got, hit = il::service_dir_select(dir, q_any, rep, 1000, 0);
+    assert(hit && core::ct_eq_bytes(got.endpoint_id.bytes[..], id_inf.bytes[..]));
+}
+
 fn main() {
     test_attrs_roundtrip_and_fail_closed();
     test_comma_boundary_matching();
@@ -580,5 +595,6 @@ fn main() {
     test_rtt_net_report_saturation_and_hysteresis();
     test_memory_lookup_and_pkarr_integration();
     test_role_rtt_remove_and_hysteresis_branches();
+    test_service_dir_any_role();
     print("AI_SERVICE_DIR_VERIFIED_OK\n");
 }
