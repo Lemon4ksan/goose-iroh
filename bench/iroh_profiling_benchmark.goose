@@ -285,6 +285,30 @@ fn bench_lookup_mdns_codec(suite: lit::BenchSuite&) {
     };
 }
 
+fn bench_irpc_wire_codec(suite: lit::BenchSuite&) {
+    lit::bench(suite, "Irpc_Wire_Encode_Decode") { b =>
+        var wire: u8[..256] = [];
+        var pay:  u8[64]    = [0x4B; 64];
+        assert(ip::encode_irpc_mpsc_frame(pay[..], false, wire));
+        let wire_len = wire.len;
+        var checksum: u64 = 0;
+        lit::bench_set_bytes(b, wire_len);
+        lit::bench_reset_timer(b);
+        for _ in b.n {
+            wire.clear();
+            assert(ip::encode_irpc_mpsc_frame(pay[..], false, wire));
+            var idx:  i64 = 0;
+            var foff: i64 = 0;
+            var flen: i64 = 0;
+            assert(ip::decode_irpc_mpsc_frame_cursor(wire[..], idx, foff, flen) ==
+                ip::IrpcFrameStatus.Complete);
+            checksum += (wire.len as u64) + (flen as u64);
+        }
+        lit::bench_stop_timer(b);
+        assert(checksum > 0);
+    };
+}
+
 fn main() {
     var suite = lit::new_bench_suite("Goose-Iroh Hot-Path Profiling Suite", 15);
     bench_bao_encode_4kb(suite);
@@ -296,5 +320,6 @@ fn main() {
     bench_lookup_dns_txt_roundtrip(suite);
     bench_lookup_pkarr_codec(suite);
     bench_lookup_mdns_codec(suite);
+    bench_irpc_wire_codec(suite);
     lit::finish_bench_suite(suite);
 }

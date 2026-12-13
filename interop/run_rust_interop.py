@@ -1063,6 +1063,110 @@ def run_blobs_bao_rust_to_goose(rust_exe: Path, goose_id: str, *, tamper: bool) 
         srv.close()
 
 
+IRPC_INTEROP_ALPN = "iroh-irpc-interop/1"
+
+
+def run_irpc_goose_to_rust(rust_exe: Path, skip_bad: bool = False) -> None:
+    tag = "skip_bad" if skip_bad else "full"
+    srv = ManagedProc(
+        [
+            str(rust_exe),
+            "--mode",
+            "irpc-server",
+            "--seed-hex",
+            SEED_RUST_HEX,
+            "--alpn",
+            IRPC_INTEROP_ALPN,
+            "--skip-bad",
+            "1" if skip_bad else "0",
+            "--timeout-ms",
+            "15000",
+        ],
+        f"rust_irpc_server_{tag}",
+    )
+    try:
+        ready = srv.wait_ready(timeout_s=15.0)
+        run_oneshot(
+            [
+                str(GOOSE_PEER_EXE),
+                "--mode",
+                "irpc-client",
+                "--seed-hex",
+                SEED_GOOSE_HEX,
+                "--peer-id-hex",
+                ready["id"],
+                "--peer-ip",
+                "127.0.0.1",
+                "--peer-port",
+                ready["udp_port"],
+                "--alpn",
+                IRPC_INTEROP_ALPN,
+                "--skip-bad",
+                "1" if skip_bad else "0",
+                "--timeout-ms",
+                "12000",
+            ],
+            f"goose_irpc_client_{tag}",
+            "GOOSE_IRPC_CLIENT_OK",
+            timeout_s=15.0,
+        )
+        srv.wait_ok("RUST_IRPC_SERVER_OK", timeout_s=15.0)
+    finally:
+        srv.close()
+
+
+def run_irpc_rust_to_goose(rust_exe: Path, skip_bad: bool = False) -> None:
+    tag = "skip_bad" if skip_bad else "full"
+    srv = ManagedProc(
+        [
+            str(GOOSE_PEER_EXE),
+            "--mode",
+            "irpc-server",
+            "--seed-hex",
+            SEED_GOOSE_HEX,
+            "--alpn",
+            IRPC_INTEROP_ALPN,
+            "--skip-bad",
+            "1" if skip_bad else "0",
+            "--timeout-ms",
+            "15000",
+        ],
+        f"goose_irpc_server_{tag}",
+    )
+    try:
+        ready = srv.wait_ready(timeout_s=15.0)
+        run_oneshot(
+            [
+                str(rust_exe),
+                "--mode",
+                "irpc-client",
+                "--seed-hex",
+                SEED_RUST_HEX,
+                "--peer-id-hex",
+                ready["id"],
+                "--peer-port",
+                ready["udp_port"],
+                "--alpn",
+                IRPC_INTEROP_ALPN,
+                "--skip-bad",
+                "1" if skip_bad else "0",
+                "--timeout-ms",
+                "12000",
+            ],
+            f"rust_irpc_client_{tag}",
+            "RUST_IRPC_CLIENT_OK",
+            timeout_s=15.0,
+        )
+        srv.wait_ok("GOOSE_IRPC_SERVER_OK", timeout_s=15.0)
+    finally:
+        srv.close()
+
+
+def run_irpc_skip_bad_both(rust_exe: Path) -> None:
+    run_irpc_goose_to_rust(rust_exe, skip_bad=True)
+    run_irpc_rust_to_goose(rust_exe, skip_bad=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run goose-iroh <-> Rust vendor/iroh interop suite")
     parser.add_argument("--offline", action="store_true", help="Pass --offline to cargo build")
@@ -1168,6 +1272,18 @@ def main() -> int:
         (
             "blobs_bao_tamper_reject",
             lambda: run_blobs_bao_rust_to_goose(rust_exe, goose_id, tamper=True),
+        ),
+        (
+            "irpc_goose_client_to_rust_server",
+            lambda: run_irpc_goose_to_rust(rust_exe, skip_bad=False),
+        ),
+        (
+            "irpc_rust_client_to_goose_server",
+            lambda: run_irpc_rust_to_goose(rust_exe, skip_bad=False),
+        ),
+        (
+            "irpc_skip_bad_requests_interop",
+            lambda: run_irpc_skip_bad_both(rust_exe),
         ),
     ]
 

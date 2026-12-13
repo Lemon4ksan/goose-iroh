@@ -318,6 +318,13 @@ def _build_seed_map() -> dict[int, list[bytes]]:
             ),
             b"https://relay.iroh.network/",
         ],
+        15: [
+            b"\x07\x00\x05hello",
+            b"\x08\x00\x05hello\x00",
+            b"\x08\x00\x05abort\x01",
+            b"\x00",
+            b"\x80\x80\x80\x80\x80\x80\x80\x80\x80\x02",
+        ],
     }
 
 

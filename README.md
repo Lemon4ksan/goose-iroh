@@ -50,6 +50,7 @@ protocol primitives:
 | `endpoint/` (`iroh_endpoint`) | RPK QUIC endpoint, `fd7a::` mux, QAD, `MagicSockState`, `peer_filter` |
 | `endpoint/quic_multipath.goose` | QUIC Multipath UDP + relay paths, RFC 9221 `AppDatagram` channels |
 | `protocol/` (`iroh_protocol`) | ALPN `Router` accept/dispatch loop and `/iroh-agent/1` streaming RPC |
+| `protocol/irpc.goose` | Wire-compatible `irpc 1.0` framing and 6 streaming RPC patterns (`IrpcPeer`) |
 | `protocol/gossip.goose` | HyParView + Plumtree topic gossip (`/iroh-gossip/1`) |
 | `blobs/` (`iroh_blobs`) | `BlobTicket`, in-memory Bao, `DiskBlobStore` & `BlobCollection` |
 | `blobs/disk_transfer.goose` | Disk-to-disk Bao chunk proofs and `BlobCollection` transfer |

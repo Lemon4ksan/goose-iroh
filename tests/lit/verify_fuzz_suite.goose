@@ -200,8 +200,8 @@ fn test_malformed_and_cursor_rollback_stress(t: lit::T&) {
 }
 
 fn test_all_iroh_fuzz_targets_sweep(t: lit::T&) {
-    t.run("IROH-FUZZ-04: All 15 iroh fuzz targets survive mutated corpus") { sub =>
-        sub.assert_eq(IROH_FUZZ_TARGET_COUNT, 15, "15 iroh fuzz targets registered");
+    t.run("IROH-FUZZ-04: All 16 iroh fuzz targets survive mutated corpus") { sub =>
+        sub.assert_eq(IROH_FUZZ_TARGET_COUNT, 16, "16 iroh fuzz targets registered");
         for i in IROH_FUZZ_TARGET_COUNT as i64 {
             let tid = parse_iroh_fuzz_target_id(IROH_FUZZ_TARGET_NAMES[i]);
             sub.assert_eq(tid, i as i32, "target name resolves to exact ID");
@@ -233,7 +233,7 @@ fn main() {
         runner, "4. Malformed & Cursor Rollback Stress", test_malformed_and_cursor_rollback_stress,
     );
     lit::run_case(
-        runner, "5. 15-Target Corpus & Mutation Sweep", test_all_iroh_fuzz_targets_sweep,
+        runner, "5. 16-Target Corpus & Mutation Sweep", test_all_iroh_fuzz_targets_sweep,
     );
     let ok = lit::finish(runner);
     assert(ok);

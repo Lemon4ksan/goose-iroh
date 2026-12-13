@@ -3,6 +3,7 @@
 
 mod blobs_peer;
 mod dns_peer;
+mod irpc_interop;
 mod node_peer;
 mod pkarr_srv;
 mod relay_peer;
@@ -19,6 +20,7 @@ use n0_error::{Result, StdResultExt, anyerr};
 use crate::{
     blobs_peer::{BlobsClientArgs, BlobsServerArgs, run_blobs_client_mode, run_blobs_server_mode},
     dns_peer::{DnsCheckArgs, DnsServerArgs, run_dns_check_mode, run_dns_server_mode},
+    irpc_interop::{IrpcClientArgs, IrpcServerArgs, run_irpc_client_mode, run_irpc_server_mode},
     node_peer::{NodeArgs, run_iroh_node_mode},
     relay_peer::{RelayArgs, RelayClientArgs, run_relay_client_mode, run_relay_server_mode},
 };
@@ -76,6 +78,7 @@ async fn main() -> Result<()> {
     let mut blob_len: usize = 12345;
     let mut blob_seed: u8 = 7;
     let mut tamper_bao = false;
+    let mut skip_bad = false;
     let mut timeout_ms: u64 = 15000;
 
     let mut i = 1;
@@ -119,6 +122,7 @@ async fn main() -> Result<()> {
             "--blob-len" => blob_len = take_val(&args, &mut i)?.parse().anyerr()?,
             "--blob-seed" => blob_seed = take_val(&args, &mut i)?.parse().anyerr()?,
             "--tamper-bao" => tamper_bao = take_val(&args, &mut i)? == "1",
+            "--skip-bad" => skip_bad = take_val(&args, &mut i)? == "1",
             "--timeout-ms" => timeout_ms = take_val(&args, &mut i)?.parse().anyerr()?,
             other => return Err(anyerr!("unknown flag: {other}")),
         }
@@ -207,6 +211,26 @@ async fn main() -> Result<()> {
                 expected_hash: blob_hash.ok_or_else(|| anyerr!("--blob-hash-hex required"))?,
                 expect_len: blob_len,
                 expect_seed: blob_seed,
+                timeout_ms,
+            })
+            .await
+        }
+        "irpc-server" => {
+            run_irpc_server_mode(IrpcServerArgs {
+                seed_bytes,
+                alpn,
+                skip_bad,
+                timeout_ms,
+            })
+            .await
+        }
+        "irpc-client" => {
+            run_irpc_client_mode(IrpcClientArgs {
+                seed_bytes,
+                peer_id: peer_id.ok_or_else(|| anyerr!("--peer-id-hex required"))?,
+                peer_port,
+                alpn,
+                skip_bad,
                 timeout_ms,
             })
             .await

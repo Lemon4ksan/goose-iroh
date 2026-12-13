@@ -43,6 +43,7 @@ struct PeerArgs {
     expect_auth:   u8[..32]  = "",
     require_qad:   bool      = false,
     expect_rej:    bool      = false,
+    skip_bad:      bool      = false,
     timeout_ms:    i64       = 15000,
 }
 
@@ -155,6 +156,10 @@ fn apply_num_arg(flag: const u8[:], val: const u8[:], out: PeerArgs&) -> bool {
     }
     if flag == "--expect-reject" {
         out.expect_rej = val == "1";
+        return true;
+    }
+    if flag == "--skip-bad" {
+        out.skip_bad = val == "1";
         return true;
     }
     if flag == "--timeout-ms" {
@@ -949,6 +954,476 @@ fn run_pubkey_mode(args: const PeerArgs&) {
     flush_stdout();
 }
 
+const IROH_IRPC_HANDLER_ID: u32 = 10;
+
+struct InteropRpcReq {
+    tag:  u32       = 0,
+    n:    u64       = 0,
+    text: u8[..512] = [],
+}
+
+struct IrpcServerSumState {
+    active:    bool = false,
+    conn_id:   u64  = 0,
+    stream_id: u64  = 0,
+    sum:       u64  = 0,
+}
+
+// Decodes an `InteropProto` postcard request payload into `(InteropRpcReq, ok)`.
+//
+// Example:
+//   decode_interop_rpc_req([0x02], req) -> ok == true, req.tag == 2
+fn decode_interop_rpc_req(payload: const u8[:], out: InteropRpcReq&) -> bool {
+    out = InteropRpcReq { .. };
+    var idx: i64 = 0;
+    let tag, ok_t = ip::decode_postcard_enum_tag_cursor(payload, idx);
+    guard ok_t else { return false; }
+    out.tag = tag;
+    if tag == 0 {
+        var off:  i64 = 0;
+        var blen: i64 = 0;
+        guard ip::decode_postcard_bytes_cursor(payload, idx, off, blen) && idx == payload.len else {
+            return false;
+        }
+        let end = off + blen;
+        guard off >= 0 && blen >= 0 && end >= off && end <= payload.len else { return false; }
+        return out.text.try_set(payload[off..end]);
+    }
+    if tag == 1 {
+        let n, ok_n = ir::decode_postcard_uvarint_cursor(payload, idx);
+        guard ok_n && idx == payload.len else { return false; }
+        out.n = n;
+        return true;
+    }
+    if tag == 2 { return idx == payload.len; }
+    return false;
+}
+
+// Decodes a standalone Postcard byte slice or UTF-8 string into `out`.
+//
+// Example:
+//   decode_irpc_str_exact([0x02, 'o', 'k'], out) -> true, out == "ok"
+fn decode_irpc_str_exact(payload: const u8[:], out: u8[>..]&) -> bool {
+    var idx:  i64 = 0;
+    var off:  i64 = 0;
+    var blen: i64 = 0;
+    guard ip::decode_postcard_bytes_cursor(payload, idx, off, blen) && idx == payload.len else {
+        return false;
+    }
+    let end = off + blen;
+    guard off >= 0 && blen >= 0 && end >= off && end <= payload.len else { return false; }
+    out.clear();
+    return out.try_append(payload[off..end]);
+}
+
+// Decodes a standalone Postcard `u64` varint consuming the full slice.
+//
+// Example:
+//   decode_irpc_u64_exact([0x2A]) -> 42, true
+fn decode_irpc_u64_exact(payload: const u8[:]) -> u64, bool {
+    var idx: i64 = 0;
+    let v, ok = ir::decode_postcard_uvarint_cursor(payload, idx);
+    guard ok && idx == payload.len else { return 0, false; }
+    return v, true;
+}
+
+fn send_irpc_srv_echo(
+    peer:      ip::IrpcPeer&,
+    ep:        ie::Endpoint&,
+    conn_id:   u64,
+    stream_id: u64,
+    text:      const u8[:],
+) -> bool {
+    var msg: u8[..600] = [];
+    guard msg.try_append("echo:") && msg.try_append(text) else { return false; }
+    var wire: u8[..640] = [];
+    guard ip::encode_postcard_bytes(msg[..], wire) else { return false; }
+    let ok = ip::irpc_server_send_oneshot(peer, ep, conn_id, stream_id, wire[..]);
+    ip::irpc_cleanup_stream(peer, conn_id, stream_id);
+    return ok;
+}
+
+fn send_irpc_srv_count(
+    peer:      ip::IrpcPeer&,
+    ep:        ie::Endpoint&,
+    conn_id:   u64,
+    stream_id: u64,
+    count:     u64,
+) -> bool {
+    var item:       u8[..48] = [];
+    var wire:       u8[..64] = [];
+    var abort_wire: u8[..32] = [];
+    guard ip::encode_postcard_bytes("cancelled", abort_wire) else { return false; }
+    for i in count {
+        item.clear();
+        wire.clear();
+        guard item.try_append("item:") else { return false; }
+        core::format_u64_dec(i, item);
+        guard ip::encode_postcard_bytes(item[..], wire) else { return false; }
+        guard ip::irpc_send_mpsc(peer, ep, conn_id, stream_id, wire[..], false) else {
+            return false;
+        }
+        if i == 0 && count > 1 {
+            guard ip::irpc_send_mpsc_aborted(peer, ep, conn_id, stream_id, abort_wire[..]) else {
+                return false;
+            }
+        }
+    }
+    let ok = ip::irpc_finish_tx(peer, ep, conn_id, stream_id);
+    ip::irpc_cleanup_stream(peer, conn_id, stream_id);
+    return ok;
+}
+
+fn dispatch_irpc_srv_event(
+    peer:   ip::IrpcPeer&,
+    ep:     ie::Endpoint&,
+    ev:     const ip::IrpcEvent&,
+    pay:    const u8[:],
+    sum_st: IrpcServerSumState&,
+) -> bool {
+    if ev.kind == ip::IrpcEventKind.Request {
+        var req = InteropRpcReq { .. };
+        if !decode_interop_rpc_req(pay, req) {
+            ip::irpc_server_reject_request(peer, ep, ev.conn_id, ev.stream_id);
+            return peer.cfg.skip_bad_requests;
+        }
+        if req.tag == 0 {
+            return send_irpc_srv_echo(peer, ep, ev.conn_id, ev.stream_id, req.text[..]);
+        }
+        if req.tag == 1 {
+            return send_irpc_srv_count(peer, ep, ev.conn_id, ev.stream_id, req.n);
+        }
+        sum_st = IrpcServerSumState {
+            active: true, conn_id: ev.conn_id, stream_id: ev.stream_id, sum: 0,
+        };
+        return ip::irpc_server_set_stream_modes(
+            peer, ev.conn_id, ev.stream_id, ip::IrpcChannelMode.Mpsc, ip::IrpcChannelMode.Oneshot,
+        );
+    }
+    if ev.kind == ip::IrpcEventKind.MpscItem && sum_st.active &&
+        ev.conn_id == sum_st.conn_id && ev.stream_id == sum_st.stream_id {
+        let v, ok_v = decode_irpc_u64_exact(pay);
+        guard ok_v else { return false; }
+        sum_st.sum = core::add_sat_u64(sum_st.sum, v);
+        return true;
+    }
+    if ev.kind == ip::IrpcEventKind.StreamClosed && sum_st.active &&
+        ev.conn_id == sum_st.conn_id && ev.stream_id == sum_st.stream_id {
+        var wire: u8[..16] = [];
+        guard ir::encode_postcard_uvarint(sum_st.sum, wire) else { return false; }
+        sum_st.active = false;
+        return ip::irpc_server_send_oneshot(peer, ep, ev.conn_id, ev.stream_id, wire[..]);
+    }
+    return ev.kind != ip::IrpcEventKind.ProtocolError &&
+        (ev.kind != ip::IrpcEventKind.RequestRejected || peer.cfg.skip_bad_requests);
+}
+
+fn handle_irpc_srv_router_ev(
+    peer:   ip::IrpcPeer&,
+    ep:     ie::Endpoint&,
+    rev:    const ie::IrohEndpointEvent&,
+    ev:     ip::IrpcEvent&,
+    pay:    u8[>..]&,
+    sum_st: IrpcServerSumState&,
+) -> bool {
+    if ip::irpc_poll_event(peer, ep, rev, ev, pay) {
+        guard dispatch_irpc_srv_event(peer, ep, ev, pay[..], sum_st) else { return false; }
+    }
+    for _ in 16 {
+        if !ip::irpc_drain_event(peer, ep, ev, pay) { break; }
+        guard dispatch_irpc_srv_event(peer, ep, ev, pay[..], sum_st) else { return false; }
+    }
+    return true;
+}
+
+fn pump_irpc_server_until_closed(
+    router:     ip::Router&,
+    peer:       ip::IrpcPeer&,
+    timeout_ms: i64,
+    now_ns:     u64&,
+) -> bool {
+    var saw_closed = false;
+    var ok_all = true;
+    var ev = ip::IrpcEvent { .. };
+    var pay: u8[>..] = [];
+    var sum_st = IrpcServerSumState { .. };
+    let deadline_ns = clock_ns() + timeout_ms * 1000000;
+    while clock_ns() < deadline_ns {
+        let _ = ip::router_step(router, now_ns) { hid, ep, rev =>
+            if rev.kind == ie::IrohEndpointEventKind.ConnectionClosed { saw_closed = true; }
+            if hid == IROH_IRPC_HANDLER_ID {
+                if !handle_irpc_srv_router_ev(peer, ep, rev, ev, pay, sum_st) { ok_all = false; }
+            }
+        };
+        if !ok_all { return false; }
+        if saw_closed { return true; }
+        now_ns += 5000000;
+        sleep_ms(2);
+    }
+    return false;
+}
+
+fn run_irpc_server_mode(args: const PeerArgs&) {
+    let sk, ok_sk = build_secret_key(args.seed_hex[..]);
+    if !ok_sk { fail_msg("invalid --seed-hex"); }
+    var rb = ip::RouterBuilder { .. };
+    if !ip::router_builder_accept(rb, args.alpn[..], IROH_IRPC_HANDLER_ID) {
+        fail_msg("router_builder_accept failed");
+    }
+    let srv_cfg = ie::EndpointConfig {
+        secret_key: sk, has_secret_key: true, bind_ip: "127.0.0.1", bind_port: 0,
+        bind_udp:   true, idle_timeout_ms: 15000, ..
+    };
+    var router, err_r = ip::router_spawn(rb, srv_cfg);
+    if err_r != ie::IrohEndpointError.None { fail_msg("router_spawn failed"); }
+    var now_ns: u64 = 1000000000;
+    defer ip::router_shutdown(router, now_ns);
+
+    var id_hex: u8[..64] = [];
+    format_hex32(router.ep.local_id.bytes, id_hex);
+    print("READY id=", id_hex[..], " udp_port=", router.ep.local_port, "\n");
+    flush_stdout();
+
+    var peer = ip::IrpcPeer { cfg: ip::IrpcConfig { skip_bad_requests: args.skip_bad, .. }, .. };
+    if !pump_irpc_server_until_closed(router, peer, args.timeout_ms, now_ns) {
+        fail_msg("irpc server session failed or timed out");
+    }
+    print("GOOSE_IRPC_SERVER_OK\n");
+    flush_stdout();
+}
+
+// Returns 1 when `oneshot` payload arrived, -1 on failure/close, 0 to keep polling.
+fn step_irpc_oneshot_ev(
+    ep:      ie::Endpoint&,
+    rpc:     ip::IrpcPeer&,
+    ep_ev:   const ie::IrohEndpointEvent&,
+    sid:     u64,
+    out_pay: u8[>..]&,
+) -> i32 {
+    var ev = ip::IrpcEvent { .. };
+    var pay: u8[>..] = [];
+    if ip::irpc_poll_event(rpc, ep, ep_ev, ev, pay) && ev.stream_id == sid {
+        if ev.kind == ip::IrpcEventKind.OneshotValue {
+            out_pay.clear();
+            return if out_pay.try_append(pay[..]) { 1 } else { -1 };
+        }
+        if ev.kind == ip::IrpcEventKind.StreamClosed ||
+            ev.kind == ip::IrpcEventKind.RequestRejected ||
+            ev.kind == ip::IrpcEventKind.ProtocolError { return -1; }
+    }
+    return if ep_ev.kind == ie::IrohEndpointEventKind.ConnectionClosed { -1 } else { 0 };
+}
+
+fn wait_irpc_client_oneshot(
+    ep:         ie::Endpoint&,
+    rpc:        ip::IrpcPeer&,
+    sid:        u64,
+    out_pay:    u8[>..]&,
+    timeout_ms: i64,
+) -> bool {
+    var ep_ev = ie::IrohEndpointEvent { .. };
+    let deadline_ns = clock_ns() + timeout_ms * 1000000;
+    while clock_ns() < deadline_ns {
+        step_ep_now(ep);
+        while ie::endpoint_poll_event(ep, ep_ev) {
+            let rc = step_irpc_oneshot_ev(ep, rpc, ep_ev, sid, out_pay);
+            if rc != 0 { return rc > 0; }
+        }
+        sleep_ms(2);
+    }
+    return false;
+}
+
+fn step_irpc_reset_ev(
+    ep:    ie::Endpoint&,
+    rpc:   ip::IrpcPeer&,
+    ep_ev: const ie::IrohEndpointEvent&,
+    sid:   u64,
+) -> i32 {
+    var ev = ip::IrpcEvent { .. };
+    var pay: u8[>..] = [];
+    let emitted = ip::irpc_poll_event(rpc, ep, ep_ev, ev, pay);
+    if emitted && ev.stream_id == sid {
+        if ev.kind == ip::IrpcEventKind.RequestRejected {
+            return if ev.err_code == ip::IRPC_ERR_REQUEST_DECODE_FAILED { 1 } else { -1 };
+        }
+        if ev.kind == ip::IrpcEventKind.StreamClosed { return 1; }
+    }
+    return if ep_ev.kind == ie::IrohEndpointEventKind.ConnectionClosed { -1 } else { 0 };
+}
+
+fn wait_irpc_client_stream_reset(
+    ep:         ie::Endpoint&,
+    rpc:        ip::IrpcPeer&,
+    sid:        u64,
+    timeout_ms: i64,
+) -> bool {
+    var ep_ev = ie::IrohEndpointEvent { .. };
+    let deadline_ns = clock_ns() + timeout_ms * 1000000;
+    while clock_ns() < deadline_ns {
+        step_ep_now(ep);
+        while ie::endpoint_poll_event(ep, ep_ev) {
+            let rc = step_irpc_reset_ev(ep, rpc, ep_ev, sid);
+            if rc != 0 { return rc > 0; }
+        }
+        sleep_ms(2);
+    }
+    return false;
+}
+
+fn check_count3_irpc_event(
+    ev:   const ip::IrpcEvent&,
+    pay:  const u8[:],
+    sid:  u64,
+    seen: i64&,
+) -> i32 {
+    guard ev.stream_id == sid else { return 0; }
+    if ev.kind == ip::IrpcEventKind.MpscItem {
+        var text: u8[>..]  = [];
+        var exp:  u8[..16] = [];
+        guard decode_irpc_str_exact(pay, text) && exp.try_append("item:") else { return -1; }
+        core::format_u64_dec(seen as u64, exp);
+        guard text[..] == exp[..] else { return -1; }
+        seen += 1;
+        return 0;
+    }
+    if ev.kind == ip::IrpcEventKind.StreamClosed { return if seen == 3 { 1 } else { -1 }; }
+    return if ev.kind == ip::IrpcEventKind.ProtocolError { -1 } else { 0 };
+}
+
+fn step_irpc_count3_ep_ev(
+    ep:    ie::Endpoint&,
+    rpc:   ip::IrpcPeer&,
+    ep_ev: const ie::IrohEndpointEvent&,
+    sid:   u64,
+    seen:  i64&,
+) -> i32 {
+    var ev = ip::IrpcEvent { .. };
+    var pay: u8[>..] = [];
+    if ip::irpc_poll_event(rpc, ep, ep_ev, ev, pay) {
+        let rc = check_count3_irpc_event(ev, pay[..], sid, seen);
+        if rc != 0 { return rc; }
+    }
+    for _ in 16 {
+        if !ip::irpc_drain_event(rpc, ep, ev, pay) { break; }
+        let rc = check_count3_irpc_event(ev, pay[..], sid, seen);
+        if rc != 0 { return rc; }
+    }
+    return if ep_ev.kind == ie::IrohEndpointEventKind.ConnectionClosed { -1 } else { 0 };
+}
+
+fn check_irpc_client_count3(
+    ep:         ie::Endpoint&,
+    rpc:        ip::IrpcPeer&,
+    cid:        u64,
+    timeout_ms: i64,
+) -> bool {
+    var req_buf: u8[..16] = [];
+    guard ir::encode_postcard_uvarint(1, req_buf) && ir::encode_postcard_uvarint(3, req_buf) else {
+        return false;
+    }
+    let sid, ok_open = ip::irpc_client_open(rpc, ep, cid, ip::IrpcPattern.ServerStreaming, req_buf[..]);
+    guard ok_open else { return false; }
+    var ep_ev = ie::IrohEndpointEvent { .. };
+    var seen: i64 = 0;
+    let deadline_ns = clock_ns() + timeout_ms * 1000000;
+    while clock_ns() < deadline_ns {
+        step_ep_now(ep);
+        while ie::endpoint_poll_event(ep, ep_ev) {
+            let rc = step_irpc_count3_ep_ev(ep, rpc, ep_ev, sid, seen);
+            if rc != 0 { return rc > 0; }
+        }
+        sleep_ms(2);
+    }
+    return false;
+}
+
+fn run_irpc_client_full_rpcs(ep: ie::Endpoint&, rpc: ip::IrpcPeer&, cid: u64, timeout_ms: i64) -> bool {
+    var echo_req: u8[..64] = [];
+    guard ir::encode_postcard_uvarint(0, echo_req) &&
+        ip::encode_postcard_bytes("hello-rust", echo_req) else { return false; }
+    let sid1, ok1 = ip::irpc_client_open(rpc, ep, cid, ip::IrpcPattern.Rpc, echo_req[..]);
+    guard ok1 else { return false; }
+    var out_pay: u8[>..] = [];
+    var reply:   u8[>..] = [];
+    guard wait_irpc_client_oneshot(ep, rpc, sid1, out_pay, timeout_ms) &&
+        decode_irpc_str_exact(out_pay[..], reply) && reply[..] == "echo:hello-rust" else {
+        return false;
+    }
+    guard check_irpc_client_count3(ep, rpc, cid, timeout_ms) else { return false; }
+
+    var sum_req: u8[..8] = [];
+    guard ir::encode_postcard_uvarint(2, sum_req) else { return false; }
+    let sid3, ok3 = ip::irpc_client_open(rpc, ep, cid, ip::IrpcPattern.ClientStreaming, sum_req[..]);
+    guard ok3 else { return false; }
+    var nbuf: u8[..16] = [];
+    guard ir::encode_postcard_uvarint(10, nbuf) &&
+        ip::irpc_send_mpsc(rpc, ep, cid, sid3, nbuf[..], false) else { return false; }
+    nbuf.clear();
+    guard ir::encode_postcard_uvarint(999, nbuf) &&
+        ip::irpc_send_mpsc_aborted(rpc, ep, cid, sid3, nbuf[..]) else { return false; }
+    nbuf.clear();
+    guard ir::encode_postcard_uvarint(25, nbuf) &&
+        ip::irpc_send_mpsc(rpc, ep, cid, sid3, nbuf[..], false) else { return false; }
+    nbuf.clear();
+    guard ir::encode_postcard_uvarint(7, nbuf) &&
+        ip::irpc_send_mpsc(rpc, ep, cid, sid3, nbuf[..], true) else { return false; }
+    guard wait_irpc_client_oneshot(ep, rpc, sid3, out_pay, timeout_ms) else { return false; }
+    let got_sum, ok_sum = decode_irpc_u64_exact(out_pay[..]);
+    return ok_sum && got_sum == 42;
+}
+
+fn run_irpc_client_skip_bad(ep: ie::Endpoint&, rpc: ip::IrpcPeer&, cid: u64, timeout_ms: i64) -> bool {
+    var bad_req: u8[..32] = [];
+    guard ir::encode_postcard_uvarint(99, bad_req) &&
+        ip::encode_postcard_bytes("bad", bad_req) else { return false; }
+    let sid_bad, ok_bad = ip::irpc_client_open(rpc, ep, cid, ip::IrpcPattern.Rpc, bad_req[..]);
+    guard ok_bad && wait_irpc_client_stream_reset(ep, rpc, sid_bad, timeout_ms) else {
+        return false;
+    }
+    var echo_req: u8[..32] = [];
+    guard ir::encode_postcard_uvarint(0, echo_req) &&
+        ip::encode_postcard_bytes("after-bad", echo_req) else { return false; }
+    let sid_ok, ok_open = ip::irpc_client_open(rpc, ep, cid, ip::IrpcPattern.Rpc, echo_req[..]);
+    guard ok_open else { return false; }
+    var out_pay: u8[>..] = [];
+    var reply:   u8[>..] = [];
+    guard wait_irpc_client_oneshot(ep, rpc, sid_ok, out_pay, timeout_ms) &&
+        decode_irpc_str_exact(out_pay[..], reply) else { return false; }
+    return reply[..] == "echo:after-bad";
+}
+
+fn run_irpc_client_mode(args: const PeerArgs&) {
+    var peer_id = ib::EndpointId { .. };
+    if !parse_peer_id_hex(args.peer_id_hex[..], peer_id) { fail_msg("invalid --peer-id-hex"); }
+    var ep = bind_ep_from_args(args, EpBindRole.DirectDial);
+    defer ie::endpoint_close(ep);
+
+    let ip_addr, ok_ip = core::parse_ip_addr(args.peer_ip[..]);
+    if !ok_ip { fail_msg("invalid --peer-ip"); }
+    var addr = ib::EndpointAddr { id: peer_id, .. };
+    if !ib::endpoint_addr_add_ip(addr, ip_addr, args.peer_port) { fail_msg("bad peer addr"); }
+    let cid, err_d = ie::endpoint_dial(ep, addr, args.alpn[..], clock_ns() as u64);
+    if err_d != ie::IrohEndpointError.None || cid == 0 { fail_msg("irpc dial failed"); }
+
+    var st = PeerState { .. };
+    var chunk: u8[>..] = [];
+    if !pump_until_dial_connected(ep, st, chunk, args.timeout_ms) {
+        fail_msg("irpc quic handshake failed");
+    }
+    var rpc = ip::IrpcPeer { cfg: ip::IrpcConfig { skip_bad_requests: args.skip_bad, .. }, .. };
+    let ok = if args.skip_bad {
+        run_irpc_client_skip_bad(ep, rpc, cid, args.timeout_ms)
+    } else {
+        run_irpc_client_full_rpcs(ep, rpc, cid, args.timeout_ms)
+    };
+    if !ok { fail_msg("irpc client rpc verification failed"); }
+    ie::endpoint_close_conn(ep, cid, 0, "done");
+    flush_ep_ticks(ep, 6);
+    print("GOOSE_IRPC_CLIENT_OK\n");
+    flush_stdout();
+}
+
 fn main() {
     let argv = args();
     var parsed = PeerArgs { .. };
@@ -966,6 +1441,10 @@ fn main() {
         run_blobs_server_mode(parsed);
     } else if parsed.mode[..] == "blobs-client" {
         run_blobs_client_mode(parsed);
+    } else if parsed.mode[..] == "irpc-server" {
+        run_irpc_server_mode(parsed);
+    } else if parsed.mode[..] == "irpc-client" {
+        run_irpc_client_mode(parsed);
     } else if parsed.mode[..] == "quic-dial" {
         run_dial_mode(parsed, false);
     } else if parsed.mode[..] == "pkarr-dial" {

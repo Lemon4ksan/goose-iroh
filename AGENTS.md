@@ -38,6 +38,8 @@ form the two-part rulebook for `goose-iroh`.
     across direct UDP and relay locators plus RFC 9221 `AppDatagram` channels.
   - `protocol/` (`namespace iroh_protocol;`): ALPN `Router` and
     `/iroh-agent/1` RPC.
+    [`protocol/irpc.goose`](file:///protocol/irpc.goose) adds `irpc 1.0`
+    wire-compatible framing and streaming RPC (`IrpcPeer`).
     [`protocol/gossip.goose`](file:///protocol/gossip.goose) adds HyParView +
     Plumtree topic gossip (`GossipNode`, `/iroh-gossip/1`).
   - `blobs/` (`namespace iroh_blobs;`): `BlobTicket`, Bao streaming, and

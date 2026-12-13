@@ -31,6 +31,7 @@ import endpoint.peer_filter;
 import endpoint.quic_multipath;
 import protocol.router;
 import protocol.agent_rpc;
+import protocol.irpc;
 import protocol.gossip;
 import blobs.ticket;
 import blobs.bao_stream;

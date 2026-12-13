@@ -594,9 +594,44 @@ fn fuzz_target_http_pkarr_relay(data: const u8[:]) -> u64 {
     return sig;
 }
 
-const IROH_FUZZ_TARGET_COUNT: i32 = 15;
+fn fuzz_target_irpc_frames(data: const u8[:]) -> u64 {
+    var sig = 0x1001 as u64;
+    var idx:  i64 = 0;
+    var foff: i64 = 0;
+    var flen: i64 = 0;
+    let st_one = ip::decode_irpc_frame_cursor(data, idx, foff, flen);
+    if st_one == ip::IrpcFrameStatus.Complete {
+        sig = fuzz_mix_state(sig, (flen as u64) ^ (idx as u64));
+        var pidx: i64 = 0;
+        let tag, ok_tag = ip::decode_postcard_enum_tag_cursor(data[foff..foff + flen], pidx);
+        if ok_tag { sig = fuzz_mix_state(sig, tag); }
+        var boff: i64 = 0;
+        var blen: i64 = 0;
+        if ip::decode_postcard_bytes_cursor(data[foff..foff + flen], pidx, boff, blen) {
+            sig = fuzz_mix_state(sig, blen as u64);
+        }
+    }
+    var midx: i64 = 0;
+    let st_m = ip::decode_irpc_mpsc_frame_cursor(data, midx, foff, flen);
+    if st_m == ip::IrpcFrameStatus.Complete || st_m == ip::IrpcFrameStatus.Aborted {
+        sig = fuzz_mix_state(sig, (flen as u64) ^ (midx as u64) ^ 0xA5);
+    }
+    var peer = ip::IrpcPeer { .. };
+    var ep = ie::Endpoint { .. };
+    if ip::irpc_feed_rx_chunk(peer, 1, 0, data, true) {
+        var ev = ip::IrpcEvent { .. };
+        var pay: u8[>..] = [];
+        for _ in 8 {
+            if !ip::irpc_drain_event(peer, ep, ev, pay) { break; }
+            sig = fuzz_mix_state(sig, (pay.len as u64) ^ ev.stream_id);
+        }
+    }
+    return sig;
+}
 
-const IROH_FUZZ_TARGET_NAMES: const u8[:][15] = [
+const IROH_FUZZ_TARGET_COUNT: i32 = 16;
+
+const IROH_FUZZ_TARGET_NAMES: const u8[:][16] = [
     "relay_proto",
     "relay_handshake",
     "lookup_dns_pkarr",
@@ -612,6 +647,7 @@ const IROH_FUZZ_TARGET_NAMES: const u8[:][15] = [
     "blobs_disk_wire",
     "lookup_service_dir",
     "http_pkarr_relay",
+    "irpc_frames",
 ];
 
 // Resolves a fuzz target name into an index `0..14`, or `-1` for all targets.
@@ -645,10 +681,11 @@ fn iroh_fuzz_test_one_input(data: const u8[:]) -> u64 {
     sig = fuzz_mix_state(sig, fuzz_target_blobs_disk_wire(data));
     sig = fuzz_mix_state(sig, fuzz_target_lookup_service_dir(data));
     sig = fuzz_mix_state(sig, fuzz_target_http_pkarr_relay(data));
+    sig = fuzz_mix_state(sig, fuzz_target_irpc_frames(data));
     return sig;
 }
 
-// Dispatches `data` to target `0..14` or all targets when `target_id < 0`.
+// Dispatches `data` to target `0..15` or all targets when `target_id < 0`.
 fn iroh_fuzz_run_target_id(target_id: i32, data: const u8[:]) -> u64 {
     if target_id == 0 { return fuzz_target_relay_proto(data); }
     if target_id == 1 { return fuzz_target_relay_handshake(data); }
@@ -665,5 +702,6 @@ fn iroh_fuzz_run_target_id(target_id: i32, data: const u8[:]) -> u64 {
     if target_id == 12 { return fuzz_target_blobs_disk_wire(data); }
     if target_id == 13 { return fuzz_target_lookup_service_dir(data); }
     if target_id == 14 { return fuzz_target_http_pkarr_relay(data); }
+    if target_id == 15 { return fuzz_target_irpc_frames(data); }
     return iroh_fuzz_test_one_input(data);
 }
