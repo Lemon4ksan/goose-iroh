@@ -957,7 +957,12 @@ def run_dns_rust_server_goose_udp_doh_pkarr(rust_exe: Path, goose_id: str) -> No
         srv.close()
 
 
-def run_blobs_bao_goose_to_rust(rust_exe: Path) -> None:
+def run_blobs_bao_goose_to_rust(
+    rust_exe: Path,
+    *,
+    blob_mode: str = "single",
+    blob_len: int = 40960,
+) -> None:
     srv = ManagedProc(
         [
             str(GOOSE_PEER_EXE),
@@ -966,37 +971,44 @@ def run_blobs_bao_goose_to_rust(rust_exe: Path) -> None:
             "--seed-hex",
             SEED_GOOSE_HEX,
             "--blob-len",
-            "12345",
+            str(blob_len),
             "--blob-seed",
             "7",
+            "--blob-mode",
+            blob_mode,
             "--timeout-ms",
             "15000",
         ],
-        "goose_blobs_server",
+        f"goose_blobs_server_{blob_mode}",
     )
     try:
         ready = srv.wait_ready(timeout_s=15.0)
+        cli_cmd = [
+            str(rust_exe),
+            "--mode",
+            "blobs-client",
+            "--seed-hex",
+            SEED_RUST_HEX,
+            "--peer-id-hex",
+            ready["id"],
+            "--peer-port",
+            ready["udp_port"],
+            "--blob-hash-hex",
+            ready["hash"],
+            "--blob-len",
+            str(blob_len),
+            "--blob-seed",
+            "7",
+            "--blob-mode",
+            blob_mode,
+            "--timeout-ms",
+            "12000",
+        ]
+        if blob_mode == "get-many":
+            cli_cmd.extend(["--blob-hash2-hex", ready["hash2"]])
         run_oneshot(
-            [
-                str(rust_exe),
-                "--mode",
-                "blobs-client",
-                "--seed-hex",
-                SEED_RUST_HEX,
-                "--peer-id-hex",
-                ready["id"],
-                "--peer-port",
-                ready["udp_port"],
-                "--blob-hash-hex",
-                ready["hash"],
-                "--blob-len",
-                "12345",
-                "--blob-seed",
-                "7",
-                "--timeout-ms",
-                "12000",
-            ],
-            "rust_blobs_client",
+            cli_cmd,
+            f"rust_blobs_client_{blob_mode}",
             "RUST_BLOBS_CLIENT_OK",
             timeout_s=15.0,
         )
@@ -1005,8 +1017,15 @@ def run_blobs_bao_goose_to_rust(rust_exe: Path) -> None:
         srv.close()
 
 
-def run_blobs_bao_rust_to_goose(rust_exe: Path, goose_id: str, *, tamper: bool) -> None:
-    tag = "tamper" if tamper else "valid"
+def run_blobs_bao_rust_to_goose(
+    rust_exe: Path,
+    goose_id: str,
+    *,
+    tamper: bool = False,
+    blob_mode: str = "single",
+    blob_len: int = 40960,
+) -> None:
+    tag = "tamper" if tamper else blob_mode
     srv = ManagedProc(
         [
             str(rust_exe),
@@ -1017,9 +1036,11 @@ def run_blobs_bao_rust_to_goose(rust_exe: Path, goose_id: str, *, tamper: bool) 
             "--peer-id-hex",
             goose_id,
             "--blob-len",
-            "16385",
+            str(blob_len),
             "--blob-seed",
             "9",
+            "--blob-mode",
+            blob_mode,
             "--tamper-bao",
             "1" if tamper else "0",
             "--timeout-ms",
@@ -1030,30 +1051,35 @@ def run_blobs_bao_rust_to_goose(rust_exe: Path, goose_id: str, *, tamper: bool) 
     try:
         ready = srv.wait_ready(timeout_s=15.0)
         marker = "GOOSE_BLOBS_REJECT_OK" if tamper else "GOOSE_BLOBS_CLIENT_OK"
+        cli_cmd = [
+            str(GOOSE_PEER_EXE),
+            "--mode",
+            "blobs-client",
+            "--seed-hex",
+            SEED_GOOSE_HEX,
+            "--peer-id-hex",
+            ready["id"],
+            "--peer-ip",
+            "127.0.0.1",
+            "--peer-port",
+            ready["udp_port"],
+            "--blob-hash-hex",
+            ready["hash"],
+            "--blob-len",
+            str(blob_len),
+            "--blob-seed",
+            "9",
+            "--blob-mode",
+            blob_mode,
+            "--expect-reject",
+            "1" if tamper else "0",
+            "--timeout-ms",
+            "12000",
+        ]
+        if blob_mode == "get-many":
+            cli_cmd.extend(["--blob-hash2-hex", ready["hash2"]])
         run_oneshot(
-            [
-                str(GOOSE_PEER_EXE),
-                "--mode",
-                "blobs-client",
-                "--seed-hex",
-                SEED_GOOSE_HEX,
-                "--peer-id-hex",
-                ready["id"],
-                "--peer-ip",
-                "127.0.0.1",
-                "--peer-port",
-                ready["udp_port"],
-                "--blob-hash-hex",
-                ready["hash"],
-                "--blob-len",
-                "16385",
-                "--blob-seed",
-                "9",
-                "--expect-reject",
-                "1" if tamper else "0",
-                "--timeout-ms",
-                "12000",
-            ],
+            cli_cmd,
             f"goose_blobs_client_{tag}",
             marker,
             timeout_s=15.0,
@@ -1061,6 +1087,16 @@ def run_blobs_bao_rust_to_goose(rust_exe: Path, goose_id: str, *, tamper: bool) 
         srv.wait_ok("RUST_BLOBS_SERVER_OK", timeout_s=15.0)
     finally:
         srv.close()
+
+
+def run_blobs_range_both(rust_exe: Path, goose_id: str) -> None:
+    run_blobs_bao_goose_to_rust(rust_exe, blob_mode="range", blob_len=40960)
+    run_blobs_bao_rust_to_goose(rust_exe, goose_id, blob_mode="range", blob_len=40960)
+
+
+def run_blobs_get_many_both(rust_exe: Path, goose_id: str) -> None:
+    run_blobs_bao_goose_to_rust(rust_exe, blob_mode="get-many", blob_len=40960)
+    run_blobs_bao_rust_to_goose(rust_exe, goose_id, blob_mode="get-many", blob_len=40960)
 
 
 IRPC_INTEROP_ALPN = "iroh-irpc-interop/1"
@@ -1676,6 +1712,14 @@ def main() -> int:
         (
             "blobs_bao_tamper_reject",
             lambda: run_blobs_bao_rust_to_goose(rust_exe, goose_id, tamper=True),
+        ),
+        (
+            "blobs_range_proof_both",
+            lambda: run_blobs_range_both(rust_exe, goose_id),
+        ),
+        (
+            "blobs_get_many_both",
+            lambda: run_blobs_get_many_both(rust_exe, goose_id),
         ),
         (
             "irpc_goose_client_to_rust_server",

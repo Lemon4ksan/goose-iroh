@@ -486,7 +486,7 @@ fn step_recv_ep_events(
     var ev = ie::IrohEndpointEvent { .. };
     while ie::endpoint_poll_event(ep, ev) {
         if !started && ev.kind == ie::IrohEndpointEventKind.Connected && ev.conn_id == cid {
-            let req = iblob::BlobGetRequest { format: ticket.format, hash: ticket.hash };
+            let req = iblob::blob_get_request_blob(ticket.hash);
             guard iblob::blob_client_start(cli, ep, cid, req) else { return false; }
             started = true;
         } else if started {

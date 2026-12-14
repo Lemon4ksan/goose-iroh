@@ -34,6 +34,7 @@ import protocol.agent_rpc;
 import protocol.irpc;
 import protocol.gossip;
 import blobs.ticket;
+import blobs.blobs_wire;
 import blobs.bao_stream;
 import blobs.disk_store;
 import blobs.disk_transfer;

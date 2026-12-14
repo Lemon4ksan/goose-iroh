@@ -318,9 +318,14 @@ fn fuzz_target_blobs_ticket(data: const u8[:]) -> u64 {
 
 fn fuzz_target_blobs_bao(data: const u8[:]) -> u64 {
     var sig = 0x6001 as u64;
-    let req, ok_req = iblob::decode_blob_get_req(data);
+    let req, ok_req = iblob::decode_blob_request(data);
     if ok_req {
-        sig = fuzz_mix_state(sig, (req.hash.bytes[0] as u64) ^ 0x71);
+        sig = fuzz_mix_state(sig, (req.get.hash.bytes[0] as u64) ^ 0x71);
+        var rt: u8[..4096] = [];
+        if iblob::encode_blob_request(req, rt) {
+            let _, ok_rt = iblob::decode_blob_request(rt[..]);
+            assert(ok_rt);
+        }
     }
     var hash = iblob::BlobHash { .. };
     var bao_slice = data;

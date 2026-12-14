@@ -18,37 +18,39 @@ namespace ip = iroh_protocol;
 namespace ir = iroh_relay;
 
 struct PeerArgs {
-    mode:          u8[..32]  = [],
-    seed_hex:      u8[..64]  = [],
-    peer_id_hex:   u8[..64]  = [],
-    peer_ip:       u8[..64]  = [],
-    peer_port:     u16       = 0,
-    relay_url:     u8[..256] = [],
-    pkarr_url:     u8[..256] = [],
-    doh_url:       u8[..256] = [],
-    dns_port:      u16       = 0,
-    origin:        u8[..256] = "dns.iroh.local",
-    ca_der_path:   u8[..256] = [],
-    cert_out:      u8[..256] = [],
-    key_out:       u8[..256] = [],
-    blob_hash_hex: u8[..64]  = [],
-    blob_len:      i64       = 12345,
-    blob_seed:     u8        = 7,
-    topic_hex:     u8[..64]  = [],
-    alpn:          u8[..128] = "iroh-interop/1",
-    msg:           u8[..512] = "hello",
-    reply_msg:     u8[..512] = "pong",
-    reply_prefix:  u8[..128] = "echo:",
-    expect_reply:  u8[..512] = "echo:hello",
-    min_ver:       u8[..16]  = "v2",
-    expect_ver:    u8[..16]  = "",
-    expect_auth:   u8[..32]  = "",
-    irpc_mode:     u8[..16]  = "",
-    quic_port:     u16       = 0,
-    require_qad:   bool      = false,
-    expect_rej:    bool      = false,
-    skip_bad:      bool      = false,
-    timeout_ms:    i64       = 15000,
+    mode:           u8[..32]  = [],
+    seed_hex:       u8[..64]  = [],
+    peer_id_hex:    u8[..64]  = [],
+    peer_ip:        u8[..64]  = [],
+    peer_port:      u16       = 0,
+    relay_url:      u8[..256] = [],
+    pkarr_url:      u8[..256] = [],
+    doh_url:        u8[..256] = [],
+    dns_port:       u16       = 0,
+    origin:         u8[..256] = "dns.iroh.local",
+    ca_der_path:    u8[..256] = [],
+    cert_out:       u8[..256] = [],
+    key_out:        u8[..256] = [],
+    blob_hash_hex:  u8[..64]  = [],
+    blob_hash2_hex: u8[..64]  = [],
+    blob_mode:      u8[..16]  = "single",
+    blob_len:       i64       = 12345,
+    blob_seed:      u8        = 7,
+    topic_hex:      u8[..64]  = [],
+    alpn:           u8[..128] = "iroh-interop/1",
+    msg:            u8[..512] = "hello",
+    reply_msg:      u8[..512] = "pong",
+    reply_prefix:   u8[..128] = "echo:",
+    expect_reply:   u8[..512] = "echo:hello",
+    min_ver:        u8[..16]  = "v2",
+    expect_ver:     u8[..16]  = "",
+    expect_auth:    u8[..32]  = "",
+    irpc_mode:      u8[..16]  = "",
+    quic_port:      u16       = 0,
+    require_qad:    bool      = false,
+    expect_rej:     bool      = false,
+    skip_bad:       bool      = false,
+    timeout_ms:     i64       = 15000,
 }
 
 // Parses a 64-character lowercase/uppercase hex string into a 32-byte buffer.
@@ -115,6 +117,7 @@ fn apply_target_arg(flag: const u8[:], val: const u8[:], out: PeerArgs&) -> bool
     if flag == "--cert-out" { return true, out.cert_out.try_set(val); }
     if flag == "--key-out" { return true, out.key_out.try_set(val); }
     if flag == "--blob-hash-hex" { return true, out.blob_hash_hex.try_set(val); }
+    if flag == "--blob-hash2-hex" { return true, out.blob_hash2_hex.try_set(val); }
     if flag == "--topic-hex" { return true, out.topic_hex.try_set(val); }
     return false, true;
 }
@@ -129,6 +132,7 @@ fn apply_msg_arg(flag: const u8[:], val: const u8[:], out: PeerArgs&) -> bool, b
     if flag == "--expect-ver" { return true, out.expect_ver.try_set(val); }
     if flag == "--expect-auth" { return true, out.expect_auth.try_set(val); }
     if flag == "--irpc-mode" { return true, out.irpc_mode.try_set(val); }
+    if flag == "--blob-mode" { return true, out.blob_mode.try_set(val); }
     return false, true;
 }
 
@@ -887,7 +891,22 @@ fn run_blobs_server_mode(args: const PeerArgs&) {
     var hash_hex: u8[..64] = [];
     format_hex32(router.ep.local_id.bytes, id_hex);
     format_hex32(blob_hash.bytes, hash_hex);
-    print("READY id=", id_hex[..], " udp_port=", router.ep.local_port, " hash=", hash_hex[..], "\n");
+    if args.blob_mode[..] == "get-many" {
+        var blob2_data: u8[>..] = [];
+        make_det_blob(2500, args.blob_seed + 1, blob2_data);
+        var blob_hash2 = iblob::BlobHash { .. };
+        if !iblob::blob_store_add(store, blob2_data[..], iblob::BlobFormat.Raw, blob_hash2) {
+            fail_msg("blob_store_add 2 failed");
+        }
+        var hash2_hex: u8[..64] = [];
+        format_hex32(blob_hash2.bytes, hash2_hex);
+        print(
+            "READY id=", id_hex[..], " udp_port=", router.ep.local_port,
+            " hash=", hash_hex[..], " hash2=", hash2_hex[..], "\n",
+        );
+    } else {
+        print("READY id=", id_hex[..], " udp_port=", router.ep.local_port, " hash=", hash_hex[..], "\n");
+    }
     flush_stdout();
 
     var blob_srv = iblob::BlobServer { .. };
@@ -917,6 +936,55 @@ fn pump_blobs_client_transfer(
     return false;
 }
 
+fn start_blobs_client_req(
+    args:     const PeerArgs&,
+    exp_hash: const iblob::BlobHash&,
+    blob_cli: iblob::BlobClientTransfer&,
+    ep:       ie::Endpoint&,
+    cid:      u64,
+) -> bool {
+    if args.blob_mode[..] == "single" {
+        let req = iblob::blob_get_request_blob(exp_hash);
+        return iblob::blob_client_start(blob_cli, ep, cid, req);
+    }
+    if args.blob_mode[..] == "range" {
+        let req = iblob::blob_get_request_ranges(exp_hash, 16, 32);
+        return iblob::blob_client_start(blob_cli, ep, cid, req);
+    }
+    if args.blob_mode[..] == "get-many" {
+        let h2, ok_h2 = iblob::parse_blob_hash_hex(args.blob_hash2_hex[..]);
+        guard ok_h2 else { return false; }
+        let hs: iblob::BlobHash[2] = [exp_hash, h2];
+        let req = iblob::blob_get_many_request(hs[..]);
+        return iblob::blob_client_start_many(blob_cli, ep, cid, req);
+    }
+    return false;
+}
+
+fn verify_blobs_client_payload(
+    args:     const PeerArgs&,
+    blob_cli: const iblob::BlobClientTransfer&,
+    out_data: const u8[:],
+) -> bool {
+    guard blob_cli.done && !blob_cli.failed else { return false; }
+    var exp1: u8[>..] = [];
+    make_det_blob(args.blob_len, args.blob_seed, exp1);
+    if args.blob_mode[..] == "single" { return out_data == exp1[..]; }
+    if args.blob_mode[..] == "range" {
+        guard exp1.len >= 32768 else { return false; }
+        return out_data == exp1[16384..32768];
+    }
+    if args.blob_mode[..] == "get-many" {
+        var exp2: u8[>..] = [];
+        make_det_blob(2500, args.blob_seed + 1, exp2);
+        guard blob_cli.blob_lens.len == 2 else { return false; }
+        let n1 = blob_cli.blob_lens[0];
+        return n1 == exp1.len && out_data.len == exp1.len + exp2.len
+            && out_data[..n1] == exp1[..] && out_data[n1..] == exp2[..];
+    }
+    return false;
+}
+
 fn run_blobs_client_mode(args: const PeerArgs&) {
     var peer_id = ib::EndpointId { .. };
     if !parse_peer_id_hex(args.peer_id_hex[..], peer_id) { fail_msg("invalid --peer-id-hex"); }
@@ -939,8 +1007,9 @@ fn run_blobs_client_mode(args: const PeerArgs&) {
     }
     var blob_cli = iblob::BlobClientTransfer { .. };
     var out_data: u8[>..] = [];
-    let req = iblob::BlobGetRequest { format: iblob::BlobFormat.Raw, hash: exp_hash };
-    if !iblob::blob_client_start(blob_cli, ep, cid, req) { fail_msg("blob_client_start failed"); }
+    if !start_blobs_client_req(args, exp_hash, blob_cli, ep, cid) {
+        fail_msg("blob_client_start failed");
+    }
     if !pump_blobs_client_transfer(ep, blob_cli, out_data, args.timeout_ms) {
         fail_msg("blobs client transfer timed out");
     }
@@ -952,9 +1021,7 @@ fn run_blobs_client_mode(args: const PeerArgs&) {
         flush_stdout();
         return;
     }
-    var expected: u8[>..] = [];
-    make_det_blob(args.blob_len, args.blob_seed, expected);
-    if !blob_cli.done || blob_cli.failed || out_data[..] != expected[..] {
+    if !verify_blobs_client_payload(args, blob_cli, out_data[..]) {
         fail_msg("blobs verification or payload mismatch");
     }
     ie::endpoint_close_conn(ep, cid, 0, "done");

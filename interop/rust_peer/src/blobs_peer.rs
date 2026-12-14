@@ -6,25 +6,25 @@ use std::{
     time::Duration,
 };
 
-use blake3::{
-    CHUNK_LEN, Hasher,
-    hazmat::{HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root},
-};
+use bao_tree::{ChunkNum, ChunkRanges};
 use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};
 use iroh_base::{EndpointId, SecretKey};
+use iroh_blobs::{
+    ALPN as IROH_BLOBS_ALPN, Hash,
+    get::fsm::{self, ConnectedNext, EndBlobNext},
+    protocol::{ChunkRangesSeq, GetManyRequest, GetRequest},
+    provider::{events::EventSender, handle_connection},
+    store::mem::MemStore,
+};
 use n0_error::{Result, StdResultExt, anyerr};
-
-pub const IROH_BLOBS_ALPN: &[u8] = b"/iroh-bytes/4";
-const BLOB_REQ_TAG_GET: u8 = 0;
-const BLOB_FORMAT_RAW: u8 = 0;
-const BLOB_RESP_OK: u8 = 0;
-const BLOB_RESP_NOT_FOUND: u8 = 1;
+use n0_future::StreamExt;
 
 pub struct BlobsServerArgs {
     pub seed_bytes: [u8; 32],
     pub peer_id: Option<EndpointId>,
     pub blob_len: usize,
     pub blob_seed: u8,
+    pub blob_mode: String,
     pub tamper_bao: bool,
     pub timeout_ms: u64,
 }
@@ -34,8 +34,10 @@ pub struct BlobsClientArgs {
     pub peer_id: EndpointId,
     pub peer_port: u16,
     pub expected_hash: [u8; 32],
+    pub expected_hash2: Option<[u8; 32]>,
     pub expect_len: usize,
     pub expect_seed: u8,
+    pub blob_mode: String,
     pub timeout_ms: u64,
 }
 
@@ -43,156 +45,6 @@ pub fn make_deterministic_blob(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
         .map(|i| (((i * 131) + (seed as usize) * 17) & 0xFF) as u8)
         .collect()
-}
-
-fn bao_num_chunks(byte_len: u64) -> u64 {
-    if byte_len == 0 {
-        1
-    } else {
-        ((byte_len - 1) / (CHUNK_LEN as u64)) + 1
-    }
-}
-
-fn bao_largest_pow2_lt(n: u64) -> u64 {
-    1u64 << (63 - (n - 1).leading_zeros())
-}
-
-fn bao_encode_subtree(
-    data: &[u8],
-    start_chunk: u64,
-    num_chunks: u64,
-    is_root: bool,
-    out: &mut Vec<u8>,
-) -> [u8; 32] {
-    if num_chunks == 1 {
-        let s = (start_chunk as usize) * CHUNK_LEN;
-        let e = (s + CHUNK_LEN).min(data.len());
-        let chunk = &data[s..e];
-        out.extend_from_slice(chunk);
-        let mut h = Hasher::new();
-        if start_chunk > 0 {
-            h.set_input_offset(start_chunk * (CHUNK_LEN as u64));
-        }
-        h.update(chunk);
-        return if is_root {
-            *h.finalize().as_bytes()
-        } else {
-            h.finalize_non_root()
-        };
-    }
-    let left_n = bao_largest_pow2_lt(num_chunks);
-    let mut left_wire = Vec::new();
-    let mut right_wire = Vec::new();
-    let l_cv = bao_encode_subtree(data, start_chunk, left_n, false, &mut left_wire);
-    let r_cv = bao_encode_subtree(
-        data,
-        start_chunk + left_n,
-        num_chunks - left_n,
-        false,
-        &mut right_wire,
-    );
-    out.extend_from_slice(&l_cv);
-    out.extend_from_slice(&r_cv);
-    out.extend_from_slice(&left_wire);
-    out.extend_from_slice(&right_wire);
-    if is_root {
-        *merge_subtrees_root(&l_cv, &r_cv, Mode::Hash).as_bytes()
-    } else {
-        merge_subtrees_non_root(&l_cv, &r_cv, Mode::Hash)
-    }
-}
-
-fn bao_encode_preorder(data: &[u8]) -> (Vec<u8>, [u8; 32]) {
-    let mut out = Vec::new();
-    out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-    let root = bao_encode_subtree(data, 0, bao_num_chunks(data.len() as u64), true, &mut out);
-    (out, root)
-}
-
-fn bao_verify_subtree(
-    wire: &[u8],
-    off: &mut usize,
-    start_chunk: u64,
-    num_chunks: u64,
-    total_len: u64,
-    expected: &[u8; 32],
-    is_root: bool,
-    out: &mut Vec<u8>,
-) -> Result<()> {
-    if num_chunks == 1 {
-        let start_byte = start_chunk * (CHUNK_LEN as u64);
-        let chunk_len = (total_len - start_byte).min(CHUNK_LEN as u64) as usize;
-        let end = *off + chunk_len;
-        if end > wire.len() {
-            return Err(anyerr!("bao stream truncated in leaf chunk"));
-        }
-        let chunk = &wire[*off..end];
-        *off = end;
-        let mut h = Hasher::new();
-        if start_chunk > 0 {
-            h.set_input_offset(start_byte);
-        }
-        h.update(chunk);
-        let got = if is_root {
-            *h.finalize().as_bytes()
-        } else {
-            h.finalize_non_root()
-        };
-        if &got != expected {
-            return Err(anyerr!("bao leaf chunk hash mismatch at chunk {start_chunk}"));
-        }
-        out.extend_from_slice(chunk);
-        return Ok(());
-    }
-    if *off + 64 > wire.len() {
-        return Err(anyerr!("bao stream truncated in parent node"));
-    }
-    let l_cv: [u8; 32] = wire[*off..*off + 32].try_into().expect("32 bytes");
-    let r_cv: [u8; 32] = wire[*off + 32..*off + 64].try_into().expect("32 bytes");
-    *off += 64;
-    let got = if is_root {
-        *merge_subtrees_root(&l_cv, &r_cv, Mode::Hash).as_bytes()
-    } else {
-        merge_subtrees_non_root(&l_cv, &r_cv, Mode::Hash)
-    };
-    if &got != expected {
-        return Err(anyerr!("bao parent CV mismatch at chunk {start_chunk}"));
-    }
-    let left_n = bao_largest_pow2_lt(num_chunks);
-    bao_verify_subtree(wire, off, start_chunk, left_n, total_len, &l_cv, false, out)?;
-    bao_verify_subtree(
-        wire,
-        off,
-        start_chunk + left_n,
-        num_chunks - left_n,
-        total_len,
-        &r_cv,
-        false,
-        out,
-    )
-}
-
-fn bao_decode_verified(wire: &[u8], expected_root: &[u8; 32]) -> Result<Vec<u8>> {
-    if wire.len() < 8 {
-        return Err(anyerr!("bao header missing"));
-    }
-    let total_len = u64::from_le_bytes(wire[..8].try_into().expect("8 bytes"));
-    let mut off = 8usize;
-    let mut out = Vec::with_capacity(total_len as usize);
-    bao_verify_subtree(
-        wire,
-        &mut off,
-        0,
-        bao_num_chunks(total_len),
-        total_len,
-        expected_root,
-        true,
-        &mut out,
-    )?;
-    if off != wire.len() {
-        return Err(anyerr!("unexpected trailing bao bytes"));
-    }
-    Ok(out)
 }
 
 fn local_udp_port(ep: &Endpoint) -> u16 {
@@ -205,16 +57,108 @@ fn local_udp_port(ep: &Endpoint) -> u16 {
         .unwrap_or(0)
 }
 
+async fn read_full_bao_wire(store: &MemStore, hash: Hash) -> Result<Vec<u8>> {
+    let mut stream = store.blobs().export_bao(hash, ChunkRanges::all()).into_byte_stream();
+    let mut wire = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.anyerr()?;
+        wire.extend_from_slice(&bytes);
+    }
+    Ok(wire)
+}
+
+async fn drain_single_blob_fsm(
+    conn: iroh::endpoint::Connection,
+    req: GetRequest,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
+    let initial = fsm::start(conn, req, Default::default());
+    let connected = tokio::time::timeout(timeout, initial.next())
+        .await
+        .map_err(|_| anyerr!("blobs fsm open timeout"))?
+        .anyerr()?;
+    let next = tokio::time::timeout(timeout, connected.next())
+        .await
+        .map_err(|_| anyerr!("blobs fsm write timeout"))?
+        .anyerr()?;
+    let ConnectedNext::StartRoot(start) = next else {
+        return Err(anyerr!("unexpected blobs fsm state: expected StartRoot"));
+    };
+    let (content, _size) = tokio::time::timeout(timeout, start.next().next())
+        .await
+        .map_err(|_| anyerr!("blobs header read timeout"))?
+        .anyerr()?;
+    let (end, data) = tokio::time::timeout(timeout, content.concatenate_into_vec())
+        .await
+        .map_err(|_| anyerr!("blobs content read timeout"))?
+        .anyerr()?;
+    let EndBlobNext::Closing(closing) = end.next() else {
+        return Err(anyerr!("unexpected trailing child blobs"));
+    };
+    let _stats = tokio::time::timeout(timeout, closing.next())
+        .await
+        .map_err(|_| anyerr!("blobs closing timeout"))?
+        .anyerr()?;
+    Ok(data)
+}
+
+async fn drain_get_many_fsm(
+    conn: iroh::endpoint::Connection,
+    hashes: [Hash; 2],
+    timeout: Duration,
+) -> Result<Vec<Vec<u8>>> {
+    let ranges = ChunkRangesSeq::from_ranges([ChunkRanges::all(), ChunkRanges::all()]);
+    let req = GetManyRequest::new(hashes.to_vec(), ranges);
+    let first = tokio::time::timeout(timeout, fsm::start_get_many(conn, req, Default::default()))
+        .await
+        .map_err(|_| anyerr!("blobs get-many open timeout"))?
+        .anyerr()?;
+    let mut cur = match first {
+        Ok(child) => child,
+        Err(_) => return Err(anyerr!("blobs get-many returned immediate closing")),
+    };
+    let mut blobs = Vec::with_capacity(2);
+    loop {
+        let idx = cur.offset() as usize;
+        let hash = *hashes
+            .get(idx)
+            .ok_or_else(|| anyerr!("unexpected child offset {idx} in get-many"))?;
+        let (content, _size) = tokio::time::timeout(timeout, cur.next(hash).next())
+            .await
+            .map_err(|_| anyerr!("blobs child header timeout"))?
+            .anyerr()?;
+        let (end, data) = tokio::time::timeout(timeout, content.concatenate_into_vec())
+            .await
+            .map_err(|_| anyerr!("blobs child content timeout"))?
+            .anyerr()?;
+        blobs.push(data);
+        match end.next() {
+            EndBlobNext::MoreChildren(next_child) => cur = next_child,
+            EndBlobNext::Closing(closing) => {
+                let _stats = tokio::time::timeout(timeout, closing.next())
+                    .await
+                    .map_err(|_| anyerr!("blobs get-many closing timeout"))?
+                    .anyerr()?;
+                break;
+            }
+        }
+    }
+    Ok(blobs)
+}
+
 pub async fn run_blobs_server_mode(args: BlobsServerArgs) -> Result<()> {
     let timeout = Duration::from_millis(args.timeout_ms);
-    let data = make_deterministic_blob(args.blob_len, args.blob_seed);
-    let (mut bao_wire, root_hash) = bao_encode_preorder(&data);
-    if root_hash != *blake3::hash(&data).as_bytes() {
-        return Err(anyerr!("internal bao root hash mismatch"));
-    }
-    if args.tamper_bao && bao_wire.len() > 16 {
-        bao_wire[12] ^= 0x80;
-    }
+    let store = MemStore::new();
+    let data1 = make_deterministic_blob(args.blob_len, args.blob_seed);
+    let tag1 = store.blobs().add_slice(&data1).temp_tag().await.anyerr()?;
+    let hash1 = tag1.hash();
+
+    let tag2 = if args.blob_mode == "get-many" {
+        let data2 = make_deterministic_blob(2500, args.blob_seed.wrapping_add(1));
+        Some(store.blobs().add_slice(&data2).temp_tag().await.anyerr()?)
+    } else {
+        None
+    };
 
     let sk = SecretKey::from_bytes(&args.seed_bytes);
     let my_id = sk.public();
@@ -232,12 +176,22 @@ pub async fn run_blobs_server_mode(args: BlobsServerArgs) -> Result<()> {
     .map_err(|_| anyerr!("blobs server bind timeout"))??;
 
     let udp_port = local_udp_port(&ep);
-    println!(
-        "READY id={} udp_port={} hash={}",
-        data_encoding::HEXLOWER.encode(my_id.as_bytes()),
-        udp_port,
-        data_encoding::HEXLOWER.encode(&root_hash),
-    );
+    if let Some(t2) = &tag2 {
+        println!(
+            "READY id={} udp_port={} hash={} hash2={}",
+            data_encoding::HEXLOWER.encode(my_id.as_bytes()),
+            udp_port,
+            data_encoding::HEXLOWER.encode(hash1.as_bytes()),
+            data_encoding::HEXLOWER.encode(t2.hash().as_bytes()),
+        );
+    } else {
+        println!(
+            "READY id={} udp_port={} hash={}",
+            data_encoding::HEXLOWER.encode(my_id.as_bytes()),
+            udp_port,
+            data_encoding::HEXLOWER.encode(hash1.as_bytes()),
+        );
+    }
 
     let incoming = tokio::time::timeout(timeout, ep.accept())
         .await
@@ -252,27 +206,38 @@ pub async fn run_blobs_server_mode(args: BlobsServerArgs) -> Result<()> {
             return Err(anyerr!("unexpected blobs peer id"));
         }
     }
-    let (mut send, mut recv) = tokio::time::timeout(timeout, conn.accept_bi())
-        .await
-        .map_err(|_| anyerr!("blobs accept_bi timeout"))?
-        .anyerr()?;
-    let req = tokio::time::timeout(timeout, recv.read_to_end(128))
-        .await
-        .map_err(|_| anyerr!("blobs req read timeout"))?
-        .anyerr()?;
-    if req.len() == 34 && req[0] == BLOB_REQ_TAG_GET && req[1] == BLOB_FORMAT_RAW && req[2..34] == root_hash {
-        let mut resp = Vec::with_capacity(1 + bao_wire.len());
-        resp.push(BLOB_RESP_OK);
-        resp.extend_from_slice(&bao_wire);
-        tokio::time::timeout(timeout, send.write_all(&resp))
+
+    if args.tamper_bao {
+        let (mut send, mut recv) = tokio::time::timeout(timeout, conn.accept_bi())
+            .await
+            .map_err(|_| anyerr!("blobs accept_bi timeout"))?
+            .anyerr()?;
+        let _req = tokio::time::timeout(timeout, recv.read_to_end(1024))
+            .await
+            .map_err(|_| anyerr!("blobs req read timeout"))?
+            .anyerr()?;
+        let mut wire = read_full_bao_wire(&store, hash1).await?;
+        if wire.len() > 16 {
+            let idx = wire.len() - 1;
+            wire[idx] ^= 0x80;
+        }
+        tokio::time::timeout(timeout, send.write_all(&wire))
             .await
             .map_err(|_| anyerr!("blobs write timeout"))?
             .anyerr()?;
+        send.finish().anyerr()?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     } else {
-        let _ = send.write_all(&[BLOB_RESP_NOT_FOUND]).await;
+        let _ = tokio::time::timeout(
+            timeout,
+            handle_connection(conn, store.clone().into(), EventSender::DEFAULT),
+        )
+        .await
+        .map_err(|_| anyerr!("blobs handle_connection timeout"))?;
     }
-    send.finish().anyerr()?;
-    let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+
+    drop(tag2);
+    drop(tag1);
     let _ = tokio::time::timeout(Duration::from_secs(2), ep.close()).await;
     println!("RUST_BLOBS_SERVER_OK");
     Ok(())
@@ -298,36 +263,53 @@ pub async fn run_blobs_client_mode(args: BlobsClientArgs) -> Result<()> {
     let conn = tokio::time::timeout(timeout, ep.connect(addr, IROH_BLOBS_ALPN))
         .await
         .map_err(|_| anyerr!("blobs client connect timeout"))??;
-    let (mut send, mut recv) = tokio::time::timeout(timeout, conn.open_bi())
-        .await
-        .map_err(|_| anyerr!("blobs open_bi timeout"))?
-        .anyerr()?;
-    let mut req = Vec::with_capacity(34);
-    req.push(BLOB_REQ_TAG_GET);
-    req.push(BLOB_FORMAT_RAW);
-    req.extend_from_slice(&args.expected_hash);
-    tokio::time::timeout(timeout, send.write_all(&req))
-        .await
-        .map_err(|_| anyerr!("blobs req write timeout"))?
-        .anyerr()?;
-    send.finish().anyerr()?;
 
-    let resp = tokio::time::timeout(timeout, recv.read_to_end(16 * 1024 * 1024))
-        .await
-        .map_err(|_| anyerr!("blobs resp read timeout"))?
-        .anyerr()?;
-    if resp.is_empty() || resp[0] != BLOB_RESP_OK {
-        return Err(anyerr!("blobs server returned error status"));
+    let hash1 = Hash::from_bytes(args.expected_hash);
+    match args.blob_mode.as_str() {
+        "single" => {
+            let verified = drain_single_blob_fsm(conn.clone(), GetRequest::blob(hash1), timeout).await?;
+            let expected = make_deterministic_blob(args.expect_len, args.expect_seed);
+            if verified != expected {
+                return Err(anyerr!(
+                    "blobs payload mismatch: got {} bytes, expected {}",
+                    verified.len(),
+                    expected.len(),
+                ));
+            }
+        }
+        "range" => {
+            let ranges = ChunkRanges::from(ChunkNum(16)..ChunkNum(32));
+            let verified = drain_single_blob_fsm(
+                conn.clone(),
+                GetRequest::blob_ranges(hash1, ranges),
+                timeout,
+            )
+            .await?;
+            let expected_full = make_deterministic_blob(args.expect_len, args.expect_seed);
+            let expected = &expected_full[16384..32768];
+            if verified != expected {
+                return Err(anyerr!(
+                    "blobs range payload mismatch: got {} bytes, expected {}",
+                    verified.len(),
+                    expected.len(),
+                ));
+            }
+        }
+        "get-many" => {
+            let hash2 = Hash::from_bytes(
+                args.expected_hash2
+                    .ok_or_else(|| anyerr!("--blob-hash2-hex required for get-many"))?,
+            );
+            let blobs = drain_get_many_fsm(conn.clone(), [hash1, hash2], timeout).await?;
+            let exp1 = make_deterministic_blob(args.expect_len, args.expect_seed);
+            let exp2 = make_deterministic_blob(2500, args.expect_seed.wrapping_add(1));
+            if blobs.len() != 2 || blobs[0] != exp1 || blobs[1] != exp2 {
+                return Err(anyerr!("blobs get-many payload mismatch"));
+            }
+        }
+        other => return Err(anyerr!("unsupported --blob-mode: {other}")),
     }
-    let verified = bao_decode_verified(&resp[1..], &args.expected_hash)?;
-    let expected = make_deterministic_blob(args.expect_len, args.expect_seed);
-    if verified != expected {
-        return Err(anyerr!(
-            "blobs payload mismatch: got {} bytes, expected {}",
-            verified.len(),
-            expected.len(),
-        ));
-    }
+
     conn.close(0u32.into(), b"done");
     let _ = tokio::time::timeout(Duration::from_secs(2), ep.close()).await;
     println!("RUST_BLOBS_CLIENT_OK");

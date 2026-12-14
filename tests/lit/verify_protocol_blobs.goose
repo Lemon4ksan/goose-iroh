@@ -15,6 +15,7 @@ import iroh from "../..";
 import iroh.lookup.memory;
 import iroh.protocol.router;
 import iroh.blobs.ticket;
+import iroh.blobs.blobs_wire;
 import iroh.blobs.bao_stream;
 
 namespace core = wing_core;
@@ -272,14 +273,35 @@ fn test_bao_streaming_and_tamper() {
     let p1024 = make_deterministic_pattern(1024, 2);
     let p1025 = make_deterministic_pattern(1025, 3);
     let p5000 = make_deterministic_pattern(5000, 4);
-    let p40000 = make_deterministic_pattern(40000, 5);
+    let p16384 = make_deterministic_pattern(16384, 6);
+    let p16385 = make_deterministic_pattern(16385, 7);
+    let p40960 = make_deterministic_pattern(40960, 5);
 
     verify_bao_roundtrip_and_tamper("");
     verify_bao_roundtrip_and_tamper(p13[..]);
     verify_bao_roundtrip_and_tamper(p1024[..]);
     verify_bao_roundtrip_and_tamper(p1025[..]);
     verify_bao_roundtrip_and_tamper(p5000[..]);
-    verify_bao_roundtrip_and_tamper(p40000[..]);
+    verify_bao_roundtrip_and_tamper(p16384[..]);
+    verify_bao_roundtrip_and_tamper(p16385[..]);
+    verify_bao_roundtrip_and_tamper(p40960[..]);
+
+    // 16 KiB Bao-tree partial range proof (chunks 16..32 = group 1) and verified_size proof.
+    let spec_mid = iblob::blob_range_spec_single(16, 32);
+    var range_bao: u8[>..] = [];
+    var h40 = iblob::BlobHash { .. };
+    assert(iblob::bao_encode_spec_append(p40960[..], spec_mid, range_bao, h40));
+    assert(range_bao.len == 8 + 64 + 64 + 16384);
+    var mid_out: u8[>..] = [];
+    assert(iblob::bao_decode_spec_verified(range_bao[..], h40, spec_mid, 1048576, mid_out));
+    assert(mid_out.len == 16384 && mid_out[..] == p40960[16384..32768]);
+
+    let spec_vs = iblob::blob_range_spec_verified_size();
+    var vs_bao: u8[>..] = [];
+    assert(iblob::bao_encode_spec_append(p40960[..], spec_vs, vs_bao, h40));
+    var vs_out: u8[>..] = [];
+    assert(iblob::bao_decode_spec_verified(vs_bao[..], h40, spec_vs, 1048576, vs_out));
+    assert(vs_out.len == 8192 && vs_out[..] == p40960[32768..40960]);
 
     // Header claiming oversized blob must fail closed immediately.
     var bogus_hdr: u8[8] = [0; 8];
@@ -288,7 +310,7 @@ fn test_bao_streaming_and_tamper() {
     let dummy_h = iblob::BlobHash { .. };
     assert(!iblob::bao_decode_verified(bogus_hdr[..], dummy_h, 1024, out));
 
-    // Direct BaoVerifier & BlobGetRequest / BlobStore edge checks.
+    // Direct BaoVerifier & postcard Request / RangeSpecSeq codec edge checks.
     var bad_v = iblob::BaoVerifier { .. };
     assert(!iblob::bao_verifier_init(bad_v, dummy_h, -1));
     assert(!iblob::bao_verifier_init(bad_v, dummy_h, iblob::IROH_BLOBS_MAX_BLOB_BYTES + 1));
@@ -312,18 +334,63 @@ fn test_bao_streaming_and_tamper() {
     for _ in lim + 2 { huge_chunk.push(0x41); }
     assert(!iblob::bao_verifier_feed(over_v, huge_chunk[..], edge_out));
 
-    let req_hs = iblob::BlobGetRequest { format: iblob::BlobFormat.HashSeq, hash: tiny_h };
+    // Upstream postcard wire checks: GetRequest::blob, GetRequest::all, GetMany, Observe, Push.
+    let req_blob = iblob::blob_get_request_blob(tiny_h);
     var req_wire: u8[>..] = [];
-    assert(iblob::encode_blob_get_req(req_hs, req_wire));
+    assert(iblob::encode_blob_get_req(req_blob, req_wire));
+    assert(req_wire.len == 39);
+    assert(req_wire[33] == 0x02 && req_wire[34] == 0x00 && req_wire[35] == 0x01);
     let dec_req, ok_dr = iblob::decode_blob_get_req(req_wire[..]);
-    assert(ok_dr && dec_req.format == iblob::BlobFormat.HashSeq);
-    req_wire[0] = 0x09;
-    let _, bad_rtag = iblob::decode_blob_get_req(req_wire[..]);
+    assert(ok_dr && core::ct_eq_bytes(dec_req.hash.bytes[..], tiny_h.bytes[..]));
+
+    let req_all = iblob::blob_get_request_all(tiny_h);
+    var all_wire: u8[>..] = [];
+    assert(iblob::encode_blob_get_req(req_all, all_wire));
+    assert(all_wire.len == 37 && all_wire[33] == 0x01 && all_wire[36] == 0x00);
+
+    let gm_hashes: iblob::BlobHash[2] = [tiny_h, h40];
+    let gm_req = iblob::BlobWireRequest {
+        kind:     iblob::BlobRequestKind.GetMany,
+        get_many: iblob::blob_get_many_request(gm_hashes[..]),
+        ..
+    };
+    var gm_wire: u8[>..] = [];
+    assert(iblob::encode_blob_request(gm_req, gm_wire));
+    let dec_gm, ok_dgm = iblob::decode_blob_request(gm_wire[..]);
+    assert(ok_dgm && dec_gm.kind == iblob::BlobRequestKind.GetMany && dec_gm.get_many.hashes.len == 2);
+
+    let obs_req = iblob::BlobWireRequest {
+        kind:    iblob::BlobRequestKind.Observe,
+        observe: iblob::BlobObserveRequest { hash: tiny_h, ranges: iblob::blob_range_spec_all() },
+        ..
+    };
+    var obs_wire: u8[>..] = [];
+    assert(iblob::encode_blob_request(obs_req, obs_wire));
+    let dec_obs, ok_obs = iblob::decode_blob_request(obs_wire[..]);
+    assert(ok_obs && dec_obs.kind == iblob::BlobRequestKind.Observe);
+
+    let push_req = iblob::BlobWireRequest { kind: iblob::BlobRequestKind.Push, get: req_blob, .. };
+    var push_wire: u8[>..] = [];
+    assert(iblob::encode_blob_request(push_req, push_wire));
+    let dec_push, ok_push = iblob::decode_blob_request(push_wire[..]);
+    assert(ok_push && dec_push.kind == iblob::BlobRequestKind.Push);
+
+    let vs_req = iblob::blob_get_request_verified_size(h40);
+    var vs_wire: u8[>..] = [];
+    assert(iblob::encode_blob_get_req(vs_req, vs_wire));
+    let dec_vs, ok_dvs = iblob::decode_blob_get_req(vs_wire[..]);
+    assert(ok_dvs && core::ct_eq_bytes(dec_vs.hash.bytes[..], h40.bytes[..]));
+
+    // Reject unknown request tag, repeated spec in seq, zero width after first, and truncated body.
+    req_wire[0] = 0x03;
+    let _, bad_rtag = iblob::decode_blob_request(req_wire[..]);
     assert(!bad_rtag);
-    req_wire[0] = iblob::BLOB_REQ_TAG_GET;
-    req_wire[1] = 0x05;
-    let _, bad_rfmt = iblob::decode_blob_get_req(req_wire[..]);
-    assert(!bad_rfmt);
+    req_wire[0] = iblob::BLOBS_REQ_TAG_GET as u8;
+    req_wire[33] = 0x01;
+    req_wire[34] = 0x00;
+    req_wire[35] = 0x00; // Empty spec repeats initial Prev::EMPTY
+    let _, bad_rseq = iblob::decode_blob_get_req(req_wire[..36]);
+    assert(!bad_rseq);
     let _, bad_rlen = iblob::decode_blob_get_req(req_wire[..10]);
     assert(!bad_rlen);
 }
@@ -384,9 +451,12 @@ fn step_router_and_client(
 
 fn test_router_and_blobs_quic_e2e() {
     var store = iblob::BlobStore { .. };
-    let blob_data = make_deterministic_pattern(20000, 9);
+    let blob_data = make_deterministic_pattern(40960, 9);
     var hash_raw = iblob::BlobHash { .. };
     assert(iblob::blob_store_add(store, blob_data[..], iblob::BlobFormat.Raw, hash_raw));
+    let blob_two = make_deterministic_pattern(2500, 11);
+    var hash_two = iblob::BlobHash { .. };
+    assert(iblob::blob_store_add(store, blob_two[..], iblob::BlobFormat.Raw, hash_two));
 
     var seq_hashes: iblob::BlobHash[..2] = [];
     assert(seq_hashes.try_push(hash_raw));
@@ -446,7 +516,7 @@ fn test_router_and_blobs_quic_e2e() {
     );
     assert(echo_fin && echo_rx[..] == "router-echo-ok");
 
-    // 2. Test IROH_BLOBS_ALPN route + 20 KB multi-chunk Bao verified QUIC stream transfer.
+    // 2. Test IROH_BLOBS_ALPN route + 40 KiB multi-group Bao verified QUIC stream transfer.
     var blob_cid, err_d2 = ie::endpoint_dial(cli_ep, dial_addr, iblob::IROH_BLOBS_ALPN, now_ns);
     assert(err_d2 == ie::IrohEndpointError.None);
     step_router_and_client(
@@ -454,7 +524,7 @@ fn test_router_and_blobs_quic_e2e() {
     );
     var blob_cli = iblob::BlobClientTransfer { .. };
     var blob_out: u8[>..] = [];
-    let req = iblob::BlobGetRequest { format: parsed_t.format, hash: parsed_t.hash };
+    let req = iblob::blob_get_request_blob(parsed_t.hash);
     assert(iblob::blob_client_start(blob_cli, cli_ep, blob_cid, req));
     for _ in 120 {
         step_router_and_client(
@@ -465,10 +535,10 @@ fn test_router_and_blobs_quic_e2e() {
     assert(blob_cli.done && !blob_cli.failed);
     assert(blob_out[..] == blob_data[..]);
 
-    // 3. Fetch HashSeq blob on second stream of same connection.
+    // 3. Fetch HashSeq root + partial range + GetMany multi-blob stream on same connection.
     var seq_cli = iblob::BlobClientTransfer { .. };
     var seq_out: u8[>..] = [];
-    let seq_req = iblob::BlobGetRequest { format: iblob::BlobFormat.HashSeq, hash: hash_seq };
+    let seq_req = iblob::blob_get_request_blob(hash_seq);
     assert(iblob::blob_client_start(seq_cli, cli_ep, blob_cid, seq_req));
     for _ in 80 {
         step_router_and_client(
@@ -479,32 +549,46 @@ fn test_router_and_blobs_quic_e2e() {
     assert(seq_cli.done && !seq_cli.failed && seq_out.len == 32);
     assert(core::ct_eq_bytes(seq_out[..], hash_raw.bytes[..]));
 
-    // 3b. Duplicate blob_store_add returns existing, wrong format & malformed request reject cleanly.
+    var range_cli = iblob::BlobClientTransfer { .. };
+    var range_out: u8[>..] = [];
+    let range_req = iblob::blob_get_request_ranges(hash_raw, 16, 32);
+    assert(iblob::blob_client_start(range_cli, cli_ep, blob_cid, range_req));
+    for _ in 80 {
+        step_router_and_client(
+            router, store, blob_srv, cli_ep, blob_cid, echo_rx, echo_fin, range_cli, range_out, true, now_ns, 1,
+        );
+        if range_cli.done { break; }
+    }
+    assert(range_cli.done && !range_cli.failed && range_out[..] == blob_data[16384..32768]);
+
+    var gm_cli = iblob::BlobClientTransfer { .. };
+    var gm_out: u8[>..] = [];
+    let gm_hs: iblob::BlobHash[2] = [hash_two, hash_raw];
+    let gm_req = iblob::blob_get_many_request(gm_hs[..]);
+    assert(iblob::blob_client_start_many(gm_cli, cli_ep, blob_cid, gm_req));
+    for _ in 120 {
+        step_router_and_client(
+            router, store, blob_srv, cli_ep, blob_cid, echo_rx, echo_fin, gm_cli, gm_out, true, now_ns, 1,
+        );
+        if gm_cli.done { break; }
+    }
+    assert(gm_cli.done && !gm_cli.failed && gm_cli.blob_lens.len == 2);
+    assert(gm_cli.blob_lens[0] == blob_two.len && gm_cli.blob_lens[1] == blob_data.len);
+    assert(gm_out[..blob_two.len] == blob_two[..]);
+    assert(gm_out[blob_two.len..] == blob_data[..]);
+
+    // 3b. Duplicate blob_store_add merges format_mask and malformed request resets QUIC stream.
     var dup_h = iblob::BlobHash { .. };
     assert(iblob::blob_store_add(store, blob_data[..], iblob::BlobFormat.Raw, dup_h));
-    assert(store.entries.len == 2);
+    assert(store.entries.len == 3);
     let miss_find = iblob::BlobHash { bytes: [0x99; 32] };
     assert(iblob::blob_store_find(store, miss_find) == -1);
-
-    var fmt_cli = iblob::BlobClientTransfer { .. };
-    var fmt_out: u8[>..] = [];
-    let fmt_req = iblob::BlobGetRequest { format: iblob::BlobFormat.HashSeq, hash: hash_raw };
-    assert(iblob::blob_client_start(fmt_cli, cli_ep, blob_cid, fmt_req));
-    for _ in 60 {
-        step_router_and_client(
-            router, store, blob_srv, cli_ep, blob_cid, echo_rx, echo_fin, fmt_cli, fmt_out, true, now_ns, 1,
-        );
-        if fmt_cli.failed { break; }
-    }
-    assert(fmt_cli.failed && fmt_cli.resp_status == iblob::BLOB_RESP_NOT_FOUND);
 
     let bad_s, ok_bs = ie::endpoint_open_bidi_stream(cli_ep, blob_cid);
     assert(ok_bs);
     let _, ok_bw = ie::endpoint_stream_write(cli_ep, blob_cid, bad_s, "badreq", true);
     assert(ok_bw);
-    var bad_resp_buf: u8[>..] = [];
-    var bad_resp_fin = false;
-    var tmp_b: u8[>..] = [];
+    var bad_saw_reset = false;
     var ev = ie::IrohEndpointEvent { .. };
     for _ in 60 {
         let _ = ip::router_step(router, now_ns) { hid, ep, rev =>
@@ -515,23 +599,21 @@ fn test_router_and_blobs_quic_e2e() {
         iblob::blob_server_step(blob_srv, store, router.ep);
         ie::endpoint_step(cli_ep, now_ns);
         while ie::endpoint_poll_event(cli_ep, ev) {
-            if ev.kind == ie::IrohEndpointEventKind.StreamReadable &&
+            if ev.kind == ie::IrohEndpointEventKind.StreamReset &&
                 ev.conn_id == blob_cid && ev.stream_id == bad_s {
-                tmp_b.clear();
-                let nr = ie::endpoint_stream_read(cli_ep, blob_cid, bad_s, tmp_b, bad_resp_fin);
-                if nr > 0 { bad_resp_buf.append(tmp_b[..nr]); }
+                bad_saw_reset = true;
             }
         }
-        if bad_resp_fin && bad_resp_buf.len > 0 { break; }
+        if bad_saw_reset { break; }
         now_ns += 5000000;
         sleep_ms(1);
     }
-    assert(bad_resp_buf.len >= 1 && bad_resp_buf[0] == iblob::BLOB_RESP_BAD_REQUEST);
+    assert(bad_saw_reset);
 
     var empty_cli = iblob::BlobClientTransfer { conn_id: 99, stream_id: 1, .. };
     var empty_out: u8[>..] = [];
     assert(!iblob::handle_client_blob_bytes(empty_cli, "", true, empty_out));
-    assert(empty_cli.failed);
+    assert(empty_cli.failed && empty_cli.not_found);
     let rst_ev = ie::IrohEndpointEvent {
         kind:      ie::IrohEndpointEventKind.StreamReset,
         conn_id:   99,
@@ -548,13 +630,11 @@ fn test_router_and_blobs_quic_e2e() {
     };
     iblob::blob_server_on_event(blob_srv, store, router.ep, cls_ev);
 
-    // 4. Test NotFound hash rejection without hanging.
+    // 4. Test NotFound hash rejection (0-byte clean FIN -> cli.not_found).
     var miss_cli = iblob::BlobClientTransfer { .. };
     var miss_out: u8[>..] = [];
-    let miss_req = iblob::BlobGetRequest {
-        format: iblob::BlobFormat.Raw,
-        hash:   iblob::BlobHash { bytes: [0x5A; 32] },
-    };
+    let miss_hash = iblob::BlobHash { bytes: [0x5A; 32] };
+    let miss_req = iblob::blob_get_request_blob(miss_hash);
     assert(iblob::blob_client_start(miss_cli, cli_ep, blob_cid, miss_req));
     var saw_not_found = false;
     for _ in 60 {
@@ -563,6 +643,7 @@ fn test_router_and_blobs_quic_e2e() {
                 iblob::blob_server_on_event(blob_srv, store, ep, rev);
             }
         };
+        iblob::blob_server_step(blob_srv, store, router.ep);
         ie::endpoint_step(cli_ep, now_ns);
         while ie::endpoint_poll_event(cli_ep, ev) {
             let ok_m = iblob::blob_client_on_event(miss_cli, cli_ep, ev, miss_out);
@@ -572,7 +653,7 @@ fn test_router_and_blobs_quic_e2e() {
         now_ns += 5000000;
         sleep_ms(1);
     }
-    assert(saw_not_found && miss_cli.failed && miss_cli.resp_status == iblob::BLOB_RESP_NOT_FOUND);
+    assert(saw_not_found && miss_cli.failed && miss_cli.not_found);
 
     ip::router_shutdown(router, now_ns);
     assert(router.is_shutdown);
@@ -608,7 +689,7 @@ fn test_blob_audit_regressions() {
 
     var ep = ie::Endpoint { .. };
     var cli = iblob::BlobClientTransfer { .. };
-    let bad_req = iblob::BlobGetRequest { format: iblob::BlobFormat.Raw, hash: h_raw };
+    let bad_req = iblob::blob_get_request_blob(h_raw);
     assert(!iblob::blob_client_start(cli, ep, 1, bad_req, 0));
     assert(cli.conn_id == 0);
 

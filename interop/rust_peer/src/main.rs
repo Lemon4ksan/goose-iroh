@@ -91,8 +91,10 @@ async fn main() -> Result<()> {
     let mut dns_addr: Option<SocketAddr> = None;
     let mut origin = String::from("dns.iroh.local");
     let mut blob_hash: Option<[u8; 32]> = None;
+    let mut blob_hash2: Option<[u8; 32]> = None;
     let mut blob_len: usize = 12345;
     let mut blob_seed: u8 = 7;
+    let mut blob_mode = String::from("single");
     let mut tamper_bao = false;
     let mut skip_bad = false;
     let mut irpc_mode_str = String::new();
@@ -138,8 +140,10 @@ async fn main() -> Result<()> {
             "--dns-addr" => dns_addr = Some(take_val(&args, &mut i)?.parse().anyerr()?),
             "--origin" => origin = take_val(&args, &mut i)?,
             "--blob-hash-hex" => blob_hash = Some(decode_hex32(&take_val(&args, &mut i)?)?),
+            "--blob-hash2-hex" => blob_hash2 = Some(decode_hex32(&take_val(&args, &mut i)?)?),
             "--blob-len" => blob_len = take_val(&args, &mut i)?.parse().anyerr()?,
             "--blob-seed" => blob_seed = take_val(&args, &mut i)?.parse().anyerr()?,
+            "--blob-mode" => blob_mode = take_val(&args, &mut i)?,
             "--tamper-bao" => tamper_bao = take_val(&args, &mut i)? == "1",
             "--skip-bad" => skip_bad = take_val(&args, &mut i)? == "1",
             "--irpc-mode" => irpc_mode_str = take_val(&args, &mut i)?,
@@ -220,6 +224,7 @@ async fn main() -> Result<()> {
                 peer_id,
                 blob_len,
                 blob_seed,
+                blob_mode,
                 tamper_bao,
                 timeout_ms,
             })
@@ -231,8 +236,10 @@ async fn main() -> Result<()> {
                 peer_id: peer_id.ok_or_else(|| anyerr!("--peer-id-hex required"))?,
                 peer_port,
                 expected_hash: blob_hash.ok_or_else(|| anyerr!("--blob-hash-hex required"))?,
+                expected_hash2: blob_hash2,
                 expect_len: blob_len,
                 expect_seed: blob_seed,
+                blob_mode,
                 timeout_ms,
             })
             .await
