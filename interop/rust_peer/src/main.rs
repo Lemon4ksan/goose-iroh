@@ -4,6 +4,7 @@
 mod blobs_peer;
 mod dgram_mp_peer;
 mod dns_peer;
+mod gossip_peer;
 mod irpc_interop;
 mod mdns_peer;
 mod node_peer;
@@ -25,6 +26,10 @@ use crate::{
         DgramMpClientArgs, DgramMpServerArgs, run_dgram_mp_client_mode, run_dgram_mp_server_mode,
     },
     dns_peer::{DnsCheckArgs, DnsServerArgs, run_dns_check_mode, run_dns_server_mode},
+    gossip_peer::{
+        GossipBootstrapArgs, GossipJoinArgs, GossipMeshArgs, run_gossip_bootstrap_mode,
+        run_gossip_join_mode, run_gossip_mesh_peer_mode,
+    },
     irpc_interop::{
         IrpcClientArgs, IrpcInteropMode, IrpcServerArgs, run_irpc_client_mode,
         run_irpc_server_mode,
@@ -91,6 +96,7 @@ async fn main() -> Result<()> {
     let mut tamper_bao = false;
     let mut skip_bad = false;
     let mut irpc_mode_str = String::new();
+    let mut topic_bytes: Option<[u8; 32]> = None;
     let mut quic_port: u16 = 0;
     let mut timeout_ms: u64 = 15000;
 
@@ -137,6 +143,7 @@ async fn main() -> Result<()> {
             "--tamper-bao" => tamper_bao = take_val(&args, &mut i)? == "1",
             "--skip-bad" => skip_bad = take_val(&args, &mut i)? == "1",
             "--irpc-mode" => irpc_mode_str = take_val(&args, &mut i)?,
+            "--topic-hex" => topic_bytes = Some(decode_hex32(&take_val(&args, &mut i)?)?),
             "--quic-port" => quic_port = take_val(&args, &mut i)?.parse().anyerr()?,
             "--timeout-ms" => timeout_ms = take_val(&args, &mut i)?.parse().anyerr()?,
             other => return Err(anyerr!("unknown flag: {other}")),
@@ -313,6 +320,41 @@ async fn main() -> Result<()> {
                 seed_bytes,
                 target_port: peer_port,
                 quic_port,
+            })
+            .await
+        }
+        "gossip-bootstrap" => {
+            run_gossip_bootstrap_mode(GossipBootstrapArgs {
+                seed_bytes,
+                topic: topic_bytes.ok_or_else(|| anyerr!("--topic-hex required"))?,
+                expect_msg: msg,
+                reply_msg,
+                timeout_ms,
+            })
+            .await
+        }
+        "gossip-join" => {
+            run_gossip_join_mode(GossipJoinArgs {
+                seed_bytes,
+                topic: topic_bytes.ok_or_else(|| anyerr!("--topic-hex required"))?,
+                peer_id: peer_id.ok_or_else(|| anyerr!("--peer-id-hex required"))?,
+                peer_port,
+                msg,
+                expect_reply,
+                timeout_ms,
+            })
+            .await
+        }
+        "gossip-mesh-peer" => {
+            run_gossip_mesh_peer_mode(GossipMeshArgs {
+                seed_bytes,
+                topic: topic_bytes.ok_or_else(|| anyerr!("--topic-hex required"))?,
+                peer_id: peer_id.ok_or_else(|| anyerr!("--peer-id-hex required"))?,
+                peer_port,
+                msg,
+                expect_hub_msg: expect_reply,
+                expect_peer_msg: reply_msg,
+                timeout_ms,
             })
             .await
         }

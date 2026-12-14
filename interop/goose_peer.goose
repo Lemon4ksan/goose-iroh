@@ -34,8 +34,10 @@ struct PeerArgs {
     blob_hash_hex: u8[..64]  = [],
     blob_len:      i64       = 12345,
     blob_seed:     u8        = 7,
+    topic_hex:     u8[..64]  = [],
     alpn:          u8[..128] = "iroh-interop/1",
     msg:           u8[..512] = "hello",
+    reply_msg:     u8[..512] = "pong",
     reply_prefix:  u8[..128] = "echo:",
     expect_reply:  u8[..512] = "echo:hello",
     min_ver:       u8[..16]  = "v2",
@@ -113,12 +115,14 @@ fn apply_target_arg(flag: const u8[:], val: const u8[:], out: PeerArgs&) -> bool
     if flag == "--cert-out" { return true, out.cert_out.try_set(val); }
     if flag == "--key-out" { return true, out.key_out.try_set(val); }
     if flag == "--blob-hash-hex" { return true, out.blob_hash_hex.try_set(val); }
+    if flag == "--topic-hex" { return true, out.topic_hex.try_set(val); }
     return false, true;
 }
 
 fn apply_msg_arg(flag: const u8[:], val: const u8[:], out: PeerArgs&) -> bool, bool {
     if flag == "--alpn" { return true, out.alpn.try_set(val); }
     if flag == "--msg" { return true, out.msg.try_set(val); }
+    if flag == "--reply-msg" { return true, out.reply_msg.try_set(val); }
     if flag == "--reply-prefix" { return true, out.reply_prefix.try_set(val); }
     if flag == "--expect-reply" { return true, out.expect_reply.try_set(val); }
     if flag == "--min-ver" { return true, out.min_ver.try_set(val); }
@@ -2003,6 +2007,258 @@ fn run_mdns_discover_mode(args: const PeerArgs&) {
     flush_stdout();
 }
 
+// Parses `--topic-hex` into a 32-byte topic ID.
+//
+// Example:
+//   parse_topic_arg(args) -> [0xaa; 32]
+fn parse_topic_arg(args: const PeerArgs&) -> u8[32] {
+    var topic: u8[32] = [0; 32];
+    if !parse_hex32(args.topic_hex[..], topic) { fail_msg("invalid --topic-hex"); }
+    return topic;
+}
+
+fn bind_gossip_peer(args: const PeerArgs&) -> ie::Endpoint, ip::GossipNode {
+    var seed_hex: const u8[:] = if args.seed_hex.len > 0 {
+        args.seed_hex[..]
+    } else {
+        "4141414141414141414141414141414141414141414141414141414141414141"
+    };
+    var sk, ok_sk = build_secret_key(seed_hex);
+    if !ok_sk { fail_msg("invalid --seed-hex"); }
+    var cfg = ie::EndpointConfig {
+        secret_key:      sk,
+        has_secret_key:  true,
+        bind_ip:         "127.0.0.1",
+        bind_port:       0,
+        bind_udp:        true,
+        max_conns:       16,
+        idle_timeout_ms: 15000,
+        ..
+    };
+    ib::zeroize_secret_key(sk);
+    if !ie::append_alpn_label(cfg.alpn_wire, ip::IROH_GOSSIP_ALPN) {
+        fail_msg("gossip ALPN append failed");
+    }
+    var ep, err = ie::endpoint_bind(cfg);
+    ib::zeroize_secret_key(cfg.secret_key);
+    if err != ie::IrohEndpointError.None { fail_msg("gossip endpoint_bind failed"); }
+    var node = ip::GossipNode { .. };
+    let gcfg = ip::GossipConfig {
+        max_active:          5,
+        max_passive:         16,
+        arwl:                4,
+        prwl:                2,
+        ihave_batch_ns:      5000000,
+        ihave_timeout_ns:    50000000,
+        shuffle_interval_ns: 5000000000,
+    };
+    ip::gossip_node_init(node, ep, gcfg);
+    return ep, node;
+}
+
+fn step_gossip_peer_once(ep: ie::Endpoint&, node: ip::GossipNode&) {
+    let now_ns = clock_ns() as u64;
+    ie::endpoint_step(ep, now_ns);
+    var ev = ie::IrohEndpointEvent { .. };
+    while ie::endpoint_poll_event(ep, ev) {
+        let _ = ip::gossip_on_endpoint_event(node, ep, ev, now_ns);
+    }
+    let _ = ip::gossip_step(node, ep, now_ns);
+}
+
+fn wait_gossip_active_peers(
+    ep:         ie::Endpoint&,
+    node:       ip::GossipNode&,
+    topic:      const u8[32]&,
+    min_peers:  i64,
+    timeout_ms: i64,
+) -> bool {
+    let deadline_ns = clock_ns() + timeout_ms * 1000000;
+    while clock_ns() < deadline_ns {
+        step_gossip_peer_once(ep, node);
+        if ip::gossip_active_peer_count(node, topic) >= min_peers { return true; }
+        sleep_ms(3);
+    }
+    return false;
+}
+
+fn wait_gossip_swarm_and_nb(
+    ep:         ie::Endpoint&,
+    node:       ip::GossipNode&,
+    want_swarm: const u8[:],
+    want_nb:    const u8[:],
+    timeout_ms: i64,
+) -> bool {
+    var got_swarm = want_swarm.len == 0;
+    var got_nb = want_nb.len == 0;
+    var deliv = ip::GossipDeliveredEvent { .. };
+    let deadline_ns = clock_ns() + timeout_ms * 1000000;
+    while clock_ns() < deadline_ns {
+        step_gossip_peer_once(ep, node);
+        while ip::gossip_poll_delivered(node, deliv) {
+            if deliv.scope == ip::GossipDeliveryScope.Swarm && deliv.content[..] == want_swarm {
+                got_swarm = true;
+            }
+            if deliv.scope == ip::GossipDeliveryScope.Neighbors && deliv.content[..] == want_nb {
+                got_nb = true;
+            }
+        }
+        if got_swarm && got_nb { return true; }
+        sleep_ms(3);
+    }
+    return false;
+}
+
+fn wait_gossip_two_swarm(
+    ep:         ie::Endpoint&,
+    node:       ip::GossipNode&,
+    want_a:     const u8[:],
+    want_b:     const u8[:],
+    timeout_ms: i64,
+) -> bool {
+    var got_a = false;
+    var got_b = false;
+    var deliv = ip::GossipDeliveredEvent { .. };
+    let deadline_ns = clock_ns() + timeout_ms * 1000000;
+    while clock_ns() < deadline_ns {
+        step_gossip_peer_once(ep, node);
+        while ip::gossip_poll_delivered(node, deliv) {
+            if deliv.scope == ip::GossipDeliveryScope.Swarm && deliv.content[..] == want_a {
+                got_a = true;
+            }
+            if deliv.scope == ip::GossipDeliveryScope.Swarm && deliv.content[..] == want_b {
+                got_b = true;
+            }
+        }
+        if got_a && got_b { return true; }
+        sleep_ms(3);
+    }
+    return false;
+}
+
+fn pump_gossip_flush_ms(ep: ie::Endpoint&, node: ip::GossipNode&, ms: i64) {
+    let deadline_ns = clock_ns() + ms * 1000000;
+    while clock_ns() < deadline_ns {
+        step_gossip_peer_once(ep, node);
+        sleep_ms(3);
+    }
+}
+
+fn build_bootstrap_addr(args: const PeerArgs&) -> ib::EndpointAddr {
+    var peer_id = ib::EndpointId { .. };
+    if !parse_peer_id_hex(args.peer_id_hex[..], peer_id) { fail_msg("invalid --peer-id-hex"); }
+    if args.peer_port == 0 { fail_msg("--peer-port required"); }
+    let parsed_ip, ok_ip = core::parse_ip_addr("127.0.0.1");
+    if !ok_ip { fail_msg("bad loopback ip"); }
+    var addr = ib::EndpointAddr { id: peer_id, .. };
+    if !ib::endpoint_addr_add_ip(addr, parsed_ip, args.peer_port) {
+        fail_msg("endpoint_addr_add_ip failed");
+    }
+    return addr;
+}
+
+fn print_gossip_ready(ep: const ie::Endpoint&) {
+    var id_hex: u8[..64] = [];
+    format_hex32(ep.local_id.bytes, id_hex);
+    print("READY id=", id_hex[..], " udp_port=", ep.local_port, "\n");
+    flush_stdout();
+}
+
+fn run_gossip_join_mode(args: const PeerArgs&) {
+    let topic = parse_topic_arg(args);
+    let boot_addr = build_bootstrap_addr(args);
+    var ep, node = bind_gossip_peer(args);
+    defer ie::endpoint_close(ep);
+
+    var boot: ib::EndpointAddr[..1] = [];
+    if !boot.try_push(boot_addr) || !ip::gossip_join(node, ep, topic, boot[..], clock_ns() as u64) {
+        fail_msg("gossip_join failed");
+    }
+    if !wait_gossip_active_peers(ep, node, topic, 1, args.timeout_ms) {
+        fail_msg("gossip-join active peer timeout");
+    }
+    let _, ok_b = ip::gossip_broadcast(node, ep, topic, args.msg[..], clock_ns() as u64);
+    let _, ok_n = ip::gossip_broadcast_neighbors(
+        node, ep, topic, "nb:from-goose", clock_ns() as u64,
+    );
+    if !ok_b || !ok_n { fail_msg("gossip-join broadcast failed"); }
+
+    if !wait_gossip_swarm_and_nb(
+        ep, node, args.expect_reply[..], "nb:from-rust", args.timeout_ms,
+    ) {
+        fail_msg("gossip-join expected reply timeout");
+    }
+    let _ = ip::gossip_leave(node, ep, topic, clock_ns() as u64);
+    pump_gossip_flush_ms(ep, node, 250);
+    print("GOOSE_GOSSIP_JOIN_OK\n");
+    flush_stdout();
+}
+
+fn run_gossip_bootstrap_mode(args: const PeerArgs&) {
+    let topic = parse_topic_arg(args);
+    var ep, node = bind_gossip_peer(args);
+    defer ie::endpoint_close(ep);
+    if !ip::gossip_subscribe(node, ep, topic) { fail_msg("gossip_subscribe failed"); }
+    print_gossip_ready(ep);
+
+    if !wait_gossip_active_peers(ep, node, topic, 1, args.timeout_ms) {
+        fail_msg("gossip-bootstrap neighbor timeout");
+    }
+    if !wait_gossip_swarm_and_nb(ep, node, args.msg[..], "nb:from-rust", args.timeout_ms) {
+        fail_msg("gossip-bootstrap recv timeout");
+    }
+    let _, ok_b = ip::gossip_broadcast(node, ep, topic, args.reply_msg[..], clock_ns() as u64);
+    let _, ok_n = ip::gossip_broadcast_neighbors(
+        node, ep, topic, "nb:from-goose", clock_ns() as u64,
+    );
+    if !ok_b || !ok_n { fail_msg("gossip-bootstrap broadcast failed"); }
+
+    pump_gossip_flush_ms(ep, node, 300);
+    let _ = ip::gossip_leave(node, ep, topic, clock_ns() as u64);
+    pump_gossip_flush_ms(ep, node, 150);
+    print("GOOSE_GOSSIP_BOOTSTRAP_OK\n");
+    flush_stdout();
+}
+
+fn run_gossip_mesh_hub_mode(args: const PeerArgs&) {
+    let topic = parse_topic_arg(args);
+    var ep, node = bind_gossip_peer(args);
+    defer ie::endpoint_close(ep);
+    if !ip::gossip_subscribe(node, ep, topic) { fail_msg("gossip_subscribe failed"); }
+    print_gossip_ready(ep);
+
+    if !wait_gossip_active_peers(ep, node, topic, 2, args.timeout_ms) {
+        fail_msg("gossip-mesh-hub wait 2 peers timeout");
+    }
+    let _, ok_b = ip::gossip_broadcast(node, ep, topic, args.reply_msg[..], clock_ns() as u64);
+    if !ok_b { fail_msg("gossip-mesh-hub ready broadcast failed"); }
+
+    if !wait_gossip_two_swarm(ep, node, args.msg[..], args.expect_reply[..], args.timeout_ms) {
+        fail_msg("gossip-mesh-hub peer messages timeout");
+    }
+    pump_gossip_flush_ms(ep, node, 450);
+    let _ = ip::gossip_leave(node, ep, topic, clock_ns() as u64);
+    pump_gossip_flush_ms(ep, node, 150);
+    print("GOOSE_GOSSIP_MESH_OK\n");
+    flush_stdout();
+}
+
+fn dispatch_peer_mode_gossip(parsed: const PeerArgs&) -> bool {
+    if parsed.mode[..] == "gossip-join" {
+        run_gossip_join_mode(parsed);
+        return true;
+    }
+    if parsed.mode[..] == "gossip-bootstrap" {
+        run_gossip_bootstrap_mode(parsed);
+        return true;
+    }
+    if parsed.mode[..] == "gossip-mesh-hub" {
+        run_gossip_mesh_hub_mode(parsed);
+        return true;
+    }
+    return false;
+}
+
 fn dispatch_peer_mode_extra(parsed: const PeerArgs&) -> bool {
     if parsed.mode[..] == "dgram-server" {
         run_dgram_server_mode(parsed);
@@ -2044,7 +2300,7 @@ fn dispatch_peer_mode_extra(parsed: const PeerArgs&) -> bool {
         run_accept_mode(parsed, true);
         return true;
     }
-    return false;
+    return dispatch_peer_mode_gossip(parsed);
 }
 
 fn main() {

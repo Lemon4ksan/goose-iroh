@@ -55,14 +55,44 @@ fn spawn_gossip_router(seed_byte: u8, max_active: i64) -> ip::Router, ip::Gossip
     return router, node;
 }
 
-fn assert_frame_roundtrip(frame: const ip::GossipFrame&) {
+fn make_peer_info(peer: const ib::EndpointId&, ip_text: const u8[:], port: u16) -> ip::GossipPeerInfo {
+    var out = ip::GossipPeerInfo { id: peer, .. };
+    let parsed, ok_p = core::parse_ip_addr(ip_text);
+    assert(ok_p);
+    var ai = ip::GossipAddrInfo { .. };
+    assert(ai.direct_addrs.try_push(ib::IpPortAddr { ip: parsed, port: port }));
+    var raw: u8[>..] = [];
+    assert(ip::encode_gossip_peer_data(ai, raw));
+    out.has_data = true;
+    assert(out.data.try_set(raw[..]));
+    return out;
+}
+
+fn make_gossip_msg_frame(
+    topic:   const u8[32]&,
+    scope:   ip::GossipDeliveryScope,
+    round:   u16,
+    content: const u8[:],
+) -> ip::GossipFrame {
+    var f = ip::GossipFrame {
+        kind:   ip::GossipFrameKind.GossipMsg,
+        topic:  topic,
+        msg_id: ip::gossip_content_msg_id(content),
+        round:  round,
+        scope:  scope,
+        ..
+    };
+    assert(f.content.try_set(content));
+    return f;
+}
+
+fn assert_frame_roundtrip(topic: const u8[32]&, frame: const ip::GossipFrame&) {
     var wire: u8[>..] = [];
     assert(ip::encode_gossip_frame(frame, wire));
-    let dec, ok = ip::decode_gossip_frame(wire[..]);
+    let dec, ok = ip::decode_gossip_frame(wire[..], topic);
     assert(ok);
     assert(dec.kind == frame.kind);
     assert(core::ct_eq_bytes(dec.topic[..], frame.topic[..]));
-    assert(core::ct_eq_bytes(dec.sender.bytes[..], frame.sender.bytes[..]));
 }
 
 fn test_wire_codecs_and_signing() {
@@ -82,66 +112,69 @@ fn test_wire_codecs_and_signing() {
     assert(ip::decode_gossip_event_payload(ev_wire[..], ev_idx, ev_dec));
     assert(ev_idx == ev_wire.len && ev_dec.seq == 1 && ev_dec.payload[..] == "dom-ready");
 
+    // StreamHeader & AddrInfo (`PeerData`) roundtrip checks.
+    var sh_wire: u8[>..] = [];
+    assert(ip::encode_gossip_stream_header(topic, true, sh_wire));
+    var sh_idx:   i64    = 0;
+    var sh_topic: u8[32] = [0; 32];
+    var sh_close = false;
+    assert(ip::decode_gossip_stream_header_cursor(sh_wire[..], sh_idx, sh_topic, sh_close));
+    assert(sh_idx == sh_wire.len && sh_close && core::ct_eq_bytes(sh_topic[..], topic[..]));
+
+    let pinfo1 = make_peer_info(id1, "127.0.0.1", 4433);
+    var dec_ai = ip::GossipAddrInfo { .. };
+    assert(ip::decode_gossip_peer_data(pinfo1.data[..], dec_ai));
+    assert(dec_ai.direct_addrs.len == 1 && dec_ai.direct_addrs[0].port == 4433);
+
     var join_f = ip::GossipFrame {
-        kind:          ip::GossipFrameKind.Join,
-        topic:         topic,
-        sender:        id1,
-        has_peer_addr: true,
-        peer_port:     4433,
-        ..
+        kind: ip::GossipFrameKind.Join, topic: topic, peer_info: pinfo1, ..
     };
-    assert(join_f.peer_ip.try_set("127.0.0.1"));
     var fj_f = ip::GossipFrame {
-        kind:   ip::GossipFrameKind.ForwardJoin,
-        topic:  topic,
-        sender: id2,
-        ttl:    3,
+        kind:      ip::GossipFrameKind.ForwardJoin,
+        topic:     topic,
+        peer_info: make_peer_info(id2, "127.0.0.1", 4444),
+        ttl:       3,
         ..
     };
-    var nb_f = ip::GossipFrame {
-        kind:     ip::GossipFrameKind.Neighbor,
-        topic:    topic,
-        sender:   id1,
-        priority: ip::NeighborPriority.High,
+    var shuf_f = ip::GossipFrame {
+        kind: ip::GossipFrameKind.Shuffle, topic: topic, origin: id1, ttl: 2, ..
+    };
+    assert(shuf_f.nodes.try_push(pinfo1));
+    var shuf_r = ip::GossipFrame { kind: ip::GossipFrameKind.ShuffleReply, topic: topic, .. };
+    assert(shuf_r.nodes.try_push(pinfo1));
+    let nb_f = ip::GossipFrame {
+        kind:      ip::GossipFrameKind.Neighbor,
+        topic:     topic,
+        peer_info: pinfo1,
+        priority:  ip::NeighborPriority.Low,
         ..
     };
     let dc_f = ip::GossipFrame {
-        kind:                  ip::GossipFrameKind.Disconnect,
-        topic:                 topic,
-        sender:                id1,
-        wait_before_reconnect: true,
-        ..
+        kind: ip::GossipFrameKind.Disconnect, topic: topic, alive: true, respond: false, ..
     };
-    let msg_f = ip::GossipFrame {
-        kind:   ip::GossipFrameKind.GossipMsg,
-        topic:  topic,
-        sender: id1,
-        event:  ev,
-        ..
-    };
-    var ih_f = ip::GossipFrame { kind: ip::GossipFrameKind.IHave, topic: topic, sender: id1, .. };
-    assert(ih_f.msg_ids.try_push(mid));
-    var iw_f = ip::GossipFrame { kind: ip::GossipFrameKind.IWant, topic: topic, sender: id1, .. };
-    assert(iw_f.msg_ids.try_push(mid));
+    let msg_f = make_gossip_msg_frame(topic, ip::GossipDeliveryScope.Swarm, 2, "dom-ready");
+    var ih_f = ip::GossipFrame { kind: ip::GossipFrameKind.IHave, topic: topic, .. };
+    assert(ih_f.ihaves.try_push(ip::GossipIHaveItem { id: msg_f.msg_id, round: 2 }));
     let gr_f = ip::GossipFrame {
         kind:       ip::GossipFrameKind.Graft,
         topic:      topic,
-        sender:     id1,
         has_msg_id: true,
-        msg_id:     mid,
+        msg_id:     msg_f.msg_id,
+        round:      2,
         ..
     };
-    let pr_f = ip::GossipFrame { kind: ip::GossipFrameKind.Prune, topic: topic, sender: id1, .. };
+    let pr_f = ip::GossipFrame { kind: ip::GossipFrameKind.Prune, topic: topic, .. };
 
-    assert_frame_roundtrip(join_f);
-    assert_frame_roundtrip(fj_f);
-    assert_frame_roundtrip(nb_f);
-    assert_frame_roundtrip(dc_f);
-    assert_frame_roundtrip(msg_f);
-    assert_frame_roundtrip(ih_f);
-    assert_frame_roundtrip(iw_f);
-    assert_frame_roundtrip(gr_f);
-    assert_frame_roundtrip(pr_f);
+    assert_frame_roundtrip(topic, join_f);
+    assert_frame_roundtrip(topic, fj_f);
+    assert_frame_roundtrip(topic, shuf_f);
+    assert_frame_roundtrip(topic, shuf_r);
+    assert_frame_roundtrip(topic, nb_f);
+    assert_frame_roundtrip(topic, dc_f);
+    assert_frame_roundtrip(topic, msg_f);
+    assert_frame_roundtrip(topic, ih_f);
+    assert_frame_roundtrip(topic, gr_f);
+    assert_frame_roundtrip(topic, pr_f);
 
     // Coalesced two-frame cursor decode check.
     var coal: u8[>..] = [];
@@ -151,10 +184,10 @@ fn test_wire_codecs_and_signing() {
     var cidx: i64 = 0;
     var dec1 = ip::GossipFrame { .. };
     var dec2 = ip::GossipFrame { .. };
-    assert(ip::decode_gossip_frame_cursor(coal[..], cidx, dec1));
-    assert(cidx == f1_end && dec1.has_peer_addr && dec1.peer_port == 4433);
-    assert(ip::decode_gossip_frame_cursor(coal[..], cidx, dec2));
-    assert(cidx == coal.len && dec2.event.payload[..] == "dom-ready");
+    assert(ip::decode_gossip_frame_cursor(coal[..], cidx, topic, dec1));
+    assert(cidx == f1_end && dec1.peer_info.has_data);
+    assert(ip::decode_gossip_frame_cursor(coal[..], cidx, topic, dec2));
+    assert(cidx == coal.len && dec2.content[..] == "dom-ready" && dec2.round == 2);
 }
 
 fn test_malformed_and_forged_rejections() {
@@ -164,7 +197,7 @@ fn test_malformed_and_forged_rejections() {
     let ev, _, ok_sig = ip::gossip_sign_event(sk1, topic, 7, "valid-payload");
     assert(ok_sig);
 
-    // Tampered payload, seq, topic, sender, and signature must fail verification.
+    // Tampered payload, seq, sender, and signature must fail optional payload verification.
     var bad_pay = ev;
     assert(bad_pay.payload.try_set("forged-payload"));
     let _, ok_bp = ip::gossip_verify_event(bad_pay);
@@ -186,58 +219,56 @@ fn test_malformed_and_forged_rejections() {
     assert(!ok_sd);
 
     // Wire codec rejections and cursor rollback guarantees.
-    let valid_f = ip::GossipFrame {
-        kind:   ip::GossipFrameKind.Prune,
-        topic:  topic,
-        sender: id1,
-        ..
-    };
+    let valid_f = ip::GossipFrame { kind: ip::GossipFrameKind.Prune, topic: topic, .. };
     var wire: u8[>..] = [];
     assert(ip::encode_gossip_frame(valid_f, wire));
 
-    var bad_magic = wire;
-    bad_magic[4] = 0x00;
-    let _, ok_bm = ip::decode_gossip_frame(bad_magic[..]);
-    assert(!ok_bm);
+    var bad_outer = wire;
+    bad_outer[4] = 99;
+    let _, ok_bo = ip::decode_gossip_frame(bad_outer[..], topic);
+    assert(!ok_bo);
 
-    var bad_tag = wire;
-    bad_tag[6] = 99;
-    let _, ok_bt = ip::decode_gossip_frame(bad_tag[..]);
-    assert(!ok_bt);
+    var bad_inner = wire;
+    bad_inner[5] = 99;
+    let _, ok_bi = ip::decode_gossip_frame(bad_inner[..], topic);
+    assert(!ok_bi);
 
-    var bad_pk = wire;
-    for i in 32 { bad_pk[4 + 35 + i] = 0xFF; }
-    let _, ok_pk = ip::decode_gossip_frame(bad_pk[..]);
-    assert(!ok_pk);
+    let dc_f = ip::GossipFrame {
+        kind: ip::GossipFrameKind.Disconnect, topic: topic, alive: true, respond: false, ..
+    };
+    var dc_wire: u8[>..] = [];
+    assert(ip::encode_gossip_frame(dc_f, dc_wire));
+    dc_wire[6] = 2;
+    let _, ok_bool = ip::decode_gossip_frame(dc_wire[..], topic);
+    assert(!ok_bool);
 
     // Cursor rollback on truncated frame keeps `idx` unchanged.
     var idx: i64 = 1;
     var out_f = ip::GossipFrame { .. };
-    assert(!ip::decode_gossip_frame_cursor(wire[..wire.len - 2], idx, out_f));
+    assert(!ip::decode_gossip_frame_cursor(dc_wire[..dc_wire.len - 2], idx, topic, out_f));
     assert(idx == 1);
 
-    // Empty IHave rejected on encode & decode; GossipMsg topic mismatch rejected.
-    let empty_ih = ip::GossipFrame {
-        kind:   ip::GossipFrameKind.IHave,
-        topic:  topic,
-        sender: id1,
-        ..
-    };
+    // Stream header cursor rollback on truncated header keeps `sh_idx` unchanged.
+    var sh_wire: u8[>..] = [];
+    assert(ip::encode_gossip_stream_header(topic, true, sh_wire));
+    var sh_idx:   i64    = 1;
+    var sh_topic: u8[32] = [0; 32];
+    var sh_close = false;
+    assert(!ip::decode_gossip_stream_header_cursor(
+        sh_wire[..sh_wire.len - 3], sh_idx, sh_topic, sh_close,
+    ));
+    assert(sh_idx == 1);
+
+    // Empty IHave rejected on encode & decode.
+    let empty_ih = ip::GossipFrame { kind: ip::GossipFrameKind.IHave, topic: topic, .. };
     var tmp_w: u8[>..] = [];
     assert(!ip::encode_gossip_frame(empty_ih, tmp_w));
-    var mismatch_msg = ip::GossipFrame {
-        kind:   ip::GossipFrameKind.GossipMsg,
-        topic:  ip::gossip_topic_from_name("other:topic"),
-        sender: id1,
-        event:  ev,
-        ..
-    };
-    assert(!ip::encode_gossip_frame(mismatch_msg, tmp_w));
+    let _ = id1;
 }
 
 fn test_replay_ring_protection() {
     let sk_srv, _ = make_peer_key(0x41);
-    let sk_cli, id_cli = make_peer_key(0x42);
+    let _, id_cli = make_peer_key(0x42);
     let ep_cfg = ie::EndpointConfig {
         secret_key:     sk_srv,
         has_secret_key: true,
@@ -254,47 +285,36 @@ fn test_replay_ring_protection() {
     let topic = ip::gossip_topic_from_name("swarm:replay");
     assert(ip::gossip_subscribe(node, ep_srv, topic));
 
-    // Inject forged frame through handler: must increment invalid_signatures and never deliver.
-    let ev1, mid1, ok1 = ip::gossip_sign_event(sk_cli, topic, 1, "msg-1");
-    assert(ok1);
-    var forged_ev = ev1;
-    forged_ev.scope_sig[5] ^= 0xFF;
-    let forged_f = ip::GossipFrame {
-        kind:   ip::GossipFrameKind.GossipMsg,
-        topic:  topic,
-        sender: id_cli,
-        event:  forged_ev,
-        ..
-    };
-    ip::dispatch_gossip_frame(node, ep_srv, id_cli, forged_f, 1000);
-    assert(node.invalid_signatures == 1 && node.rejected_frames == 1);
+    // Corrupt `msg_id` vs content BLAKE3 hash must increment `rejected_frames` and never deliver.
+    var bad_f = make_gossip_msg_frame(topic, ip::GossipDeliveryScope.Swarm, 0, "msg-1");
+    let mid1 = bad_f.msg_id;
+    bad_f.msg_id.bytes[0] ^= 0xFF;
+    ip::dispatch_gossip_frame(node, ep_srv, id_cli, bad_f, 1000);
+    assert(node.rejected_frames == 1);
     var deliv = ip::GossipDeliveredEvent { .. };
     assert(!ip::gossip_poll_delivered(node, deliv));
 
-    // Deliver seq=1 once, duplicate seq=1 must be pruned/ignored, then evict past 64 and replay.
-    let good1 = ip::GossipFrame {
-        kind: ip::GossipFrameKind.GossipMsg, topic: topic, sender: id_cli, event: ev1, ..
-    };
+    // Deliver once -> duplicate ignored/pruned -> evict past 64 and deliver cleanly again.
+    let good1 = make_gossip_msg_frame(topic, ip::GossipDeliveryScope.Swarm, 0, "msg-1");
     ip::dispatch_gossip_frame(node, ep_srv, id_cli, good1, 2000);
     assert(ip::gossip_has_seen_msg(node, topic, mid1));
-    assert(ip::gossip_poll_delivered(node, deliv) && deliv.event.payload[..] == "msg-1");
+    assert(ip::gossip_poll_delivered(node, deliv) && deliv.content[..] == "msg-1");
 
     ip::dispatch_gossip_frame(node, ep_srv, id_cli, good1, 3000);
     assert(node.duplicate_msgs == 1 && !ip::gossip_poll_delivered(node, deliv));
 
     for k in 65 {
-        let s = (k + 2) as u64;
-        let evk, _, okk = ip::gossip_sign_event(sk_cli, topic, s, "fill-ring");
-        assert(okk);
-        let fk = ip::GossipFrame {
-            kind: ip::GossipFrameKind.GossipMsg, topic: topic, sender: id_cli, event: evk, ..
-        };
+        var msg_buf: u8[..32] = [];
+        assert(msg_buf.try_set("fill-ring-"));
+        let _ = msg_buf.try_push((0x30 + (k / 10)) as u8);
+        let _ = msg_buf.try_push((0x30 + (k % 10)) as u8);
+        let fk = make_gossip_msg_frame(topic, ip::GossipDeliveryScope.Swarm, 0, msg_buf[..]);
         ip::dispatch_gossip_frame(node, ep_srv, id_cli, fk, 4000 + (k as u64) * 10);
         assert(ip::gossip_poll_delivered(node, deliv));
     }
     assert(!ip::gossip_has_seen_msg(node, topic, mid1));
     ip::dispatch_gossip_frame(node, ep_srv, id_cli, good1, 9000);
-    assert(node.replayed_frames == 1 && !ip::gossip_poll_delivered(node, deliv));
+    assert(ip::gossip_poll_delivered(node, deliv) && deliv.content[..] == "msg-1");
 }
 
 fn make_gossip_ep(seed_byte: u8) -> ie::Endpoint, ip::GossipNode {
@@ -352,7 +372,6 @@ fn test_hyparview_active_passive_failover() {
     assert(ip::gossip_join(node_a, ep_a, topic, boot_b[..], now_ns));
     let addr_c = ie::endpoint_addr(ep_c);
     assert(ip::gossip_add_passive_peer(node_a, topic, addr_c, now_ns));
-    assert(ip::gossip_active_peer_count(node_a, topic) == 1);
     assert(ip::gossip_passive_peer_count(node_a, topic) == 1);
 
     for _ in 60 {
@@ -361,8 +380,12 @@ fn test_hyparview_active_passive_failover() {
         step_ep_gossip_one(ep_c, node_c, now_ns);
         now_ns += 5000000;
         sleep_ms(1);
-        if ip::gossip_active_peer_count(node_b, topic) == 1 { break; }
+        if ip::gossip_active_peer_count(node_a, topic) == 1
+            && ip::gossip_active_peer_count(node_b, topic) == 1 {
+            break;
+        }
     }
+    assert(ip::gossip_active_peer_count(node_a, topic) == 1);
     assert(ip::gossip_active_peer_count(node_b, topic) == 1);
 
     // B disconnects cleanly -> A must failover to passive peer C and reach C on broadcast.
@@ -373,7 +396,9 @@ fn test_hyparview_active_passive_failover() {
         step_ep_gossip_one(ep_c, node_c, now_ns);
         now_ns += 5000000;
         sleep_ms(1);
-        if node_a.failover_promotions >= 1 && ip::gossip_active_peer_count(node_c, topic) == 1 {
+        if node_a.failover_promotions >= 1
+            && ip::gossip_active_peer_count(node_a, topic) == 1
+            && ip::gossip_active_peer_count(node_c, topic) == 1 {
             break;
         }
     }
@@ -396,7 +421,7 @@ fn test_hyparview_active_passive_failover() {
         now_ns += 5000000;
         sleep_ms(1);
     }
-    assert(got_c && deliv_c.event.payload[..] == "failover-ok");
+    assert(got_c && deliv_c.content[..] == "failover-ok");
     assert(core::ct_eq_bytes(deliv_c.msg_id.bytes[..], mid.bytes[..]));
     assert(ip::gossip_leave(node_a, ep_a, topic, now_ns));
     assert(ip::gossip_leave(node_c, ep_c, topic, now_ns));
@@ -425,7 +450,7 @@ fn drain_delivered_payload(
 ) {
     var ev = ip::GossipDeliveredEvent { .. };
     while ip::gossip_poll_delivered(node, ev) {
-        if ev.event.payload[..] == want {
+        if ev.content[..] == want {
             seen = true;
         }
     }
@@ -531,7 +556,7 @@ fn test_four_node_quic_gossip_swarm() {
     }
     assert(ip::gossip_active_peer_count(node_c, topic) == 1);
 
-    // M2 arrives via lazy IHave -> C timer triggers IWant + Graft -> C delivers & heals tree.
+    // M2 arrives via lazy IHave -> C timer triggers Graft(Some(msg_id)) -> C delivers & heals tree.
     let _, ok_m2 = ip::gossip_broadcast(node_a, r_a.ep, topic, "anser:paint-frame-2", now_ns);
     assert(ok_m2);
     var c_got_m2 = false;
@@ -543,14 +568,12 @@ fn test_four_node_quic_gossip_swarm() {
         drain_delivered_payload(node_c, "anser:paint-frame-2", c_got_m2);
         now_ns += 5000000;
         sleep_ms(1);
-        if c_got_m2 && (node_b.graft_rx_count + node_d.graft_rx_count) > 0
-            && (node_b.iwant_rx_count + node_d.iwant_rx_count) > 0 {
+        if c_got_m2 && (node_b.graft_rx_count + node_d.graft_rx_count) > 0 {
             break;
         }
     }
     assert(c_got_m2);
     assert(node_c.ihave_rx_count > 0);
-    assert((node_b.iwant_rx_count + node_d.iwant_rx_count) > 0);
     assert((node_b.graft_rx_count + node_d.graft_rx_count) > 0);
     if b_pruned_c {
         assert(ip::gossip_peer_is_eager(node_b, topic, id_c));
@@ -589,40 +612,19 @@ fn test_tx_queue_slot_reuse_fifo_order() {
     let addr_b = ie::endpoint_addr(ep_b);
     assert(ip::gossip_add_passive_peer(node_a, topic, addr_b, now_ns));
 
-    let sk_a, _ = make_peer_key(0x61);
     let _, id_dummy = make_peer_key(0x63);
-    let prune_dummy = ip::GossipFrame {
-        kind:   ip::GossipFrameKind.Prune,
-        topic:  topic,
-        sender: node_a.local_id,
-        ..
-    };
+    let prune_dummy = ip::GossipFrame { kind: ip::GossipFrameKind.Prune, topic: topic, .. };
     assert(ip::gossip_send_frame_to_peer(node_a, ep_a, id_dummy, prune_dummy, now_ns));
 
-    let ev1, _, ok1 = ip::gossip_sign_event(sk_a, topic, 1, "tx-first");
-    let ev2, _, ok2 = ip::gossip_sign_event(sk_a, topic, 2, "tx-second");
-    assert(ok1 && ok2);
-    let f1 = ip::GossipFrame {
-        kind:   ip::GossipFrameKind.GossipMsg,
-        topic:  topic,
-        sender: node_a.local_id,
-        event:  ev1,
-        ..
-    };
-    let f2 = ip::GossipFrame {
-        kind:   ip::GossipFrameKind.GossipMsg,
-        topic:  topic,
-        sender: node_a.local_id,
-        event:  ev2,
-        ..
-    };
+    let f1 = make_gossip_msg_frame(topic, ip::GossipDeliveryScope.Swarm, 0, "tx-first");
+    let f2 = make_gossip_msg_frame(topic, ip::GossipDeliveryScope.Swarm, 1, "tx-second");
     assert(ip::gossip_send_frame_to_peer(node_a, ep_a, node_b.local_id, f1, now_ns));
     ip::clear_peer_tx_queue(node_a, id_dummy);
     assert(ip::gossip_send_frame_to_peer(node_a, ep_a, node_b.local_id, f2, now_ns));
 
     assert(node_a.tx_queue[0].active && node_a.tx_queue[1].active);
     assert(node_a.tx_queue[1].tx_seq < node_a.tx_queue[0].tx_seq);
-    assert(ip::has_earlier_tx_for_peer(node_a, 0, node_b.local_id));
+    assert(ip::has_earlier_tx_for_topic_peer(node_a, 0, node_b.local_id, topic));
     assert(!ip::flush_single_tx_slot(node_a, ep_a, 0));
 
     var count: i64 = 0;
@@ -632,9 +634,9 @@ fn test_tx_queue_slot_reuse_fifo_order() {
         step_ep_gossip_one(ep_b, node_b, now_ns);
         while ip::gossip_poll_delivered(node_b, deliv) {
             if count == 0 {
-                assert(deliv.event.seq == 1 && deliv.event.payload[..] == "tx-first");
+                assert(deliv.round == 0 && deliv.content[..] == "tx-first");
             } else if count == 1 {
-                assert(deliv.event.seq == 2 && deliv.event.payload[..] == "tx-second");
+                assert(deliv.round == 1 && deliv.content[..] == "tx-second");
             }
             count += 1;
         }
@@ -672,51 +674,40 @@ fn test_forward_join_non_overwrite() {
     assert(ip::gossip_add_passive_peer(node_srv, topic, addr_v, 1000));
 
     var join_a = ip::GossipFrame {
-        kind:          ip::GossipFrameKind.Join,
-        topic:         topic,
-        sender:        id_active,
-        has_peer_addr: true,
-        peer_port:     4422,
+        kind:      ip::GossipFrameKind.Join,
+        topic:     topic,
+        peer_info: make_peer_info(id_active, "127.0.0.1", 4422),
         ..
     };
-    assert(join_a.peer_ip.try_set("127.0.0.1"));
     ip::dispatch_gossip_frame(node_srv, ep_srv, id_active, join_a, 2000);
 
     var spoof_v = ip::GossipFrame {
-        kind:          ip::GossipFrameKind.ForwardJoin,
-        topic:         topic,
-        sender:        id_victim,
-        ttl:           1,
-        has_peer_addr: true,
-        peer_port:     9999,
+        kind:      ip::GossipFrameKind.ForwardJoin,
+        topic:     topic,
+        peer_info: make_peer_info(id_victim, "198.51.100.99", 9999),
+        ttl:       1,
         ..
     };
-    assert(spoof_v.peer_ip.try_set("198.51.100.99"));
     ip::dispatch_gossip_frame(node_srv, ep_srv, id_evil, spoof_v, 3000);
 
     let got_v, ok_v = ip::lookup_gossip_peer_addr(node_srv, id_victim);
     assert(ok_v && got_v.ip_addrs.len == 1 && got_v.ip_addrs[0].port == 4411);
 
     var spoof_a = spoof_v;
-    spoof_a.sender = id_active;
+    spoof_a.peer_info = make_peer_info(id_active, "198.51.100.88", 8888);
     spoof_a.ttl = 0;
-    spoof_a.peer_port = 8888;
-    assert(spoof_a.peer_ip.try_set("198.51.100.88"));
     ip::dispatch_gossip_frame(node_srv, ep_srv, id_evil, spoof_a, 4000);
 
     let got_a, ok_a = ip::lookup_gossip_peer_addr(node_srv, id_active);
     assert(ok_a && got_a.ip_addrs.len == 1 && got_a.ip_addrs[0].port == 4422);
 
     var valid_fj = ip::GossipFrame {
-        kind:          ip::GossipFrameKind.ForwardJoin,
-        topic:         topic,
-        sender:        id_new,
-        ttl:           0,
-        has_peer_addr: true,
-        peer_port:     4433,
+        kind:      ip::GossipFrameKind.ForwardJoin,
+        topic:     topic,
+        peer_info: make_peer_info(id_new, "127.0.0.1", 4433),
+        ttl:       0,
         ..
     };
-    assert(valid_fj.peer_ip.try_set("127.0.0.1"));
     ip::dispatch_gossip_frame(node_srv, ep_srv, id_evil, valid_fj, 5000);
 
     let got_n, ok_n = ip::lookup_gossip_peer_addr(node_srv, id_new);
@@ -724,27 +715,20 @@ fn test_forward_join_non_overwrite() {
 }
 
 fn build_coalesced_40_batch(
-    sk:      const ib::SecretKey&,
-    sender:  const ib::EndpointId&,
-    topic:   const u8[32]&,
-    seq:     u64,
-    payload: const u8[:],
-    out:     u8[>..]&,
+    topic:      const u8[32]&,
+    content:    const u8[:],
+    add_header: bool,
+    out:        u8[>..]&,
 ) {
     out.clear();
-    let pf = ip::GossipFrame { kind: ip::GossipFrameKind.Prune, topic: topic, sender: sender, .. };
+    if add_header {
+        assert(ip::encode_gossip_stream_header(topic, true, out));
+    }
+    let pf = ip::GossipFrame { kind: ip::GossipFrameKind.Prune, topic: topic, .. };
     for _ in 39 {
         assert(ip::encode_gossip_frame(pf, out));
     }
-    let ev, _, ok_s = ip::gossip_sign_event(sk, topic, seq, payload);
-    assert(ok_s);
-    let mf = ip::GossipFrame {
-        kind:   ip::GossipFrameKind.GossipMsg,
-        topic:  topic,
-        sender: sender,
-        event:  ev,
-        ..
-    };
+    let mf = make_gossip_msg_frame(topic, ip::GossipDeliveryScope.Swarm, 0, content);
     assert(ip::encode_gossip_frame(mf, out));
 }
 
@@ -759,9 +743,8 @@ fn test_coalesced_stream_drain_over_32() {
     assert(ip::gossip_subscribe(node_tx, ep_tx, topic));
     assert(ip::gossip_subscribe(node_rx, ep_rx, topic));
 
-    let sk_tx, _ = make_peer_key(0x81);
     var batch1: u8[>..] = [];
-    build_coalesced_40_batch(sk_tx, node_tx.local_id, topic, 1, "coalesced-40", batch1);
+    build_coalesced_40_batch(topic, "coalesced-40", true, batch1);
     assert(batch1.len <= ip::GOSSIP_MAX_STREAM_RX);
 
     let sidx = ip::alloc_gossip_stream_slot(node_rx, 777, 1);
@@ -774,7 +757,7 @@ fn test_coalesced_stream_drain_over_32() {
     assert(node_rx.streams[sidx].rx_len == 0);
     var deliv = ip::GossipDeliveredEvent { .. };
     assert(ip::gossip_poll_delivered(node_rx, deliv));
-    assert(deliv.event.payload[..] == "coalesced-40");
+    assert(deliv.content[..] == "coalesced-40");
 
     let addr_rx = ie::endpoint_addr(ep_rx);
     let cid_tx, err_d = ie::endpoint_dial(ep_tx, addr_rx, ip::IROH_GOSSIP_ALPN, now_ns);
@@ -799,7 +782,7 @@ fn test_coalesced_stream_drain_over_32() {
     assert(tx_connected);
 
     var batch2: u8[>..] = [];
-    build_coalesced_40_batch(sk_tx, node_tx.local_id, topic, 2, "quic-40", batch2);
+    build_coalesced_40_batch(topic, "quic-40", true, batch2);
     let sid, ok_st = ie::endpoint_open_uni_stream(ep_tx, cid_tx);
     assert(ok_st);
     let written, ok_w = ie::endpoint_stream_write(ep_tx, cid_tx, sid, batch2[..], false);
@@ -817,7 +800,7 @@ fn test_coalesced_stream_drain_over_32() {
             let _ = ip::gossip_on_endpoint_event(node_rx, ep_rx, ev, now_ns);
         }
         if ip::gossip_poll_delivered(node_rx, deliv) {
-            assert(deliv.event.payload[..] == "quic-40");
+            assert(deliv.content[..] == "quic-40");
             got_quic = true;
             break;
         }
@@ -831,8 +814,6 @@ fn test_coalesced_stream_drain_over_32() {
 }
 
 fn test_cache_eviction_and_rx_rejection_edges() {
-    let sk1, id1 = make_peer_key(0x71);
-    let _, id2 = make_peer_key(0x72);
     let topic = ip::gossip_topic_from_name("swarm:cache-edge");
     var ep = ie::Endpoint { .. };
     var node = ip::GossipNode { .. };
@@ -843,17 +824,22 @@ fn test_cache_eviction_and_rx_rejection_edges() {
     var first_mid = ip::GossipMsgId { .. };
     var last_mid = ip::GossipMsgId { .. };
     for k in 35 {
-        let ev, mid, ok_s = ip::gossip_sign_event(sk1, topic, (k + 1) as u64, "cache-entry");
-        assert(ok_s);
+        var buf: u8[..32] = [];
+        assert(buf.try_set("cache-entry-"));
+        let _ = buf.try_push((0x30 + (k / 10)) as u8);
+        let _ = buf.try_push((0x30 + (k % 10)) as u8);
+        let mid = ip::gossip_content_msg_id(buf[..]);
         if k == 0 { first_mid = mid; }
         last_mid = mid;
-        ip::gossip_store_cached_msg(node, mid, ev, (1000 + k) as u64);
+        ip::gossip_store_cached_msg(node, topic, mid, buf[..], (1000 + k) as u64);
     }
-    var out_ev = ip::GossipEventPayload { .. };
-    assert(!ip::gossip_lookup_cached_msg(node, first_mid, out_ev));
-    assert(ip::gossip_lookup_cached_msg(node, last_mid, out_ev));
+    var out_t: u8[32]     = [0; 32];
+    var out_c: u8[..4096] = [];
+    assert(!ip::gossip_lookup_cached_msg(node, first_mid, out_t, out_c));
+    assert(ip::gossip_lookup_cached_msg(node, last_mid, out_t, out_c));
+    assert(out_c[..] == "cache-entry-34" && core::ct_eq_bytes(out_t[..], topic[..]));
 
-    // Truncated stream RX (<4B) with fin_seen=true rejects and frees slot; overflow rejects too.
+    // Truncated stream header RX (<33B) with fin_seen=true rejects and frees slot cleanly.
     let sidx = ip::alloc_gossip_stream_slot(node, 555, 9);
     assert(sidx >= 0);
     let base = ip::GOSSIP_ARENA_RX_BASE + sidx * ip::GOSSIP_MAX_STREAM_RX;
@@ -863,20 +849,11 @@ fn test_cache_eviction_and_rx_rejection_edges() {
     var f_out = ip::GossipFrame { .. };
     assert(!ip::pop_gossip_stream_frame(node, ep, sidx, f_out));
     assert(node.rejected_frames == 1 && !node.streams[sidx].active);
-
-    // GossipMsg with mismatched inner event topic is rejected without panicking.
-    let bad_topic = ip::gossip_topic_from_name("wrong");
-    let ev_bad, _, ok_b = ip::gossip_sign_event(sk1, bad_topic, 1, "m");
-    assert(ok_b);
-    let bad_f = ip::GossipFrame {
-        kind: ip::GossipFrameKind.GossipMsg, topic: topic, sender: id2, event: ev_bad, ..
-    };
-    var bad_wire: u8[>..] = [];
-    assert(!ip::encode_gossip_frame(bad_f, bad_wire));
 }
 
 fn test_gossip_audit_regressions() {
     let _, id1 = make_peer_key(0x75);
+    let topic = ip::gossip_topic_from_name("swarm:audit-reg");
     var ep = ie::Endpoint { .. };
     var node = ip::GossipNode { .. };
     let gcfg = ip::GossipConfig { .. };
@@ -884,16 +861,19 @@ fn test_gossip_audit_regressions() {
 
     // PROT_C04: full tx_queue pre-check and handle_partial_gossip_write overflow cleanup.
     for k in ip::GOSSIP_MAX_TX_QUEUE {
-        let tx_s = ip::GossipTxSlot { active: true, tx_seq: (k + 1) as u64, .. };
+        let tx_s = ip::GossipTxSlot { active: true, topic: topic, tx_seq: (k + 1) as u64, .. };
         assert(node.tx_queue.try_push(tx_s));
     }
     assert(!ip::has_free_tx_queue_slot(node));
-    let conn_s = ip::GossipConn {
-        active: true, connected: true, conn_id: 42, remote_id: id1, has_tx_stream: true, ..
+    var conn_s = ip::GossipConn {
+        active: true, connected: true, conn_id: 42, remote_id: id1, ..
     };
+    assert(conn_s.topic_streams.try_push(
+        ip::GossipTopicTxStream { active: true, topic: topic, stream_id: 4 },
+    ));
     assert(node.conns.try_push(conn_s));
-    assert(!ip::handle_partial_gossip_write(node, ep, id1, 0, 42, 4));
-    assert(!node.conns[0].has_tx_stream);
+    assert(!ip::handle_partial_gossip_write(node, ep, id1, topic, 0, 42, 4));
+    assert(!node.conns[0].topic_streams[0].active);
 
     // PROT_C07: evict_known_peer_slot preserves connected peers over disconnected peers.
     for k in ip::GOSSIP_MAX_KNOWN_PEERS {
@@ -909,6 +889,80 @@ fn test_gossip_audit_regressions() {
     assert(core::ct_eq_bytes(node.known_peers[0].peer.bytes[..], connected_pid.bytes[..]));
 }
 
+fn test_neighbors_scope_and_multi_topic() {
+    var ep_a, node_a = make_gossip_ep(0x91);
+    var ep_b, node_b = make_gossip_ep(0x92);
+    let _, id_c = make_peer_key(0x93);
+    defer ie::endpoint_close(ep_a);
+    defer ie::endpoint_close(ep_b);
+    node_b.cfg.max_active = 4;
+
+    let t1 = ip::gossip_topic_from_name("swarm:multi-1");
+    let t2 = ip::gossip_topic_from_name("swarm:multi-2");
+    var now_ns: u64 = 1000000000;
+    assert(ip::gossip_subscribe(node_b, ep_b, t1));
+    assert(ip::gossip_subscribe(node_b, ep_b, t2));
+
+    var boot_b: ib::EndpointAddr[..1] = [];
+    assert(boot_b.try_push(ie::endpoint_addr(ep_b)));
+    assert(ip::gossip_join(node_a, ep_a, t1, boot_b[..], now_ns));
+    assert(ip::gossip_join(node_a, ep_a, t2, boot_b[..], now_ns));
+
+    for _ in 60 {
+        step_ep_gossip_one(ep_a, node_a, now_ns);
+        step_ep_gossip_one(ep_b, node_b, now_ns);
+        now_ns += 5000000;
+        sleep_ms(1);
+        if ip::gossip_active_peer_count(node_a, t1) == 1
+            && ip::gossip_active_peer_count(node_a, t2) == 1
+            && ip::gossip_active_peer_count(node_b, t1) == 1
+            && ip::gossip_active_peer_count(node_b, t2) == 1 {
+            break;
+        }
+    }
+    assert(ip::gossip_active_peer_count(node_a, t1) == 1);
+    assert(ip::gossip_active_peer_count(node_a, t2) == 1);
+    assert(ip::gossip_active_peer_count(node_b, t1) == 1);
+    assert(ip::gossip_active_peer_count(node_b, t2) == 1);
+
+    // Multi-topic per-connection uni streams deliver both t1 (Neighbors) and t2 (Swarm).
+    let _, ok_n = ip::gossip_broadcast_neighbors(node_a, ep_a, t1, "direct-only", now_ns);
+    assert(ok_n);
+    let _, ok_t2 = ip::gossip_broadcast(node_a, ep_a, t2, "topic-two-ok", now_ns);
+    assert(ok_t2);
+
+    var b_t1 = false;
+    var b_t2 = false;
+    var deliv = ip::GossipDeliveredEvent { .. };
+    for _ in 40 {
+        step_ep_gossip_one(ep_a, node_a, now_ns);
+        step_ep_gossip_one(ep_b, node_b, now_ns);
+        while ip::gossip_poll_delivered(node_b, deliv) {
+            if core::ct_eq_bytes(deliv.topic[..], t1[..]) && deliv.content[..] == "direct-only" {
+                assert(deliv.scope == ip::GossipDeliveryScope.Neighbors);
+                b_t1 = true;
+            }
+            if core::ct_eq_bytes(deliv.topic[..], t2[..]) && deliv.content[..] == "topic-two-ok" {
+                assert(deliv.scope == ip::GossipDeliveryScope.Swarm);
+                b_t2 = true;
+            }
+        }
+        if b_t1 && b_t2 { break; }
+        now_ns += 5000000;
+        sleep_ms(1);
+    }
+    assert(b_t1 && b_t2);
+
+    // Verify `Neighbors` scope is never forwarded to another active peer on the topic.
+    let tidx_t1 = ip::find_gossip_topic_idx(node_b, t1);
+    assert(ip::add_active_peer(node_b, ep_b, tidx_t1, id_c, now_ns));
+    let nb_f = make_gossip_msg_frame(t1, ip::GossipDeliveryScope.Neighbors, 0, "nb-no-fwd");
+    ip::dispatch_gossip_frame(node_b, ep_b, ep_a.local_id, nb_f, now_ns);
+    assert(ip::gossip_poll_delivered(node_b, deliv));
+    assert(deliv.scope == ip::GossipDeliveryScope.Neighbors && deliv.content[..] == "nb-no-fwd");
+    assert(!ip::has_pending_tx_for_topic_peer(node_b, id_c, t1));
+}
+
 fn main() {
     test_wire_codecs_and_signing();
     test_malformed_and_forged_rejections();
@@ -920,5 +974,6 @@ fn main() {
     test_coalesced_stream_drain_over_32();
     test_cache_eviction_and_rx_rejection_edges();
     test_gossip_audit_regressions();
+    test_neighbors_scope_and_multi_topic();
     print("IROH_GOSSIP_OK\n");
 }

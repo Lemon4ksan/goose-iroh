@@ -360,7 +360,8 @@ fn fuzz_target_gossip_frames(data: const u8[:]) -> u64 {
     let blen, ok_peek = ip::peek_gossip_body_len(data);
     if ok_peek { sig = fuzz_mix_state(sig, (blen as u64) ^ 0x81); }
 
-    let gf, ok_gf = ip::decode_gossip_frame(data);
+    let fuzz_topic: u8[32] = [0x11; 32];
+    let gf, ok_gf = ip::decode_gossip_frame(data, fuzz_topic);
     if ok_gf {
         var rt_wire: u8[>..] = [];
         if ip::encode_gossip_frame(gf, rt_wire) {
@@ -369,7 +370,7 @@ fn fuzz_target_gossip_frames(data: const u8[:]) -> u64 {
     }
     var idx: i64 = 0;
     var gf_cur = ip::GossipFrame { .. };
-    if ip::decode_gossip_frame_cursor(data, idx, gf_cur) {
+    if ip::decode_gossip_frame_cursor(data, idx, fuzz_topic, gf_cur) {
         sig = fuzz_mix_state(sig, (idx as u64) ^ 0x82);
     }
     var ev_idx: i64 = 0;
@@ -380,9 +381,15 @@ fn fuzz_target_gossip_frames(data: const u8[:]) -> u64 {
             sig = fuzz_mix_state(sig, (mid.bytes[0] as u64) ^ 0x83);
         }
     }
-    if data.len > 0 {
-        let _, ok_k = ip::gossip_frame_kind_from_byte(data[0]);
-        if ok_k { sig = fuzz_mix_state(sig, (data[0] as u64) ^ 0x84); }
+    var hdr_idx:   i64    = 0;
+    var hdr_topic: u8[32] = [0; 32];
+    var hdr_hc = false;
+    if ip::decode_gossip_stream_header_cursor(data, hdr_idx, hdr_topic, hdr_hc) {
+        sig = fuzz_mix_state(sig, (hdr_topic[0] as u64) ^ 0x84);
+    }
+    var ainfo = ip::GossipAddrInfo { .. };
+    if ip::decode_gossip_peer_data(data, ainfo) {
+        sig = fuzz_mix_state(sig, (ainfo.direct_addrs.len as u64) ^ 0x85);
     }
     return sig;
 }

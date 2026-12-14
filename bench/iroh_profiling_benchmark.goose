@@ -78,17 +78,16 @@ fn bench_bao_decode_verify_4kb(suite: lit::BenchSuite&) {
 
 fn bench_gossip_wire_roundtrip(suite: lit::BenchSuite&) {
     lit::bench(suite, "Gossip_Wire_Encode_Decode") { b =>
-        let sk, id = make_bench_key(0x11);
         let topic = ip::gossip_topic_from_name("bench:gossip");
-        let ev, _, ok_ev = ip::gossip_sign_event(sk, topic, 1, "bench-gossip-event-payload-64b");
-        assert(ok_ev);
-        let frame = ip::GossipFrame {
+        let pay = "bench-gossip-event-payload-64b";
+        let mid = ip::gossip_content_msg_id(pay);
+        var frame = ip::GossipFrame {
             kind:   ip::GossipFrameKind.GossipMsg,
             topic:  topic,
-            sender: id,
-            event:  ev,
+            msg_id: mid,
             ..
         };
+        assert(frame.content.try_set(pay));
         var wire: u8[>..] = [];
         assert(ip::encode_gossip_frame(frame, wire));
         let wire_len = wire.len;
@@ -98,9 +97,9 @@ fn bench_gossip_wire_roundtrip(suite: lit::BenchSuite&) {
         for _ in b.n {
             wire.clear();
             assert(ip::encode_gossip_frame(frame, wire));
-            let dec, ok_dec = ip::decode_gossip_frame(wire[..]);
+            let dec, ok_dec = ip::decode_gossip_frame(wire[..], topic);
             assert(ok_dec && dec.kind == ip::GossipFrameKind.GossipMsg);
-            checksum += (wire.len as u64) + (dec.event.payload.len as u64);
+            checksum += (wire.len as u64) + (dec.content.len as u64);
         }
         lit::bench_stop_timer(b);
         assert(checksum > 0);

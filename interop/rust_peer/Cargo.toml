@@ -16,6 +16,7 @@ hyper-util = "0.1.1"
 iroh = { path = "../../vendor/iroh/iroh", default-features = false, features = ["tls-ring"] }
 iroh-base = { path = "../../vendor/iroh/iroh-base", features = ["key", "relay"] }
 iroh-dns = { path = "../../vendor/iroh/iroh-dns", features = ["tls-ring"] }
+iroh-gossip = { path = "../../vendor/iroh-gossip", default-features = false, features = ["net"] }
 iroh-relay = { path = "../../vendor/iroh/iroh-relay", features = ["server", "test-utils", "tls-ring"] }
 irpc = { path = "../../vendor/irpc", default-features = false, features = ["iroh", "rpc", "derive", "tracing-subscriber-03"] }
 n0-error = "1.0.0"

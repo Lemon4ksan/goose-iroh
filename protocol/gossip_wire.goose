@@ -1,81 +1,135 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Sans-IO wire framing, constants, and Ed25519 event codecs for `/iroh-gossip/1`.
+// Wire codecs, postcard framing, and signed envelope helpers for `/iroh-gossip/1` (v0.103.0).
 namespace iroh_protocol;
 
 import std;
 import crypto from "SorinS/goose-crypto@v0.9.8";
 import wing from "github.com/Lemon4ksan/goose-wing@main";
 import base.endpoint_id;
+import relay.handshake;
+import .irpc;
 
 namespace core = wing_core;
 namespace ib = iroh_base;
+namespace ir = iroh_relay;
 
-// Protocol ALPN identifier (`iroh-gossip/1`).
+// Protocol ALPN identifier (`/iroh-gossip/1`, matching `iroh_gossip::ALPN`).
 const IROH_GOSSIP_ALPN: const u8[:] = "/iroh-gossip/1";
 
-// Wire framing magic, version, and bounded ingress limits (`iroh-gossip/1`).
-const GOSSIP_WIRE_MAGIC:  u8  = 0x47; // 'G' binary gossip frame magic
-const GOSSIP_WIRE_VER:    u8  = 1;
-const GOSSIP_TOPIC_LEN:   i64 = 32;
-const GOSSIP_MSG_ID_LEN:  i64 = 32;
-const GOSSIP_SIG_LEN:     i64 = 64;
-const GOSSIP_MAX_PAYLOAD: i64 = 4096;
-const GOSSIP_MAX_MSG_IDS: i64 = 16;
-const GOSSIP_MAX_PEER_IP: i64 = 64;
-// Header: magic(1) + ver(1) + kind(1) + topic(32) + sender(32) = 67 bytes.
-const GOSSIP_MIN_BODY_LEN: i64 = 67;
-// Event: topic(32) + sender(32) + seq(8) + scope_sig(64) + pay_len(2) + payload(4096).
-const GOSSIP_MAX_EVENT_WIRE:   i64         = 4234;
-const GOSSIP_MAX_BODY_LEN:     i64         = GOSSIP_MIN_BODY_LEN + GOSSIP_MAX_EVENT_WIRE;
-const GOSSIP_MAX_FRAME_WIRE:   i64         = 4 + GOSSIP_MAX_BODY_LEN;
-const GOSSIP_MAX_STREAM_RX:    i64         = GOSSIP_MAX_FRAME_WIRE * 2;
-const GOSSIP_MAX_STREAM_DRAIN: i64         = 256;
-const GOSSIP_MAX_TTL:          u8          = 16;
-const GOSSIP_EVENT_SIGN_DOM:   const u8[:] = "iroh-gossip-event-v1";
-const GOSSIP_TOPIC_DOM:        const u8[:] = "iroh-gossip-topic-v1";
+// Upstream `iroh-gossip v0.103.0` framing constants and bounded ingress limits.
+const GOSSIP_STREAM_FLAG_HANDLES_CLOSE: u8          = 0x01;
+const GOSSIP_STREAM_HEADER_BYTES:       i64         = 33;
+const GOSSIP_MIN_HEADER_BYTES:          i64         = 32;
+const GOSSIP_TOPIC_LEN:                 i64         = 32;
+const GOSSIP_MSG_ID_LEN:                i64         = 32;
+const GOSSIP_SIG_LEN:                   i64         = 64;
+const GOSSIP_DEFAULT_MAX_MSG_SIZE:      i64         = 4096;
+const GOSSIP_MIN_MAX_MSG_SIZE:          i64         = 512;
+const GOSSIP_MAX_PAYLOAD:               i64         = 4032;
+const GOSSIP_MAX_FRAME_WIRE:            i64         = 4 + GOSSIP_DEFAULT_MAX_MSG_SIZE;
+const GOSSIP_MAX_TX_WIRE:               i64         = 4 + GOSSIP_STREAM_HEADER_BYTES + GOSSIP_MAX_FRAME_WIRE;
+const GOSSIP_MAX_STREAM_RX:             i64         = GOSSIP_MAX_FRAME_WIRE * 2;
+const GOSSIP_MAX_STREAM_DRAIN:          i64         = 256;
+const GOSSIP_MAX_TTL:                   u16         = 16;
+const GOSSIP_MAX_SHUFFLE_PEERS:         i64         = 16;
+const GOSSIP_MAX_DECODE_SHUFFLE:        i64         = 64;
+const GOSSIP_MAX_IHAVE_ITEMS:           i64         = 32;
+const GOSSIP_MAX_DECODE_IHAVES:         i64         = 256;
+const GOSSIP_MAX_PEER_DATA_BYTES:       i64         = 512;
+const GOSSIP_MAX_DIRECT_ADDRS:          i64         = 8;
+const GOSSIP_MAX_DECODE_ADDRS:          i64         = 32;
+const GOSSIP_MAX_RELAY_URL_BYTES:       i64         = 256;
+const GOSSIP_EVENT_SIGN_DOM:            const u8[:] = "iroh-gossip-event-v1";
+const GOSSIP_TOPIC_DOM:                 const u8[:] = "iroh-gossip-topic-v1";
 
-// Wire frame kind tags (`iroh-gossip/1` §2.1).
-const GOSSIP_TAG_JOIN:         u8 = 1;
-const GOSSIP_TAG_FORWARD_JOIN: u8 = 2;
-const GOSSIP_TAG_NEIGHBOR:     u8 = 3;
-const GOSSIP_TAG_DISCONNECT:   u8 = 4;
-const GOSSIP_TAG_GOSSIP_MSG:   u8 = 5;
-const GOSSIP_TAG_IHAVE:        u8 = 6;
-const GOSSIP_TAG_IWANT:        u8 = 7;
-const GOSSIP_TAG_GRAFT:        u8 = 8;
-const GOSSIP_TAG_PRUNE:        u8 = 9;
+// Outer `proto::topic::Message<PublicKey>` postcard variants.
+const GOSSIP_OUTER_SWARM:  u32 = 0;
+const GOSSIP_OUTER_GOSSIP: u32 = 1;
 
-// Application QUIC close error codes (`iroh-gossip/1` §4).
+// `proto::hyparview::Message<PublicKey>` postcard variants.
+const GOSSIP_HV_JOIN:          u32 = 0;
+const GOSSIP_HV_FORWARD_JOIN:  u32 = 1;
+const GOSSIP_HV_SHUFFLE:       u32 = 2;
+const GOSSIP_HV_SHUFFLE_REPLY: u32 = 3;
+const GOSSIP_HV_NEIGHBOR:      u32 = 4;
+const GOSSIP_HV_DISCONNECT:    u32 = 5;
+
+// `proto::hyparview::Priority` postcard variants (`High` = 0, `Low` = 1).
+const GOSSIP_PRIO_HIGH: u32 = 0;
+const GOSSIP_PRIO_LOW:  u32 = 1;
+
+// `proto::plumtree::Message` postcard variants.
+const GOSSIP_PT_GOSSIP: u32 = 0;
+const GOSSIP_PT_PRUNE:  u32 = 1;
+const GOSSIP_PT_GRAFT:  u32 = 2;
+const GOSSIP_PT_IHAVE:  u32 = 3;
+
+// `proto::plumtree::DeliveryScope` postcard variants.
+const GOSSIP_SCOPE_SWARM:     u32 = 0;
+const GOSSIP_SCOPE_NEIGHBORS: u32 = 1;
+
+// `std::net::SocketAddr` postcard enum variants.
+const GOSSIP_SOCK_V4: u32 = 0;
+const GOSSIP_SOCK_V6: u32 = 1;
+
+// Application QUIC close error codes (`iroh-gossip/1`).
 const GOSSIP_ERR_BAD_FRAME: u64 = 0x6001;
 const GOSSIP_ERR_OVERFLOW:  u64 = 0x6002;
 
-// Frame kinds exchanged on `/iroh-gossip/1` unidirectional QUIC streams.
+// Upstream message kinds carried inside `topic::Message<PublicKey>`.
 enum GossipFrameKind {
     Join,
     ForwardJoin,
+    Shuffle,
+    ShuffleReply,
     Neighbor,
     Disconnect,
     GossipMsg,
-    IHave,
-    IWant,
-    Graft,
     Prune,
+    Graft,
+    IHave,
 }
 
-// Neighbor request priority per HyParView §3.2 (`High` when active view is empty).
+// Neighbor request priority per `hyparview::Priority`.
 enum NeighborPriority {
-    Low,
     High,
+    Low,
 }
 
-// 32-byte BLAKE3 canonical message identifier (`H(domain || topic || sender || seq || payload)`).
+// Delivery scope per `plumtree::DeliveryScope`.
+enum GossipDeliveryScope {
+    Swarm,
+    Neighbors,
+}
+
+// 32-byte BLAKE3 message identifier matching `plumtree::MessageId::from_content`.
 struct GossipMsgId {
     bytes: u8[32] = [0; 32],
 }
 
-// Ed25519-signed topic event payload carried in `GossipMsg` frames.
+// Decoded `AddrInfo` peer address metadata serialized inside HyParView `PeerData`.
+struct GossipAddrInfo {
+    has_relay_url: bool                = false,
+    relay_url:     u8[..256]           = [],
+    direct_addrs:  ib::IpPortAddr[..8] = [],
+}
+
+// Peer identifier + optional serialized `AddrInfo` bytes (`proto::PeerInfo<PublicKey>`).
+struct GossipPeerInfo {
+    id:       ib::EndpointId = ib::EndpointId { .. },
+    has_data: bool           = false,
+    data:     u8[..512]      = [],
+}
+
+// Lazy push announcement item matching `plumtree::IHave`.
+struct GossipIHaveItem {
+    id:    GossipMsgId = GossipMsgId { .. },
+    round: u16         = 0,
+}
+
+// Optional Ed25519-signed application envelope helpers.
 struct GossipEventPayload {
     topic:     u8[32]         = [0; 32],
     sender:    ib::EndpointId = ib::EndpointId { .. },
@@ -84,21 +138,23 @@ struct GossipEventPayload {
     payload:   u8[..4096]     = [],
 }
 
-// Stack-bounded wire frame for all `iroh-gossip/1` HyParView and Plumtree messages.
+// Stack-bounded wire frame matching upstream `iroh-gossip v0.103.0` `topic::Message<PublicKey>`.
 struct GossipFrame {
-    kind:                  GossipFrameKind    = GossipFrameKind.Join,
-    topic:                 u8[32]             = [0; 32],
-    sender:                ib::EndpointId     = ib::EndpointId { .. },
-    ttl:                   u8                 = 0,
-    priority:              NeighborPriority   = NeighborPriority.Low,
-    wait_before_reconnect: bool               = false,
-    has_peer_addr:         bool               = false,
-    peer_ip:               u8[..64]           = [],
-    peer_port:             u16                = 0,
-    has_msg_id:            bool               = false,
-    msg_id:                GossipMsgId        = GossipMsgId { .. },
-    msg_ids:               GossipMsgId[..16]  = [],
-    event:                 GossipEventPayload = GossipEventPayload { .. },
+    kind:       GossipFrameKind       = GossipFrameKind.Join,
+    topic:      u8[32]                = [0; 32],
+    peer_info:  GossipPeerInfo        = GossipPeerInfo { .. },
+    origin:     ib::EndpointId        = ib::EndpointId { .. },
+    nodes:      GossipPeerInfo[..16]  = [],
+    ttl:        u16                   = 0,
+    priority:   NeighborPriority      = NeighborPriority.Low,
+    alive:      bool                  = false,
+    respond:    bool                  = false,
+    has_msg_id: bool                  = false,
+    msg_id:     GossipMsgId           = GossipMsgId { .. },
+    round:      u16                   = 0,
+    scope:      GossipDeliveryScope   = GossipDeliveryScope.Swarm,
+    content:    u8[..4096]            = [],
+    ihaves:     GossipIHaveItem[..32] = [],
 }
 
 // Derives a domain-separated 32-byte topic identifier from a UTF-8 label via BLAKE3 KDF.
@@ -106,36 +162,12 @@ fn gossip_topic_from_name(name: const u8[:]) -> u8[32] {
     return core::blake3_derive_key(GOSSIP_TOPIC_DOM, name);
 }
 
-fn gossip_frame_kind_to_byte(kind: GossipFrameKind) -> u8 {
-    return match kind {
-        Join => GOSSIP_TAG_JOIN,
-        ForwardJoin => GOSSIP_TAG_FORWARD_JOIN,
-        Neighbor => GOSSIP_TAG_NEIGHBOR,
-        Disconnect => GOSSIP_TAG_DISCONNECT,
-        GossipMsg => GOSSIP_TAG_GOSSIP_MSG,
-        IHave => GOSSIP_TAG_IHAVE,
-        IWant => GOSSIP_TAG_IWANT,
-        Graft => GOSSIP_TAG_GRAFT,
-        Prune => GOSSIP_TAG_PRUNE,
-    };
+// Computes the canonical upstream `plumtree::MessageId` (`blake3::hash(content)`).
+fn gossip_content_msg_id(content: const u8[:]) -> GossipMsgId {
+    return GossipMsgId { bytes: core::blake3(content) };
 }
 
-// Parses a wire kind tag into `GossipFrameKind`, rejecting unknown tags.
-//
-// Example:
-//   gossip_frame_kind_from_byte(5) -> GossipFrameKind.GossipMsg, true
-fn gossip_frame_kind_from_byte(tag: u8) -> GossipFrameKind, bool {
-    if tag == GOSSIP_TAG_JOIN { return GossipFrameKind.Join, true; }
-    if tag == GOSSIP_TAG_FORWARD_JOIN { return GossipFrameKind.ForwardJoin, true; }
-    if tag == GOSSIP_TAG_NEIGHBOR { return GossipFrameKind.Neighbor, true; }
-    if tag == GOSSIP_TAG_DISCONNECT { return GossipFrameKind.Disconnect, true; }
-    if tag == GOSSIP_TAG_GOSSIP_MSG { return GossipFrameKind.GossipMsg, true; }
-    if tag == GOSSIP_TAG_IHAVE { return GossipFrameKind.IHave, true; }
-    if tag == GOSSIP_TAG_IWANT { return GossipFrameKind.IWant, true; }
-    if tag == GOSSIP_TAG_GRAFT { return GossipFrameKind.Graft, true; }
-    if tag == GOSSIP_TAG_PRUNE { return GossipFrameKind.Prune, true; }
-    return GossipFrameKind.Join, false;
-}
+// ---- Optional Ed25519 Signed Event Helpers ---------------------------------
 
 // Builds the domain-separated canonical signable transcript for a gossip event.
 fn gossip_build_event_signable<B>(
@@ -162,7 +194,7 @@ fn gossip_build_event_signable<B>(
     return true;
 }
 
-// Computes the canonical 32-byte BLAKE3 message ID for `(topic, sender, seq, payload)`.
+// Computes the canonical 32-byte BLAKE3 digest for signed `(topic, sender, seq, payload)`.
 fn gossip_compute_msg_id(
     topic:   const u8[32]&,
     sender:  const ib::EndpointId&,
@@ -249,20 +281,8 @@ fn read_gossip_fixed32(cur: core::ByteCursor&) -> u8[32], bool {
     let raw, ok = core::read_bytes(cur, GOSSIP_TOPIC_LEN);
     guard ok && raw.len == GOSSIP_TOPIC_LEN else { return [0; 32], false; }
     var out: u8[32] = [0; 32];
-    for i in GOSSIP_TOPIC_LEN {
-        out[i] = raw[i];
-    }
+    for i in GOSSIP_TOPIC_LEN { out[i] = raw[i]; }
     return out, true;
-}
-
-// Reads and validates a 32-byte Ed25519 `EndpointId` from `cur`.
-//
-// Example:
-//   read_gossip_endpoint_id(cur) -> id, true
-fn read_gossip_endpoint_id(cur: core::ByteCursor&) -> ib::EndpointId, bool {
-    let raw, ok = core::read_bytes(cur, GOSSIP_TOPIC_LEN);
-    guard ok && raw.len == GOSSIP_TOPIC_LEN else { return ib::EndpointId { .. }, false; }
-    return ib::parse_endpoint_id_bytes(raw);
 }
 
 // Reads a 64-byte Ed25519 signature from `cur`, returning `false` on EOF.
@@ -273,9 +293,7 @@ fn read_gossip_sig64(cur: core::ByteCursor&) -> u8[64], bool {
     let raw, ok = core::read_bytes(cur, GOSSIP_SIG_LEN);
     guard ok && raw.len == GOSSIP_SIG_LEN else { return [0; 64], false; }
     var sig: u8[64] = [0; 64];
-    for i in GOSSIP_SIG_LEN {
-        sig[i] = raw[i];
-    }
+    for i in GOSSIP_SIG_LEN { sig[i] = raw[i]; }
     return sig, true;
 }
 
@@ -299,12 +317,13 @@ fn decode_gossip_event_payload(
     let rest = src[saved_idx..];
     var cur = core::cursor_from(rest);
     let topic, ok_t = read_gossip_fixed32(cur);
-    let sender, ok_s = read_gossip_endpoint_id(cur);
+    let id_raw, ok_s = read_gossip_fixed32(cur);
     let seq_raw, ok_q = core::read_bytes(cur, 8);
     let sig, ok_g = read_gossip_sig64(cur);
     let plen, ok_l = core::read_u16(cur);
+    let sender, ok_pk = ib::parse_endpoint_id_bytes(id_raw[..]);
     let seq = core::read_be_u64(seq_raw, 0);
-    guard ok_t && ok_s && ok_q && ok_g && ok_l && seq > 0 else { return false; }
+    guard ok_t && ok_s && ok_pk && ok_q && ok_g && ok_l && seq > 0 else { return false; }
     guard plen <= GOSSIP_MAX_PAYLOAD else { return false; }
     let pslice, ok_p = core::read_bytes(cur, plen);
     guard ok_p else { return false; }
@@ -319,328 +338,652 @@ fn decode_gossip_event_payload(
     return true;
 }
 
-fn put_gossip_peer_addr(b: core::ByteBuilder&, frame: const GossipFrame&) -> bool {
-    if !frame.has_peer_addr {
-        core::put_u8(b, 0);
-        return true;
-    }
-    guard frame.peer_ip.len > 0 && frame.peer_ip.len <= GOSSIP_MAX_PEER_IP
-        && frame.peer_port > 0 else {
-        return false;
-    }
-    core::put_u8(b, 1);
-    core::put_u8(b, frame.peer_ip.len as u8);
-    core::put_bytes(b, frame.peer_ip[..]);
-    core::put_u16(b, frame.peer_port);
-    return true;
+// ---- StreamHeader & AddrInfo (`PeerData`) Wire Codecs ----------------------
+
+// Reads the 4-byte BE frame length prefix without advancing `buf`.
+//
+// Example:
+//   peek_gossip_body_len(buf) -> 33, true
+fn peek_gossip_body_len(
+    buf:          const u8[:],
+    max_msg_size: i64 = GOSSIP_DEFAULT_MAX_MSG_SIZE,
+) -> i64, bool {
+    guard buf.len >= 4 && max_msg_size >= GOSSIP_MIN_MAX_MSG_SIZE else { return 0, false; }
+    let blen = core::read_be_u32(buf, 0) as i64;
+    guard blen > 0 && blen <= max_msg_size else { return 0, false; }
+    return blen, true;
 }
 
-fn put_gossip_msg_ids(b: core::ByteBuilder&, ids: const GossipMsgId[..16]&) -> bool {
-    guard ids.len > 0 && ids.len <= GOSSIP_MAX_MSG_IDS else { return false; }
-    core::put_u8(b, ids.len as u8);
-    for &id in ids {
-        core::put_bytes(b, id.bytes[..]);
-    }
-    return true;
-}
-
-fn put_gossip_forward_join(b: core::ByteBuilder&, frame: const GossipFrame&) -> bool {
-    guard frame.ttl <= GOSSIP_MAX_TTL else { return false; }
-    core::put_u8(b, frame.ttl);
-    return put_gossip_peer_addr(b, frame);
-}
-
-fn put_gossip_neighbor(b: core::ByteBuilder&, frame: const GossipFrame&) -> bool {
-    let p_byte: u8 = if frame.priority == NeighborPriority.High { 1 } else { 0 };
-    core::put_u8(b, p_byte);
-    return put_gossip_peer_addr(b, frame);
-}
-
-fn put_gossip_graft(b: core::ByteBuilder&, frame: const GossipFrame&) -> bool {
-    core::put_u8(b, if frame.has_msg_id { 1 } else { 0 });
-    if frame.has_msg_id { core::put_bytes(b, frame.msg_id.bytes[..]); }
-    return true;
-}
-
-fn build_gossip_frame_body(frame: const GossipFrame&, b: core::ByteBuilder&) -> bool {
-    core::put_u8(b, GOSSIP_WIRE_MAGIC);
-    core::put_u8(b, GOSSIP_WIRE_VER);
-    core::put_u8(b, gossip_frame_kind_to_byte(frame.kind));
-    core::put_bytes(b, frame.topic[..]);
-    core::put_bytes(b, frame.sender.bytes[..]);
-
-    match frame.kind {
-        Join => { return put_gossip_peer_addr(b, frame); },
-        ForwardJoin => { return put_gossip_forward_join(b, frame); },
-        Neighbor => { return put_gossip_neighbor(b, frame); },
-        Disconnect => {
-            core::put_u8(b, if frame.wait_before_reconnect { 1 } else { 0 });
-            return true;
-        },
-        GossipMsg => {
-            guard core::ct_eq_bytes(frame.topic[..], frame.event.topic[..]) else { return false; }
-            return encode_gossip_event_payload(frame.event, b.buf);
-        },
-        IHave => { return put_gossip_msg_ids(b, frame.msg_ids); },
-        IWant => { return put_gossip_msg_ids(b, frame.msg_ids); },
-        Graft => { return put_gossip_graft(b, frame); },
-        Prune => { return true; },
-    }
-}
-
-// Encodes `frame` as `[u32 BE body_len][body]` into `out`, rolling back `out` on failure.
-fn encode_gossip_frame<B>(frame: const GossipFrame&, out: B&) -> bool {
-    var b = core::builder_init();
-    guard build_gossip_frame_body(frame, b) else { return false; }
-    guard b.buf.len >= GOSSIP_MIN_BODY_LEN && b.buf.len <= GOSSIP_MAX_BODY_LEN else {
-        return false;
-    }
+// Encodes upstream `StreamHeader` (`u32_be + topic[32] + optional HANDLES_CLOSE byte`).
+fn encode_gossip_stream_header<B>(
+    topic:         const u8[32]&,
+    handles_close: bool,
+    out:           B&,
+) -> bool {
     let mark = out.len;
     var committed = false;
     defer if !committed { out.resize(mark); };
 
-    var len_hdr: u8[4] = [0; 4];
-    core::write_be_u32_at(len_hdr[..], 0, b.buf.len as u32);
-    guard out.try_append(len_hdr[..]) && out.try_append(b.buf[..]) else { return false; }
-    committed = true;
-    return true;
-}
-
-// Reads `[ip_len(1), ip, port(2)]` from `cur` into `out`.
-//
-// Example:
-//   read_gossip_present_peer_addr(cur, frame) -> true
-fn read_gossip_present_peer_addr(cur: core::ByteCursor&, out: GossipFrame&) -> bool {
-    let ip_len, ok_il = core::read_u8(cur);
-    guard ok_il && ip_len > 0 && ip_len <= GOSSIP_MAX_PEER_IP else { return false; }
-    let ip_slice, ok_ip = core::read_bytes(cur, ip_len);
-    let port, ok_p = core::read_u16(cur);
-    guard ok_ip && ok_p && port > 0 else { return false; }
-    out.has_peer_addr = true;
-    out.peer_port = port;
-    return out.peer_ip.try_set(ip_slice);
-}
-
-// Decodes optional `[has_addr(1), ip_len(1), ip, port(2)]` from `src[idx..]`.
-//
-// Example:
-//   decode_gossip_peer_addr(body, idx, frame) -> true
-fn decode_gossip_peer_addr(src: const u8[:], idx: i64&, out: GossipFrame&) -> bool {
-    let saved_idx = idx;
-    var committed = false;
-    defer if !committed { idx = saved_idx; };
-
-    guard saved_idx >= 0 && saved_idx <= src.len else { return false; }
-    let rest = src[saved_idx..];
-    var cur = core::cursor_from(rest);
-    let has_b, ok_h = core::read_u8(cur);
-    guard ok_h && has_b <= 1 else { return false; }
-    if has_b == 0 {
-        out.has_peer_addr = false;
-        out.peer_ip.clear();
-        out.peer_port = 0;
+    let body_len: i64 = if handles_close {
+        GOSSIP_STREAM_HEADER_BYTES
     } else {
-        guard read_gossip_present_peer_addr(cur, out) else { return false; }
+        GOSSIP_MIN_HEADER_BYTES
+    };
+    var hdr_len: u8[4] = [0; 4];
+    core::write_be_u32_at(hdr_len[..], 0, body_len as u32);
+    guard out.try_append(hdr_len[..]) && out.try_append(topic[..]) else { return false; }
+    if handles_close {
+        guard out.try_push(GOSSIP_STREAM_FLAG_HANDLES_CLOSE) else { return false; }
     }
-    idx = saved_idx + (rest.len - core::cursor_len(cur));
     committed = true;
     return true;
 }
 
-// Decodes `[count(1), msg_id_0(32)...]` (`1..16`) from `src[idx..]` into `out.msg_ids`.
+// Decodes upstream `StreamHeader` from `raw[idx..]`, advancing `idx` or rolling back on error.
 //
 // Example:
-//   decode_gossip_msg_ids(body, idx, frame) -> true
-fn decode_gossip_msg_ids(src: const u8[:], idx: i64&, out: GossipFrame&) -> bool {
+//   decode_gossip_stream_header_cursor(wire, idx, topic, handles_close) -> true
+fn decode_gossip_stream_header_cursor(
+    raw:               const u8[:],
+    idx:               i64&,
+    out_topic:         u8[32]&,
+    out_handles_close: bool&,
+    max_msg_size:      i64 = GOSSIP_DEFAULT_MAX_MSG_SIZE,
+) -> bool {
     let saved_idx = idx;
     var committed = false;
     defer if !committed {
         idx = saved_idx;
-        out.msg_ids.clear();
+        out_topic = [0; 32];
+        out_handles_close = false;
     };
 
-    guard saved_idx >= 0 && saved_idx <= src.len else { return false; }
-    let rest = src[saved_idx..];
-    var cur = core::cursor_from(rest);
-    let cnt, ok_c = core::read_u8(cur);
-    guard ok_c && cnt > 0 && cnt <= GOSSIP_MAX_MSG_IDS else { return false; }
-    out.msg_ids.clear();
-    let n_ids: i64 = cnt;
-    for _ in n_ids {
-        let mid_bytes, ok_m = read_gossip_fixed32(cur);
-        guard ok_m else { return false; }
-        guard out.msg_ids.try_push(GossipMsgId { bytes: mid_bytes }) else { return false; }
+    guard saved_idx >= 0 && saved_idx <= raw.len else { return false; }
+    let rest = raw[saved_idx..];
+    let blen, ok_len = peek_gossip_body_len(rest, max_msg_size);
+    guard ok_len && blen >= GOSSIP_MIN_HEADER_BYTES && rest.len >= 4 && blen <= rest.len - 4 else {
+        return false;
     }
-    idx = saved_idx + (rest.len - core::cursor_len(cur));
+    let body = rest[4..4 + blen];
+    for i in GOSSIP_TOPIC_LEN { out_topic[i] = body[i]; }
+    out_handles_close = body.len > GOSSIP_MIN_HEADER_BYTES
+        && (body[GOSSIP_MIN_HEADER_BYTES] & GOSSIP_STREAM_FLAG_HANDLES_CLOSE) != 0;
+    idx = saved_idx + 4 + blen;
     committed = true;
     return true;
 }
 
-// Decodes the 67-byte fixed gossip frame header from `body[idx..]`, rolling back on error.
-//
-// Example:
-//   decode_gossip_frame_header(body, idx, frame) -> true
-fn decode_gossip_frame_header(body: const u8[:], idx: i64&, out: GossipFrame&) -> bool {
-    let saved_idx = idx;
-    var committed = false;
-    defer if !committed { idx = saved_idx; };
-
-    guard saved_idx >= 0 && saved_idx <= body.len else { return false; }
-    let rest = body[saved_idx..];
-    var cur = core::cursor_from(rest);
-    let magic, ok_m = core::read_u8(cur);
-    let ver, ok_v = core::read_u8(cur);
-    let tag, ok_k = core::read_u8(cur);
-    guard ok_m && ok_v && ok_k else { return false; }
-    guard magic == GOSSIP_WIRE_MAGIC && ver == GOSSIP_WIRE_VER else { return false; }
-    let kind, ok_kind = gossip_frame_kind_from_byte(tag);
-    guard ok_kind else { return false; }
-
-    let topic, ok_t = read_gossip_fixed32(cur);
-    let sender, ok_s = read_gossip_endpoint_id(cur);
-    guard ok_t && ok_s else { return false; }
-
-    out.kind = kind;
-    out.topic = topic;
-    out.sender = sender;
-    idx = saved_idx + (rest.len - core::cursor_len(cur));
-    committed = true;
-    return true;
+fn encode_postcard_socket_addr<B>(addr: const ib::IpPortAddr&, out: B&) -> bool {
+    let is_v4 = addr.ip.family == core::IpFamily.V4;
+    let is_v6 = addr.ip.family == core::IpFamily.V6;
+    guard is_v4 || is_v6 else { return false; }
+    let tag: u32 = if is_v4 { GOSSIP_SOCK_V4 } else { GOSSIP_SOCK_V6 };
+    guard encode_postcard_enum_tag(tag, out) else { return false; }
+    let alen: i64 = if is_v4 { 4 } else { 16 };
+    guard out.try_append(addr.ip.bytes[..alen]) else { return false; }
+    return ir::encode_postcard_uvarint(addr.port as u64, out);
 }
 
-// Decodes `ForwardJoin` TTL and optional peer address from `body[idx..]`.
-//
-// Example:
-//   decode_gossip_forward_join(body, idx, frame) -> true
-fn decode_gossip_forward_join(body: const u8[:], idx: i64&, out: GossipFrame&) -> bool {
-    let saved_idx = idx;
+// Encodes upstream `address_lookup::AddrInfo` (`relay_url` + `direct_addresses`) into `out`.
+fn encode_gossip_peer_data<B>(info: const GossipAddrInfo&, out: B&) -> bool {
+    let mark = out.len;
     var committed = false;
-    defer if !committed { idx = saved_idx; };
-    guard saved_idx >= 0 && saved_idx < body.len else { return false; }
-    var cur = core::cursor_from(body[saved_idx..]);
-    let ttl, ok_t = core::read_u8(cur);
-    guard ok_t && ttl <= GOSSIP_MAX_TTL else { return false; }
-    out.ttl = ttl;
-    idx = saved_idx + 1;
-    guard decode_gossip_peer_addr(body, idx, out) else { return false; }
-    committed = true;
-    return true;
-}
+    defer if !committed { out.resize(mark); };
 
-// Decodes `Neighbor` priority and optional peer address from `body[idx..]`.
-//
-// Example:
-//   decode_gossip_neighbor(body, idx, frame) -> true
-fn decode_gossip_neighbor(body: const u8[:], idx: i64&, out: GossipFrame&) -> bool {
-    let saved_idx = idx;
-    var committed = false;
-    defer if !committed { idx = saved_idx; };
-    guard saved_idx >= 0 && saved_idx < body.len else { return false; }
-    var cur = core::cursor_from(body[saved_idx..]);
-    let p_b, ok_p = core::read_u8(cur);
-    guard ok_p && p_b <= 1 else { return false; }
-    out.priority = if p_b == 1 { NeighborPriority.High } else { NeighborPriority.Low };
-    idx = saved_idx + 1;
-    guard decode_gossip_peer_addr(body, idx, out) else { return false; }
-    committed = true;
-    return true;
-}
-
-// Decodes `Disconnect` reconnect flag from `body[idx..]`.
-//
-// Example:
-//   decode_gossip_disconnect(body, idx, frame) -> true
-fn decode_gossip_disconnect(body: const u8[:], idx: i64&, out: GossipFrame&) -> bool {
-    let saved_idx = idx;
-    guard saved_idx >= 0 && saved_idx < body.len else { return false; }
-    var cur = core::cursor_from(body[saved_idx..]);
-    let w_b, ok_w = core::read_u8(cur);
-    guard ok_w && w_b <= 1 else { return false; }
-    out.wait_before_reconnect = w_b == 1;
-    idx = saved_idx + 1;
-    return true;
-}
-
-// Decodes `Graft` optional `msg_id` from `body[idx..]`.
-//
-// Example:
-//   decode_gossip_graft(body, idx, frame) -> true
-fn decode_gossip_graft(body: const u8[:], idx: i64&, out: GossipFrame&) -> bool {
-    let saved_idx = idx;
-    var committed = false;
-    defer if !committed { idx = saved_idx; };
-    guard saved_idx >= 0 && saved_idx < body.len else { return false; }
-    var cur = core::cursor_from(body[saved_idx..]);
-    let has_b, ok_h = core::read_u8(cur);
-    guard ok_h && has_b <= 1 else { return false; }
-    out.has_msg_id = has_b == 1;
-    var next_idx = saved_idx + 1;
-    if out.has_msg_id {
-        let mid, ok_m = read_gossip_fixed32(cur);
-        guard ok_m else { return false; }
-        out.msg_id = GossipMsgId { bytes: mid };
-        next_idx += GOSSIP_MSG_ID_LEN;
+    if info.has_relay_url && info.relay_url.len > 0 {
+        guard info.relay_url.len <= GOSSIP_MAX_RELAY_URL_BYTES else { return false; }
+        guard out.try_push(1) && encode_postcard_bytes(info.relay_url[..], out) else {
+            return false;
+        }
+    } else {
+        guard out.try_push(0) else { return false; }
     }
-    idx = next_idx;
+    guard ir::encode_postcard_uvarint(info.direct_addrs.len as u64, out) else { return false; }
+    for &addr in info.direct_addrs {
+        guard encode_postcard_socket_addr(addr, out) else { return false; }
+    }
     committed = true;
     return true;
 }
 
-// Decodes kind-specific wire fields from `body[idx..]` into `out`, rolling back `idx` on error.
+// Decodes one Postcard `SocketAddr` (`V4` or `V6`) at `idx`, rolling back on failure.
 //
 // Example:
-//   decode_gossip_frame_variant(body, idx, frame) -> true
-fn decode_gossip_frame_variant(body: const u8[:], idx: i64&, out: GossipFrame&) -> bool {
-    let saved_idx = idx;
+//   decode_postcard_socket_addr_cursor(raw, idx, addr) -> true
+fn decode_postcard_socket_addr_cursor(
+    raw: const u8[:],
+    idx: i64&,
+    out: ib::IpPortAddr&,
+) -> bool {
+    let saved = idx;
     var committed = false;
-    defer if !committed { idx = saved_idx; };
+    defer if !committed { idx = saved; out = ib::IpPortAddr { .. }; };
 
-    guard saved_idx >= 0 && saved_idx <= body.len else { return false; }
-    var ok = false;
-    match out.kind {
-        Join => { ok = decode_gossip_peer_addr(body, idx, out); },
-        ForwardJoin => { ok = decode_gossip_forward_join(body, idx, out); },
-        Neighbor => { ok = decode_gossip_neighbor(body, idx, out); },
-        Disconnect => { ok = decode_gossip_disconnect(body, idx, out); },
-        GossipMsg => {
-            ok = decode_gossip_event_payload(body, idx, out.event)
-                && core::ct_eq_bytes(out.topic[..], out.event.topic[..]);
-        },
-        IHave => { ok = decode_gossip_msg_ids(body, idx, out); },
-        IWant => { ok = decode_gossip_msg_ids(body, idx, out); },
-        Graft => { ok = decode_gossip_graft(body, idx, out); },
-        Prune => { ok = true; },
+    let tag, ok_t = decode_postcard_enum_tag_cursor(raw, idx);
+    guard ok_t && (tag == GOSSIP_SOCK_V4 || tag == GOSSIP_SOCK_V6) else { return false; }
+    let alen: i64 = if tag == GOSSIP_SOCK_V4 { 4 } else { 16 };
+    guard idx >= 0 && idx <= raw.len && alen <= raw.len - idx else { return false; }
+    var ip = core::IpAddr {
+        family: if tag == GOSSIP_SOCK_V4 { core::IpFamily.V4 } else { core::IpFamily.V6 },
+        ..
+    };
+    for i in alen { ip.bytes[i] = raw[idx + i]; }
+    idx += alen;
+
+    let port_u64, ok_p = ir::decode_postcard_uvarint_cursor(raw, idx);
+    guard ok_p && port_u64 <= 65535 else { return false; }
+    out = ib::IpPortAddr { ip: ip, port: port_u64 as u16 };
+    committed = true;
+    return true;
+}
+
+// Decodes upstream `address_lookup::AddrInfo` bytes (`PeerData`) into `out`.
+//
+// Example:
+//   decode_gossip_peer_data(raw_bytes, info) -> true
+fn decode_gossip_peer_data(raw: const u8[:], out: GossipAddrInfo&) -> bool {
+    out = GossipAddrInfo { .. };
+    if raw.len == 0 { return true; }
+    guard raw.len <= GOSSIP_MAX_PEER_DATA_BYTES else { return false; }
+    var idx: i64 = 0;
+    guard raw[idx] <= 1 else { return false; }
+    let has_relay = raw[idx] == 1;
+    idx += 1;
+    if has_relay {
+        var r_off: i64 = 0;
+        var r_len: i64 = 0;
+        guard decode_postcard_bytes_cursor(raw, idx, r_off, r_len) else { return false; }
+        guard r_len <= GOSSIP_MAX_RELAY_URL_BYTES && r_off + r_len <= raw.len else { return false; }
+        out.has_relay_url = true;
+        guard out.relay_url.try_set(raw[r_off..r_off + r_len]) else { return false; }
     }
+    let cnt, ok_c = ir::decode_postcard_uvarint_cursor(raw, idx);
+    guard ok_c && cnt <= (GOSSIP_MAX_DECODE_ADDRS as u64) else { return false; }
+    for _ in (cnt as i64) {
+        var addr = ib::IpPortAddr { .. };
+        guard decode_postcard_socket_addr_cursor(raw, idx, addr) else {
+            out = GossipAddrInfo { .. };
+            return false;
+        }
+        if out.direct_addrs.len < GOSSIP_MAX_DIRECT_ADDRS {
+            let _ = out.direct_addrs.try_push(addr);
+        }
+    }
+    guard idx == raw.len else { out = GossipAddrInfo { .. }; return false; }
+    return true;
+}
+
+// ---- `topic::Message<PublicKey>` Postcard Encode Helpers -------------------
+
+fn put_postcard_option_data<B>(has_data: bool, data: const u8[:], out: B&) -> bool {
+    if !has_data { return out.try_push(0); }
+    guard data.len <= GOSSIP_MAX_PEER_DATA_BYTES else { return false; }
+    return out.try_push(1) && encode_postcard_bytes(data, out);
+}
+
+fn put_postcard_peer_info<B>(p: const GossipPeerInfo&, out: B&) -> bool {
+    guard out.try_append(p.id.bytes[..]) else { return false; }
+    return put_postcard_option_data(p.has_data, p.data[..], out);
+}
+
+fn put_postcard_peer_info_vec<B>(nodes: const GossipPeerInfo[..16]&, out: B&) -> bool {
+    guard nodes.len <= GOSSIP_MAX_SHUFFLE_PEERS else { return false; }
+    guard ir::encode_postcard_uvarint(nodes.len as u64, out) else { return false; }
+    for &p in nodes {
+        guard put_postcard_peer_info(p, out) else { return false; }
+    }
+    return true;
+}
+
+fn build_hyparview_tail_body<B>(frame: const GossipFrame&, out: B&) -> bool {
+    if frame.kind == GossipFrameKind.ShuffleReply {
+        return encode_postcard_enum_tag(GOSSIP_HV_SHUFFLE_REPLY, out)
+            && put_postcard_peer_info_vec(frame.nodes, out);
+    }
+    if frame.kind == GossipFrameKind.Neighbor {
+        let ptag = if frame.priority == NeighborPriority.High { GOSSIP_PRIO_HIGH } else { GOSSIP_PRIO_LOW };
+        return encode_postcard_enum_tag(GOSSIP_HV_NEIGHBOR, out)
+            && encode_postcard_enum_tag(ptag, out)
+            && put_postcard_option_data(frame.peer_info.has_data, frame.peer_info.data[..], out);
+    }
+    return encode_postcard_enum_tag(GOSSIP_HV_DISCONNECT, out)
+        && out.try_push(if frame.alive { 1 } else { 0 })
+        && out.try_push(if frame.respond { 1 } else { 0 });
+}
+
+fn build_hyparview_msg_body<B>(frame: const GossipFrame&, out: B&) -> bool {
+    guard encode_postcard_enum_tag(GOSSIP_OUTER_SWARM, out) else { return false; }
+    if frame.kind == GossipFrameKind.Join {
+        return encode_postcard_enum_tag(GOSSIP_HV_JOIN, out)
+            && put_postcard_option_data(frame.peer_info.has_data, frame.peer_info.data[..], out);
+    }
+    if frame.kind == GossipFrameKind.ForwardJoin {
+        return encode_postcard_enum_tag(GOSSIP_HV_FORWARD_JOIN, out)
+            && put_postcard_peer_info(frame.peer_info, out)
+            && ir::encode_postcard_uvarint(frame.ttl as u64, out);
+    }
+    if frame.kind == GossipFrameKind.Shuffle {
+        return encode_postcard_enum_tag(GOSSIP_HV_SHUFFLE, out)
+            && out.try_append(frame.origin.bytes[..])
+            && put_postcard_peer_info_vec(frame.nodes, out)
+            && ir::encode_postcard_uvarint(frame.ttl as u64, out);
+    }
+    return build_hyparview_tail_body(frame, out);
+}
+
+fn put_plumtree_gossip_body<B>(frame: const GossipFrame&, out: B&) -> bool {
+    guard frame.content.len <= GOSSIP_MAX_PAYLOAD else { return false; }
+    let expected = gossip_content_msg_id(frame.content[..]);
+    let mid = if core::ct_eq_bytes(frame.msg_id.bytes[..], expected.bytes[..]) {
+        frame.msg_id
+    } else {
+        expected
+    };
+    guard encode_postcard_enum_tag(GOSSIP_PT_GOSSIP, out)
+        && out.try_append(mid.bytes[..])
+        && encode_postcard_bytes(frame.content[..], out) else {
+        return false;
+    }
+    if frame.scope == GossipDeliveryScope.Neighbors {
+        return encode_postcard_enum_tag(GOSSIP_SCOPE_NEIGHBORS, out);
+    }
+    return encode_postcard_enum_tag(GOSSIP_SCOPE_SWARM, out)
+        && ir::encode_postcard_uvarint(frame.round as u64, out);
+}
+
+fn put_plumtree_ihave_body<B>(ihaves: const GossipIHaveItem[..32]&, out: B&) -> bool {
+    guard ihaves.len > 0 && ihaves.len <= GOSSIP_MAX_IHAVE_ITEMS else { return false; }
+    guard encode_postcard_enum_tag(GOSSIP_PT_IHAVE, out)
+        && ir::encode_postcard_uvarint(ihaves.len as u64, out) else {
+        return false;
+    }
+    for &item in ihaves {
+        guard out.try_append(item.id.bytes[..])
+            && ir::encode_postcard_uvarint(item.round as u64, out) else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn build_plumtree_msg_body<B>(frame: const GossipFrame&, out: B&) -> bool {
+    guard encode_postcard_enum_tag(GOSSIP_OUTER_GOSSIP, out) else { return false; }
+    if frame.kind == GossipFrameKind.GossipMsg {
+        return put_plumtree_gossip_body(frame, out);
+    }
+    if frame.kind == GossipFrameKind.Prune {
+        return encode_postcard_enum_tag(GOSSIP_PT_PRUNE, out);
+    }
+    if frame.kind == GossipFrameKind.Graft {
+        guard encode_postcard_enum_tag(GOSSIP_PT_GRAFT, out) else { return false; }
+        if frame.has_msg_id {
+            guard out.try_push(1) && out.try_append(frame.msg_id.bytes[..]) else { return false; }
+        } else {
+            guard out.try_push(0) else { return false; }
+        }
+        return ir::encode_postcard_uvarint(frame.round as u64, out);
+    }
+    return put_plumtree_ihave_body(frame.ihaves, out);
+}
+
+fn build_gossip_msg_body(frame: const GossipFrame&, out: u8[>..]&) -> bool {
+    out.clear();
+    if frame.kind == GossipFrameKind.GossipMsg || frame.kind == GossipFrameKind.Prune ||
+        frame.kind == GossipFrameKind.Graft || frame.kind == GossipFrameKind.IHave {
+        return build_plumtree_msg_body(frame, out);
+    }
+    return build_hyparview_msg_body(frame, out);
+}
+
+// Encodes `frame` as `[u32_be body_len][postcard(topic::Message)]` into `out`.
+fn encode_gossip_frame<B>(
+    frame:        const GossipFrame&,
+    out:          B&,
+    max_msg_size: i64 = GOSSIP_DEFAULT_MAX_MSG_SIZE,
+) -> bool {
+    guard max_msg_size >= GOSSIP_MIN_MAX_MSG_SIZE else { return false; }
+    var body: u8[>..] = [];
+    guard build_gossip_msg_body(frame, body) else { return false; }
+    guard body.len > 0 && body.len < max_msg_size else { return false; }
+
+    let mark = out.len;
+    var committed = false;
+    defer if !committed { out.resize(mark); };
+    var hdr: u8[4] = [0; 4];
+    core::write_be_u32_at(hdr[..], 0, body.len as u32);
+    guard out.try_append(hdr[..]) && out.try_append(body[..]) else { return false; }
+    committed = true;
+    return true;
+}
+
+// ---- `topic::Message<PublicKey>` Postcard Decode Helpers -------------------
+
+// Reads and validates a 32-byte Ed25519 `EndpointId` at `idx`.
+//
+// Example:
+//   decode_gossip_endpoint_id_cursor(body, idx, out_id) -> true
+fn decode_gossip_endpoint_id_cursor(
+    body: const u8[:],
+    idx:  i64&,
+    out:  ib::EndpointId&,
+) -> bool {
+    guard idx >= 0 && idx <= body.len && GOSSIP_TOPIC_LEN <= body.len - idx else { return false; }
+    let id, ok = ib::parse_endpoint_id_bytes(body[idx..idx + GOSSIP_TOPIC_LEN]);
     guard ok else { return false; }
+    out = id;
+    idx += GOSSIP_TOPIC_LEN;
+    return true;
+}
+
+// Reads a 32-byte `GossipMsgId` at `idx`.
+//
+// Example:
+//   decode_gossip_msg_id_cursor(body, idx, mid) -> true
+fn decode_gossip_msg_id_cursor(body: const u8[:], idx: i64&, out: GossipMsgId&) -> bool {
+    guard idx >= 0 && idx <= body.len && GOSSIP_MSG_ID_LEN <= body.len - idx else { return false; }
+    for i in GOSSIP_MSG_ID_LEN { out.bytes[i] = body[idx + i]; }
+    idx += GOSSIP_MSG_ID_LEN;
+    return true;
+}
+
+// Decodes `Option<PeerData>` at `idx` into `(has_data, data)`.
+//
+// Example:
+//   decode_gossip_opt_data_cursor(body, idx, has_d, d_buf) -> true
+fn decode_gossip_opt_data_cursor(
+    body:     const u8[:],
+    idx:      i64&,
+    has_data: bool&,
+    out_data: u8[..512]&,
+) -> bool {
+    let saved = idx;
+    var committed = false;
+    defer if !committed { idx = saved; has_data = false; out_data.clear(); };
+
+    guard idx >= 0 && idx < body.len && body[idx] <= 1 else { return false; }
+    has_data = body[idx] == 1;
+    idx += 1;
+    out_data.clear();
+    if has_data {
+        var off:  i64 = 0;
+        var dlen: i64 = 0;
+        guard decode_postcard_bytes_cursor(body, idx, off, dlen) else { return false; }
+        guard dlen <= GOSSIP_MAX_PEER_DATA_BYTES && off + dlen <= body.len else { return false; }
+        guard out_data.try_set(body[off..off + dlen]) else { return false; }
+    }
     committed = true;
     return true;
 }
 
-// Decodes a complete gossip frame body into `out`, resetting `out` on failure.
+// Decodes `PeerInfo<PublicKey>` (`id + Option<PeerData>`) at `idx`.
 //
 // Example:
-//   decode_gossip_frame_body(wire[4..], frame) -> true
-fn decode_gossip_frame_body(body: const u8[:], out: GossipFrame&) -> bool {
-    out = GossipFrame { .. };
+//   decode_gossip_peer_info_cursor(body, idx, peer_info) -> true
+fn decode_gossip_peer_info_cursor(body: const u8[:], idx: i64&, out: GossipPeerInfo&) -> bool {
+    let saved = idx;
+    var committed = false;
+    defer if !committed { idx = saved; out = GossipPeerInfo { .. }; };
+
+    guard decode_gossip_endpoint_id_cursor(body, idx, out.id) else { return false; }
+    guard decode_gossip_opt_data_cursor(body, idx, out.has_data, out.data) else { return false; }
+    committed = true;
+    return true;
+}
+
+// Decodes `Vec<PeerInfo<PublicKey>>` at `idx` into `out_nodes` (storing up to 16 peers).
+//
+// Example:
+//   decode_gossip_peer_vec_cursor(body, idx, frame.nodes) -> true
+fn decode_gossip_peer_vec_cursor(
+    body:      const u8[:],
+    idx:       i64&,
+    out_nodes: GossipPeerInfo[..16]&,
+) -> bool {
+    let saved = idx;
+    var committed = false;
+    defer if !committed { idx = saved; out_nodes.clear(); };
+
+    let cnt, ok_c = ir::decode_postcard_uvarint_cursor(body, idx);
+    guard ok_c && cnt <= (GOSSIP_MAX_DECODE_SHUFFLE as u64) else { return false; }
+    out_nodes.clear();
+    for _ in (cnt as i64) {
+        var pi = GossipPeerInfo { .. };
+        guard decode_gossip_peer_info_cursor(body, idx, pi) else { return false; }
+        if out_nodes.len < GOSSIP_MAX_SHUFFLE_PEERS {
+            let _ = out_nodes.try_push(pi);
+        }
+    }
+    committed = true;
+    return true;
+}
+
+// Decodes `hyparview::Message` body fields at `idx` (excluding outer variant tag).
+//
+// Example:
+//   decode_hyparview_body_cursor(body, idx, frame) -> true
+fn decode_hyparview_body_cursor(body: const u8[:], idx: i64&, out: GossipFrame&) -> bool {
+    let saved = idx;
+    var committed = false;
+    defer if !committed { idx = saved; };
+
+    let hv_tag, ok_h = decode_postcard_enum_tag_cursor(body, idx);
+    guard ok_h else { return false; }
+    if hv_tag == GOSSIP_HV_JOIN {
+        out.kind = GossipFrameKind.Join;
+        guard decode_gossip_opt_data_cursor(body, idx, out.peer_info.has_data, out.peer_info.data) else {
+            return false;
+        }
+        committed = true;
+        return true;
+    }
+    if hv_tag == GOSSIP_HV_FORWARD_JOIN {
+        out.kind = GossipFrameKind.ForwardJoin;
+        let ok_p = decode_gossip_peer_info_cursor(body, idx, out.peer_info);
+        let ttl, ok_t = ir::decode_postcard_uvarint_cursor(body, idx);
+        guard ok_p && ok_t && ttl <= 65535 else { return false; }
+        out.ttl = ttl as u16;
+        committed = true;
+        return true;
+    }
+    if hv_tag == GOSSIP_HV_SHUFFLE {
+        out.kind = GossipFrameKind.Shuffle;
+        let ok_o = decode_gossip_endpoint_id_cursor(body, idx, out.origin);
+        let ok_v = ok_o && decode_gossip_peer_vec_cursor(body, idx, out.nodes);
+        let ttl, ok_t = ir::decode_postcard_uvarint_cursor(body, idx);
+        guard ok_v && ok_t && ttl <= 65535 else { return false; }
+        out.ttl = ttl as u16;
+        committed = true;
+        return true;
+    }
+    guard decode_hyparview_tail_cursor(body, idx, hv_tag, out) else { return false; }
+    committed = true;
+    return true;
+}
+
+// Decodes `ShuffleReply`, `Neighbor`, and `Disconnect` variants of `hyparview::Message`.
+//
+// Example:
+//   decode_hyparview_tail_cursor(body, idx, tag, frame) -> true
+fn decode_hyparview_tail_cursor(
+    body:   const u8[:],
+    idx:    i64&,
+    hv_tag: u32,
+    out:    GossipFrame&,
+) -> bool {
+    let saved = idx;
+    var committed = false;
+    defer if !committed { idx = saved; };
+
+    if hv_tag == GOSSIP_HV_SHUFFLE_REPLY {
+        out.kind = GossipFrameKind.ShuffleReply;
+        guard decode_gossip_peer_vec_cursor(body, idx, out.nodes) else { return false; }
+        committed = true;
+        return true;
+    }
+    if hv_tag == GOSSIP_HV_NEIGHBOR {
+        out.kind = GossipFrameKind.Neighbor;
+        let ptag, ok_pt = decode_postcard_enum_tag_cursor(body, idx);
+        guard ok_pt && (ptag == GOSSIP_PRIO_HIGH || ptag == GOSSIP_PRIO_LOW) else { return false; }
+        out.priority = if ptag == GOSSIP_PRIO_HIGH { NeighborPriority.High } else { NeighborPriority.Low };
+        guard decode_gossip_opt_data_cursor(body, idx, out.peer_info.has_data, out.peer_info.data) else {
+            return false;
+        }
+        committed = true;
+        return true;
+    }
+    guard hv_tag == GOSSIP_HV_DISCONNECT && idx >= 0 && idx + 1 < body.len else { return false; }
+    guard body[idx] <= 1 && body[idx + 1] <= 1 else { return false; }
+    out.kind = GossipFrameKind.Disconnect;
+    out.alive = body[idx] == 1;
+    out.respond = body[idx + 1] == 1;
+    idx += 2;
+    committed = true;
+    return true;
+}
+
+// Decodes `plumtree::Gossip` (`id + content + scope`) at `idx`, checking `id == blake3(content)`.
+//
+// Example:
+//   decode_plumtree_gossip_cursor(body, idx, frame) -> true
+fn decode_plumtree_gossip_cursor(body: const u8[:], idx: i64&, out: GossipFrame&) -> bool {
+    let saved = idx;
+    var committed = false;
+    defer if !committed { idx = saved; };
+
+    out.kind = GossipFrameKind.GossipMsg;
+    guard decode_gossip_msg_id_cursor(body, idx, out.msg_id) else { return false; }
+    var off:  i64 = 0;
+    var clen: i64 = 0;
+    guard decode_postcard_bytes_cursor(body, idx, off, clen) else { return false; }
+    guard clen <= GOSSIP_MAX_PAYLOAD && off + clen <= body.len else { return false; }
+    guard out.content.try_set(body[off..off + clen]) else { return false; }
+
+    let expected = gossip_content_msg_id(out.content[..]);
+    guard core::ct_eq_bytes(out.msg_id.bytes[..], expected.bytes[..]) else { return false; }
+
+    let stag, ok_st = decode_postcard_enum_tag_cursor(body, idx);
+    guard ok_st else { return false; }
+    if stag == GOSSIP_SCOPE_SWARM {
+        let r_u64, ok_r = ir::decode_postcard_uvarint_cursor(body, idx);
+        guard ok_r && r_u64 <= 65535 else { return false; }
+        out.scope = GossipDeliveryScope.Swarm;
+        out.round = r_u64 as u16;
+        committed = true;
+        return true;
+    }
+    guard stag == GOSSIP_SCOPE_NEIGHBORS else { return false; }
+    out.scope = GossipDeliveryScope.Neighbors;
+    out.round = 0;
+    committed = true;
+    return true;
+}
+
+// Decodes `plumtree::Message::IHave` vector at `idx`.
+//
+// Example:
+//   decode_plumtree_ihave_cursor(body, idx, frame) -> true
+fn decode_plumtree_ihave_cursor(body: const u8[:], idx: i64&, out: GossipFrame&) -> bool {
+    let saved = idx;
+    var committed = false;
+    defer if !committed { idx = saved; out.ihaves.clear(); };
+
+    out.kind = GossipFrameKind.IHave;
+    let cnt, ok_c = ir::decode_postcard_uvarint_cursor(body, idx);
+    guard ok_c && cnt > 0 && cnt <= (GOSSIP_MAX_DECODE_IHAVES as u64) else { return false; }
+    out.ihaves.clear();
+    for _ in (cnt as i64) {
+        var mid = GossipMsgId { .. };
+        let ok_m = decode_gossip_msg_id_cursor(body, idx, mid);
+        let r_u64, ok_r = ir::decode_postcard_uvarint_cursor(body, idx);
+        guard ok_m && ok_r && r_u64 <= 65535 else { return false; }
+        if out.ihaves.len < GOSSIP_MAX_IHAVE_ITEMS {
+            let _ = out.ihaves.try_push(GossipIHaveItem { id: mid, round: r_u64 as u16 });
+        }
+    }
+    committed = true;
+    return true;
+}
+
+// Decodes `plumtree::Message` body fields at `idx` (excluding outer variant tag).
+//
+// Example:
+//   decode_plumtree_body_cursor(body, idx, frame) -> true
+fn decode_plumtree_body_cursor(body: const u8[:], idx: i64&, out: GossipFrame&) -> bool {
+    let saved = idx;
+    var committed = false;
+    defer if !committed { idx = saved; };
+
+    let pt_tag, ok_t = decode_postcard_enum_tag_cursor(body, idx);
+    guard ok_t else { return false; }
+    if pt_tag == GOSSIP_PT_GOSSIP {
+        guard decode_plumtree_gossip_cursor(body, idx, out) else { return false; }
+        committed = true;
+        return true;
+    }
+    if pt_tag == GOSSIP_PT_PRUNE {
+        out.kind = GossipFrameKind.Prune;
+        committed = true;
+        return true;
+    }
+    if pt_tag == GOSSIP_PT_GRAFT {
+        out.kind = GossipFrameKind.Graft;
+        guard idx >= 0 && idx < body.len && body[idx] <= 1 else { return false; }
+        out.has_msg_id = body[idx] == 1;
+        idx += 1;
+        if out.has_msg_id {
+            guard decode_gossip_msg_id_cursor(body, idx, out.msg_id) else { return false; }
+        }
+        let r_u64, ok_r = ir::decode_postcard_uvarint_cursor(body, idx);
+        guard ok_r && r_u64 <= 65535 else { return false; }
+        out.round = r_u64 as u16;
+        committed = true;
+        return true;
+    }
+    guard pt_tag == GOSSIP_PT_IHAVE && decode_plumtree_ihave_cursor(body, idx, out) else {
+        return false;
+    }
+    committed = true;
+    return true;
+}
+
+// Decodes a complete `postcard(topic::Message<PublicKey>)` frame body into `out`.
+//
+// Example:
+//   decode_gossip_frame_body(wire[4..], topic, frame) -> true
+fn decode_gossip_frame_body(
+    body:  const u8[:],
+    topic: const u8[32]&,
+    out:   GossipFrame&,
+) -> bool {
+    out = GossipFrame { topic: topic, .. };
     var committed = false;
     defer if !committed { out = GossipFrame { .. }; };
 
-    guard body.len >= GOSSIP_MIN_BODY_LEN && body.len <= GOSSIP_MAX_BODY_LEN else {
-        return false;
-    }
     var idx: i64 = 0;
-    guard decode_gossip_frame_header(body, idx, out) else { return false; }
-    guard decode_gossip_frame_variant(body, idx, out) else { return false; }
-    guard idx == body.len else { return false; }
+    let outer, ok_o = decode_postcard_enum_tag_cursor(body, idx);
+    guard ok_o else { return false; }
+    if outer == GOSSIP_OUTER_SWARM {
+        guard decode_hyparview_body_cursor(body, idx, out) && idx == body.len else { return false; }
+        committed = true;
+        return true;
+    }
+    guard outer == GOSSIP_OUTER_GOSSIP else { return false; }
+    guard decode_plumtree_body_cursor(body, idx, out) && idx == body.len else { return false; }
     committed = true;
     return true;
 }
 
-// Decodes one length-prefixed frame at `wire[idx..]` and advances `idx`, rolling back on error.
+// Decodes one length-prefixed frame at `wire[idx..]` using `topic` and advances `idx`.
 //
 // Example:
-//   decode_gossip_frame_cursor(wire, idx, frame) -> true
-fn decode_gossip_frame_cursor(wire: const u8[:], idx: i64&, out: GossipFrame&) -> bool {
+//   decode_gossip_frame_cursor(wire, idx, topic, frame) -> true
+fn decode_gossip_frame_cursor(
+    wire:         const u8[:],
+    idx:          i64&,
+    topic:        const u8[32]&,
+    out:          GossipFrame&,
+    max_msg_size: i64 = GOSSIP_DEFAULT_MAX_MSG_SIZE,
+) -> bool {
     let saved_idx = idx;
     var committed = false;
     defer if !committed {
@@ -650,42 +993,28 @@ fn decode_gossip_frame_cursor(wire: const u8[:], idx: i64&, out: GossipFrame&) -
 
     guard saved_idx >= 0 && saved_idx <= wire.len else { return false; }
     let rest = wire[saved_idx..];
-    let blen, ok_len = peek_gossip_body_len(rest);
-    guard ok_len && rest.len >= 4 else { return false; }
-    let body_tail = rest[4..];
-    guard blen >= GOSSIP_MIN_BODY_LEN && blen <= body_tail.len else { return false; }
-    guard decode_gossip_frame_body(body_tail[..blen], out) else { return false; }
+    let blen, ok_len = peek_gossip_body_len(rest, max_msg_size);
+    guard ok_len && rest.len >= 4 && blen <= rest.len - 4 else { return false; }
+    guard decode_gossip_frame_body(rest[4..4 + blen], topic, out) else { return false; }
 
     idx = saved_idx + 4 + blen;
     committed = true;
     return true;
 }
 
-// Decodes an exact single length-prefixed wire packet into a `GossipFrame`.
+// Decodes an exact single length-prefixed wire packet under `topic` into a `GossipFrame`.
 //
 // Example:
-//   decode_gossip_frame(wire) -> GossipFrame { .. }, true
-fn decode_gossip_frame(wire: const u8[:]) -> GossipFrame, bool {
+//   decode_gossip_frame(wire, topic) -> GossipFrame { .. }, true
+fn decode_gossip_frame(
+    wire:         const u8[:],
+    topic:        const u8[32]&,
+    max_msg_size: i64 = GOSSIP_DEFAULT_MAX_MSG_SIZE,
+) -> GossipFrame, bool {
     var idx: i64 = 0;
     var frame = GossipFrame { .. };
-    guard decode_gossip_frame_cursor(wire, idx, frame) && idx == wire.len else {
+    guard decode_gossip_frame_cursor(wire, idx, topic, frame, max_msg_size) && idx == wire.len else {
         return GossipFrame { .. }, false;
     }
     return frame, true;
-}
-
-// Reads the 4-byte frame body length prefix without advancing `buf`.
-//
-// Example:
-//   peek_gossip_body_len(buf) -> 67, true
-fn peek_gossip_body_len(buf: const u8[:]) -> i64, bool {
-    guard buf.len >= 4 else { return 0, false; }
-    var cur = core::cursor_from(buf[..4]);
-    let blen_u32, ok = core::read_u32(cur);
-    guard ok else { return 0, false; }
-    let blen = blen_u32 as i64;
-    guard blen >= GOSSIP_MIN_BODY_LEN && blen <= GOSSIP_MAX_BODY_LEN else {
-        return 0, false;
-    }
-    return blen, true;
 }

@@ -20,8 +20,8 @@ const IROH_GOSSIP_HANDLER_ID: u32 = 6;
 // HyParView / Plumtree fixed node and topic capacities.
 const GOSSIP_ACTIVE_VIEW_CAP:  i64 = 8;
 const GOSSIP_PASSIVE_VIEW_CAP: i64 = 16;
+const GOSSIP_PENDING_PEER_CAP: i64 = 8;
 const GOSSIP_SEEN_RING_CAP:    i64 = 64;
-const GOSSIP_SENDER_SEQ_CAP:   i64 = 16;
 const GOSSIP_MSG_CACHE_CAP:    i64 = 32;
 const GOSSIP_MISSING_CAP:      i64 = 16;
 const GOSSIP_IHAVE_QUEUE_CAP:  i64 = 32;
@@ -37,16 +37,16 @@ const GOSSIP_ARENA_CACHE_BASE: i64 = GOSSIP_MAX_STREAMS * GOSSIP_MAX_STREAM_RX;
 const GOSSIP_ARENA_TX_BASE:    i64 =
     GOSSIP_ARENA_CACHE_BASE + GOSSIP_MSG_CACHE_CAP * GOSSIP_MAX_PAYLOAD;
 const GOSSIP_ARENA_DELIV_BASE: i64 =
-    GOSSIP_ARENA_TX_BASE + GOSSIP_MAX_TX_QUEUE * GOSSIP_MAX_FRAME_WIRE;
+    GOSSIP_ARENA_TX_BASE + GOSSIP_MAX_TX_QUEUE * GOSSIP_MAX_TX_WIRE;
 const GOSSIP_ARENA_TOTAL_BYTES: i64 =
     GOSSIP_ARENA_DELIV_BASE + GOSSIP_MAX_DELIVERED * GOSSIP_MAX_PAYLOAD;
 
 // HyParView + Plumtree configuration parameters for a `GossipNode`.
 struct GossipConfig {
-    max_active:          i64 = 4,
+    max_active:          i64 = 5,
     max_passive:         i64 = 16,
-    arwl:                u8  = 4,
-    prwl:                u8  = 2,
+    arwl:                u16 = 4,
+    prwl:                u16 = 2,
     ihave_batch_ns:      u64 = 5000000,
     ihave_timeout_ns:    u64 = 30000000,
     shuffle_interval_ns: u64 = 250000000,
@@ -54,10 +54,12 @@ struct GossipConfig {
 
 // Verified topic message delivered to the local application via `gossip_poll_delivered`.
 struct GossipDeliveredEvent {
-    topic:    u8[32]             = [0; 32],
-    via_peer: ib::EndpointId     = ib::EndpointId { .. },
-    msg_id:   GossipMsgId        = GossipMsgId { .. },
-    event:    GossipEventPayload = GossipEventPayload { .. },
+    topic:    u8[32]              = [0; 32],
+    via_peer: ib::EndpointId      = ib::EndpointId { .. },
+    msg_id:   GossipMsgId         = GossipMsgId { .. },
+    scope:    GossipDeliveryScope = GossipDeliveryScope.Swarm,
+    round:    u16                 = 0,
+    content:  u8[..4096]          = [],
 }
 
 // Active HyParView neighbor and its Plumtree push mode (`eager` vs lazy `IHave`).
@@ -77,22 +79,11 @@ struct GossipPassivePeer {
     last_seen_ns: u64            = 0,
 }
 
-// Ring-buffer entry tracking deduplicated `(msg_id, sender, seq)` arrivals.
+// Ring-buffer entry tracking deduplicated `msg_id` arrivals.
 struct GossipSeenEntry {
-    active:  bool           = false,
-    msg_id:  GossipMsgId    = GossipMsgId { .. },
-    sender:  ib::EndpointId = ib::EndpointId { .. },
-    seq:     u64            = 0,
-    seen_ns: u64            = 0,
-}
-
-// Per-sender sequence watermark preventing replay after seen-ring eviction.
-struct GossipSenderSeq {
-    active:            bool           = false,
-    sender:            ib::EndpointId = ib::EndpointId { .. },
-    highest_seq:       u64            = 0,
-    evicted_floor_seq: u64            = 0,
-    last_seen_ns:      u64            = 0,
+    active:  bool        = false,
+    msg_id:  GossipMsgId = GossipMsgId { .. },
+    seen_ns: u64         = 0,
 }
 
 // Queued lazy `IHave` announcement awaiting periodic batch flush.
@@ -100,44 +91,51 @@ struct GossipPendingIHave {
     active: bool           = false,
     peer:   ib::EndpointId = ib::EndpointId { .. },
     msg_id: GossipMsgId    = GossipMsgId { .. },
+    round:  u16            = 0,
 }
 
 // Pending missing-message timer populated from `IHave` announcements.
 struct GossipMissingEntry {
     active:      bool                = false,
     msg_id:      GossipMsgId         = GossipMsgId { .. },
+    round:       u16                 = 0,
     candidates:  ib::EndpointId[..4] = [],
     deadline_ns: u64                 = 0,
 }
 
-// Per-topic HyParView views, Plumtree push state, and bounded dedup/replay tables.
+// Per-topic HyParView views, Plumtree push state, and bounded dedup cache.
 struct GossipTopicState {
     active:          bool                     = false,
     topic:           u8[32]                   = [0; 32],
-    next_local_seq:  u64                      = 0,
     active_peers:    GossipActivePeer[..8]    = [],
     passive_peers:   GossipPassivePeer[..16]  = [],
+    pending_peers:   ib::EndpointId[..8]      = [],
     seen_ring:       GossipSeenEntry[..64]    = [],
     seen_head:       i64                      = 0,
-    sender_seqs:     GossipSenderSeq[..16]    = [],
     ihave_queue:     GossipPendingIHave[..32] = [],
     ihave_flush_ns:  u64                      = 0,
     missing:         GossipMissingEntry[..16] = [],
     last_shuffle_ns: u64                      = 0,
 }
 
-// Tracked QUIC connection mapped to an authenticated peer `EndpointId` and outbound uni stream.
-struct GossipConn {
-    active:        bool           = false,
-    connected:     bool           = false,
-    is_outbound:   bool           = false,
-    conn_id:       u64            = 0,
-    remote_id:     ib::EndpointId = ib::EndpointId { .. },
-    has_tx_stream: bool           = false,
-    tx_stream_id:  u64            = 0,
+// Outbound unidirectional stream bound to one topic on a peer QUIC connection.
+struct GossipTopicTxStream {
+    active:    bool   = false,
+    topic:     u8[32] = [0; 32],
+    stream_id: u64    = 0,
 }
 
-// Cached peer direct address learned via bootstrap, `Join`, `ForwardJoin`, or `Neighbor`.
+// Tracked QUIC connection mapped to an authenticated peer `EndpointId` and topic uni streams.
+struct GossipConn {
+    active:        bool                     = false,
+    connected:     bool                     = false,
+    is_outbound:   bool                     = false,
+    conn_id:       u64                      = 0,
+    remote_id:     ib::EndpointId           = ib::EndpointId { .. },
+    topic_streams: GossipTopicTxStream[..4] = [],
+}
+
+// Cached peer direct address learned via bootstrap, `Join`, `ForwardJoin`, `Neighbor`, or `Shuffle`.
 struct GossipPeerAddr {
     active:   bool           = false,
     peer:     ib::EndpointId = ib::EndpointId { .. },
@@ -146,46 +144,46 @@ struct GossipPeerAddr {
     port:     u16            = 0,
 }
 
-// Bounded ingress reassembly slot for one QUIC gossip stream.
+// Bounded ingress reassembly slot for one QUIC uni stream carrying a `StreamHeader` + messages.
 struct GossipStreamRxSlot {
-    active:    bool = false,
-    conn_id:   u64  = 0,
-    stream_id: u64  = 0,
-    fin_seen:  bool = false,
-    rx_len:    i64  = 0,
+    active:        bool   = false,
+    conn_id:       u64    = 0,
+    stream_id:     u64    = 0,
+    header_parsed: bool   = false,
+    handles_close: bool   = false,
+    topic:         u8[32] = [0; 32],
+    fin_seen:      bool   = false,
+    rx_len:        i64    = 0,
 }
 
-// Metadata for a verified payload cached in `GossipNode.arena` for `IWant`/`Graft` repair.
+// Metadata for a verified payload cached in `GossipNode.arena` for `Graft` repair.
 struct GossipCachedSlot {
-    active:      bool           = false,
-    msg_id:      GossipMsgId    = GossipMsgId { .. },
-    topic:       u8[32]         = [0; 32],
-    sender:      ib::EndpointId = ib::EndpointId { .. },
-    seq:         u64            = 0,
-    scope_sig:   u8[64]         = [0; 64],
-    payload_len: i64            = 0,
-    cached_ns:   u64            = 0,
+    active:      bool        = false,
+    msg_id:      GossipMsgId = GossipMsgId { .. },
+    topic:       u8[32]      = [0; 32],
+    payload_len: i64         = 0,
+    cached_ns:   u64         = 0,
 }
 
 // Queued encoded frame awaiting connection establishment or QUIC stream TX headroom.
 struct GossipTxSlot {
     active:   bool           = false,
     peer:     ib::EndpointId = ib::EndpointId { .. },
+    topic:    u8[32]         = [0; 32],
     tx_seq:   u64            = 0,
     wire_len: i64            = 0,
 }
 
 // Metadata for a verified application delivery stored in `GossipNode.arena`.
 struct GossipDeliveredMeta {
-    active:      bool           = false,
-    topic:       u8[32]         = [0; 32],
-    sender:      ib::EndpointId = ib::EndpointId { .. },
-    seq:         u64            = 0,
-    scope_sig:   u8[64]         = [0; 64],
-    msg_id:      GossipMsgId    = GossipMsgId { .. },
-    via_peer:    ib::EndpointId = ib::EndpointId { .. },
-    payload_len: i64            = 0,
-    order:       u64            = 0,
+    active:      bool                = false,
+    topic:       u8[32]              = [0; 32],
+    msg_id:      GossipMsgId         = GossipMsgId { .. },
+    via_peer:    ib::EndpointId      = ib::EndpointId { .. },
+    scope:       GossipDeliveryScope = GossipDeliveryScope.Swarm,
+    round:       u16                 = 0,
+    payload_len: i64                 = 0,
+    order:       u64                 = 0,
 }
 
 // Stateful `/iroh-gossip/1` HyParView + Plumtree node bound to an `ie::Endpoint` or `ip::Router`.
@@ -207,16 +205,14 @@ struct GossipNode {
     tx_queue:            GossipTxSlot[..32]        = [],
     next_tx_seq:         u64                       = 1,
     delivered:           GossipDeliveredMeta[..16] = [],
-    scratch_tx:          u8[..4305]                = [],
+    scratch_tx:          u8[..4200]                = [],
     next_delivery_order: u64                       = 1,
     rejected_frames:     i64                       = 0,
-    invalid_signatures:  i64                       = 0,
-    replayed_frames:     i64                       = 0,
     duplicate_msgs:      i64                       = 0,
     prune_rx_count:      i64                       = 0,
     graft_rx_count:      i64                       = 0,
     ihave_rx_count:      i64                       = 0,
-    iwant_rx_count:      i64                       = 0,
+    shuffle_rx_count:    i64                       = 0,
     failover_promotions: i64                       = 0,
     arena:               u8[>..]                   = [],
 }
@@ -276,9 +272,7 @@ fn ensure_gossip_node_ready(node: GossipNode&, ep: const ie::Endpoint&) {
         gossip_node_init(node, ep, cfg_copy);
         return;
     }
-    if !node.has_local_addr {
-        try_set_local_addr(node, ep);
-    }
+    if !node.has_local_addr { try_set_local_addr(node, ep); }
     ensure_gossip_arena(node);
     seed_gossip_rng(node);
 }
@@ -301,10 +295,7 @@ fn get_or_create_gossip_topic(node: GossipNode&, topic: const u8[32]&) -> i64 {
     if existing >= 0 { return existing; }
     let fresh = GossipTopicState { active: true, topic: topic, .. };
     for &st, i in node.topics {
-        if !st.active {
-            st = fresh;
-            return i;
-        }
+        if !st.active { st = fresh; return i; }
     }
     guard node.topics.len < GOSSIP_MAX_TOPICS else { return -1; }
     return if node.topics.try_push(fresh) { node.topics.len - 1 } else { -1 };
@@ -324,10 +315,7 @@ fn evict_known_peer_slot(node: GossipNode&, entry: const GossipPeerAddr&) -> boo
     var evict_idx: i64 = -1;
     for i in node.known_peers.len {
         let p_id = node.known_peers[i].peer;
-        if find_connected_peer_conn(node, p_id) < 0 {
-            evict_idx = i;
-            break;
-        }
+        if find_connected_peer_conn(node, p_id) < 0 { evict_idx = i; break; }
     }
     if evict_idx < 0 {
         evict_idx = node.known_evict_cursor % node.known_peers.len;
@@ -346,7 +334,7 @@ fn remember_gossip_peer_addr(
     port:     u16,
 ) -> bool {
     guard !core::ct_eq_bytes(peer.bytes[..], node.local_id.bytes[..]) else { return false; }
-    guard has_addr && ip.len > 0 && ip.len <= GOSSIP_MAX_PEER_IP && port > 0 else {
+    guard has_addr && ip.len > 0 && ip.len <= GOSSIP_MAX_PEER_DATA_BYTES && port > 0 else {
         return false;
     }
     let _, ok_ip = core::parse_ip_addr(ip);
@@ -359,20 +347,31 @@ fn remember_gossip_peer_addr(
         kp.port = port;
         return kp.ip.try_set(ip);
     }
-    var entry = GossipPeerAddr {
-        active: true, peer: peer, has_addr: true, port: port, ..
-    };
+    var entry = GossipPeerAddr { active: true, peer: peer, has_addr: true, port: port, .. };
     guard entry.ip.try_set(ip) else { return false; }
     for &kp in node.known_peers {
-        if !kp.active {
-            kp = entry;
-            return true;
-        }
+        if !kp.active { kp = entry; return true; }
     }
     if node.known_peers.len < GOSSIP_MAX_KNOWN_PEERS {
         return node.known_peers.try_push(entry);
     }
     return evict_known_peer_slot(node, entry);
+}
+
+fn remember_gossip_peer_data(
+    node: GossipNode&,
+    p:    const GossipPeerInfo&,
+) -> bool {
+    guard p.has_data && p.data.len > 0 else { return false; }
+    var info = GossipAddrInfo { .. };
+    guard decode_gossip_peer_data(p.data[..], info) && info.direct_addrs.len > 0 else {
+        return false;
+    }
+    let a0 .= info.direct_addrs[0];
+    guard a0.port > 0 else { return false; }
+    var ip_s: u8[..64] = [];
+    guard core::format_ip_addr(a0.ip, ip_s) else { return false; }
+    return remember_gossip_peer_addr(node, p.id, true, ip_s[..], a0.port);
 }
 
 fn remember_gossip_endpoint_addr(node: GossipNode&, addr: const ib::EndpointAddr&) -> bool {
@@ -389,9 +388,7 @@ fn lookup_gossip_peer_addr(
     peer: const ib::EndpointId&,
 ) -> ib::EndpointAddr, bool {
     let idx = find_known_peer_idx(node, peer);
-    guard idx >= 0 && idx < node.known_peers.len else {
-        return ib::EndpointAddr { .. }, false;
-    }
+    guard idx >= 0 && idx < node.known_peers.len else { return ib::EndpointAddr { .. }, false; }
     let kp .= node.known_peers[idx];
     guard kp.has_addr else { return ib::EndpointAddr { .. }, false; }
     let parsed_ip, ok_ip = core::parse_ip_addr(kp.ip[..]);
@@ -403,15 +400,23 @@ fn lookup_gossip_peer_addr(
     return out, true;
 }
 
-fn attach_local_addr_to_frame(node: const GossipNode&, frame: GossipFrame&) {
+fn attach_local_peer_data(node: const GossipNode&, out: GossipPeerInfo&) {
+    out.id = node.local_id;
+    out.has_data = false;
+    out.data.clear();
     guard node.has_local_addr && node.local_port > 0 else { return; }
-    if frame.peer_ip.try_set(node.local_ip[..]) {
-        frame.has_peer_addr = true;
-        frame.peer_port = node.local_port;
+    let ip, ok_ip = core::parse_ip_addr(node.local_ip[..]);
+    guard ok_ip else { return; }
+    var info = GossipAddrInfo { .. };
+    guard info.direct_addrs.try_push(ib::IpPortAddr { ip: ip, port: node.local_port }) else {
+        return;
+    }
+    if encode_gossip_peer_data(info, out.data) {
+        out.has_data = true;
     }
 }
 
-// ---- QUIC Connection Tracking, Dialing & Stream TX Queue -------------------
+// ---- QUIC Connection Tracking, Dialing & Per-Topic TX Queue ----------------
 
 enum GossipConnRole {
     OutboundDialing,
@@ -458,14 +463,10 @@ fn register_gossip_conn(
         return existing;
     }
     let entry = GossipConn {
-        active:  true, connected: is_conn, is_outbound: is_out,
-        conn_id: conn_id, remote_id: peer, ..
+        active: true, connected: is_conn, is_outbound: is_out, conn_id: conn_id, remote_id: peer, ..
     };
     for &c, i in node.conns {
-        if !c.active {
-            c = entry;
-            return i;
-        }
+        if !c.active { c = entry; return i; }
     }
     guard node.conns.len < GOSSIP_MAX_CONNS else { return -1; }
     return if node.conns.try_push(entry) { node.conns.len - 1 } else { -1 };
@@ -530,12 +531,17 @@ fn gossip_arena_shift_left(
     return true;
 }
 
-fn alloc_gossip_tx_slot(node: GossipNode&, peer: const ib::EndpointId&, wire_len: i64) -> i64 {
+fn alloc_gossip_tx_slot(
+    node:     GossipNode&,
+    peer:     const ib::EndpointId&,
+    topic:    const u8[32]&,
+    wire_len: i64,
+) -> i64 {
     guard node.arena.len >= GOSSIP_ARENA_TOTAL_BYTES && node.next_tx_seq < core::U64_MAX else {
         return -1;
     }
     let slot = GossipTxSlot {
-        active: true, peer: peer, tx_seq: node.next_tx_seq, wire_len: wire_len,
+        active: true, peer: peer, topic: topic, tx_seq: node.next_tx_seq, wire_len: wire_len,
     };
     for &s, i in node.tx_queue {
         if !s.active {
@@ -550,43 +556,86 @@ fn alloc_gossip_tx_slot(node: GossipNode&, peer: const ib::EndpointId&, wire_len
     return node.tx_queue.len - 1;
 }
 
-fn enqueue_scratch_tx(node: GossipNode&, peer: const ib::EndpointId&, start_off: i64) -> bool {
+fn enqueue_scratch_tx(
+    node:      GossipNode&,
+    peer:      const ib::EndpointId&,
+    topic:     const u8[32]&,
+    start_off: i64,
+) -> bool {
     let total = node.scratch_tx.len;
-    guard start_off >= 0 && start_off < total && total - start_off <= GOSSIP_MAX_FRAME_WIRE else {
+    guard start_off >= 0 && start_off < total && total - start_off <= GOSSIP_MAX_TX_WIRE else {
         return false;
     }
     let rem_len = total - start_off;
-    let idx = alloc_gossip_tx_slot(node, peer, rem_len);
+    let idx = alloc_gossip_tx_slot(node, peer, topic, rem_len);
     guard idx >= 0 && idx < GOSSIP_MAX_TX_QUEUE && start_off <= node.scratch_tx.len else {
         return false;
     }
     let tx_tail = node.scratch_tx[start_off..];
     guard rem_len >= 0 && rem_len <= tx_tail.len else { return false; }
-    let base = GOSSIP_ARENA_TX_BASE + idx * GOSSIP_MAX_FRAME_WIRE;
-    return gossip_arena_write_at(
-        node.arena, base, GOSSIP_MAX_FRAME_WIRE, 0, tx_tail[..rem_len],
-    );
+    let base = GOSSIP_ARENA_TX_BASE + idx * GOSSIP_MAX_TX_WIRE;
+    return gossip_arena_write_at(node.arena, base, GOSSIP_MAX_TX_WIRE, 0, tx_tail[..rem_len]);
 }
 
-fn has_pending_tx_for_peer(node: const GossipNode&, peer: const ib::EndpointId&) -> bool {
+fn has_pending_tx_for_topic_peer(
+    node:  const GossipNode&,
+    peer:  const ib::EndpointId&,
+    topic: const u8[32]&,
+) -> bool {
     for &s in node.tx_queue {
-        if s.active && core::ct_eq_bytes(s.peer.bytes[..], peer.bytes[..]) { return true; }
+        if s.active && core::ct_eq_bytes(s.peer.bytes[..], peer.bytes[..])
+            && core::ct_eq_bytes(s.topic[..], topic[..]) {
+            return true;
+        }
     }
     return false;
 }
 
-fn ensure_conn_tx_stream(node: GossipNode&, ep: ie::Endpoint&, cidx: i64) -> u64, u64, bool {
+fn find_conn_topic_tx_idx(c: const GossipConn&, topic: const u8[32]&) -> i64 {
+    for &ts, i in c.topic_streams {
+        if ts.active && core::ct_eq_bytes(ts.topic[..], topic[..]) { return i; }
+    }
+    return -1;
+}
+
+fn ensure_conn_topic_tx_stream(
+    node:   GossipNode&,
+    ep:     ie::Endpoint&,
+    cidx:   i64,
+    topic:  const u8[32]&,
+    is_new: bool&,
+) -> u64, u64, bool {
+    is_new = false;
     guard cidx >= 0 && cidx < node.conns.len else { return 0, 0, false; }
     let c .= node.conns[cidx];
     guard c.active && c.connected else { return 0, 0, false; }
-    let cid = c.conn_id;
-    if !c.has_tx_stream {
-        let sid, ok_s = ie::endpoint_open_uni_stream(ep, cid);
-        guard ok_s else { return 0, 0, false; }
-        c.has_tx_stream = true;
-        c.tx_stream_id = sid;
+    let t_idx = find_conn_topic_tx_idx(c, topic);
+    if t_idx >= 0 && t_idx < c.topic_streams.len {
+        return c.conn_id, c.topic_streams[t_idx].stream_id, true;
     }
-    return cid, c.tx_stream_id, true;
+    let sid, ok_s = ie::endpoint_open_uni_stream(ep, c.conn_id);
+    guard ok_s else { return 0, 0, false; }
+    let entry = GossipTopicTxStream { active: true, topic: topic, stream_id: sid };
+    var placed = false;
+    for &ts in c.topic_streams {
+        if !ts.active { ts = entry; placed = true; break; }
+    }
+    if !placed { placed = c.topic_streams.try_push(entry); }
+    guard placed else {
+        let _ = ie::endpoint_stream_reset(ep, c.conn_id, sid, GOSSIP_ERR_OVERFLOW);
+        return 0, 0, false;
+    }
+    is_new = true;
+    return c.conn_id, sid, true;
+}
+
+fn reset_conn_topic_tx_stream(node: GossipNode&, cidx: i64, topic: const u8[32]&) {
+    guard cidx >= 0 && cidx < node.conns.len else { return; }
+    let c .= node.conns[cidx];
+    let t_idx = find_conn_topic_tx_idx(c, topic);
+    if t_idx >= 0 && t_idx < c.topic_streams.len {
+        c.topic_streams[t_idx] = GossipTopicTxStream { .. };
+    }
 }
 
 fn has_free_tx_queue_slot(node: const GossipNode&) -> bool {
@@ -601,19 +650,53 @@ fn handle_partial_gossip_write(
     node:    GossipNode&,
     ep:      ie::Endpoint&,
     peer:    const ib::EndpointId&,
+    topic:   const u8[32]&,
     cidx:    i64,
     cid:     u64,
     written: i64,
 ) -> bool {
-    let ok_rem = enqueue_scratch_tx(node, peer, written);
+    let ok_rem = enqueue_scratch_tx(node, peer, topic, written);
     node.scratch_tx.clear();
     if !ok_rem {
-        if cidx >= 0 && cidx < node.conns.len {
-            node.conns[cidx].has_tx_stream = false;
-        }
+        reset_conn_topic_tx_stream(node, cidx, topic);
         ie::endpoint_close_conn(ep, cid, GOSSIP_ERR_OVERFLOW, "gossip tx desync");
     }
     return ok_rem;
+}
+
+fn try_direct_gossip_tx(
+    node:  GossipNode&,
+    ep:    ie::Endpoint&,
+    peer:  const ib::EndpointId&,
+    frame: const GossipFrame&,
+) -> bool, bool {
+    guard !has_pending_tx_for_topic_peer(node, peer, frame.topic) && has_free_tx_queue_slot(node) else {
+        return false, false;
+    }
+    let cidx = find_connected_peer_conn(node, peer);
+    var is_new = false;
+    let cid, sid, ok_st = ensure_conn_topic_tx_stream(node, ep, cidx, frame.topic, is_new);
+    guard ok_st else { return false, false; }
+
+    node.scratch_tx.clear();
+    if is_new && !encode_gossip_stream_header(frame.topic, true, node.scratch_tx) {
+        reset_conn_topic_tx_stream(node, cidx, frame.topic);
+        return false, true;
+    }
+    guard encode_gossip_frame(frame, node.scratch_tx) else {
+        if is_new { reset_conn_topic_tx_stream(node, cidx, frame.topic); }
+        return false, true;
+    }
+    let total = node.scratch_tx.len;
+    let written, ok_w = ie::endpoint_stream_write(ep, cid, sid, node.scratch_tx[..], false);
+    if ok_w && written == total {
+        node.scratch_tx.clear();
+        return true, true;
+    }
+    if ok_w && written > 0 && written < total {
+        return handle_partial_gossip_write(node, ep, peer, frame.topic, cidx, cid, written), true;
+    }
+    return false, false;
 }
 
 fn gossip_send_frame_to_peer(
@@ -624,35 +707,22 @@ fn gossip_send_frame_to_peer(
     now_ns: u64,
 ) -> bool {
     guard !core::ct_eq_bytes(peer.bytes[..], node.local_id.bytes[..]) else { return false; }
+    let ok_direct, handled = try_direct_gossip_tx(node, ep, peer, frame);
+    if handled { return ok_direct; }
+
+    let _ = ensure_peer_dial(node, ep, peer, now_ns);
     node.scratch_tx.clear();
     guard encode_gossip_frame(frame, node.scratch_tx) else { return false; }
-    let total = node.scratch_tx.len;
-    if !has_pending_tx_for_peer(node, peer) && has_free_tx_queue_slot(node) {
-        let cidx = find_connected_peer_conn(node, peer);
-        let cid, sid, ok_st = ensure_conn_tx_stream(node, ep, cidx);
-        if ok_st {
-            let written, ok_w = ie::endpoint_stream_write(
-                ep, cid, sid, node.scratch_tx[..], false,
-            );
-            if ok_w && written == total {
-                node.scratch_tx.clear();
-                return true;
-            }
-            if ok_w && written > 0 && written < total {
-                return handle_partial_gossip_write(node, ep, peer, cidx, cid, written);
-            }
-        }
-    }
-    let _ = ensure_peer_dial(node, ep, peer, now_ns);
-    let ok_q = enqueue_scratch_tx(node, peer, 0);
+    let ok_q = enqueue_scratch_tx(node, peer, frame.topic, 0);
     node.scratch_tx.clear();
     return ok_q;
 }
 
-fn has_earlier_tx_for_peer(
+fn has_earlier_tx_for_topic_peer(
     node:       const GossipNode&,
     target_idx: i64,
     peer:       const ib::EndpointId&,
+    topic:      const u8[32]&,
 ) -> bool {
     guard target_idx >= 0 && target_idx < node.tx_queue.len else { return false; }
     let target_seq = node.tx_queue[target_idx].tx_seq;
@@ -660,51 +730,78 @@ fn has_earlier_tx_for_peer(
         if j == target_idx { continue; }
         let s .= node.tx_queue[j];
         if s.active && s.tx_seq < target_seq
-            && core::ct_eq_bytes(s.peer.bytes[..], peer.bytes[..]) {
+            && core::ct_eq_bytes(s.peer.bytes[..], peer.bytes[..])
+            && core::ct_eq_bytes(s.topic[..], topic[..]) {
             return true;
         }
     }
     return false;
 }
 
-fn commit_tx_slot_progress(
-    node:    GossipNode&,
-    idx:     i64,
-    base:    i64,
-    wlen:    i64,
-    written: i64,
+fn write_tx_slot_with_header(
+    node: GossipNode&,
+    ep:   ie::Endpoint&,
+    idx:  i64,
+    cid:  u64,
+    sid:  u64,
+    base: i64,
+    wlen: i64,
 ) -> bool {
     guard idx >= 0 && idx < node.tx_queue.len else { return false; }
+    node.scratch_tx.clear();
+    guard encode_gossip_stream_header(node.tx_queue[idx].topic, true, node.scratch_tx) else {
+        return false;
+    }
+    guard base >= 0 && wlen > 0 && wlen <= GOSSIP_MAX_FRAME_WIRE
+        && base <= node.arena.len - GOSSIP_MAX_TX_WIRE else {
+        return false;
+    }
+    guard node.scratch_tx.try_append(node.arena[base..base + wlen]) else { return false; }
+    let total = node.scratch_tx.len;
+    let written, ok_w = ie::endpoint_stream_write(ep, cid, sid, node.scratch_tx[..], false);
+    guard ok_w && written > 0 else { node.scratch_tx.clear(); return false; }
+    if written >= total {
+        node.scratch_tx.clear();
+        node.tx_queue[idx] = GossipTxSlot { .. };
+        return true;
+    }
+    let rem = total - written;
+    let ok_sh = rem <= GOSSIP_MAX_TX_WIRE &&
+        gossip_arena_write_at(node.arena, base, GOSSIP_MAX_TX_WIRE, 0, node.scratch_tx[written..]);
+    node.scratch_tx.clear();
+    if ok_sh { node.tx_queue[idx].wire_len = rem; }
+    return false;
+}
+
+fn flush_single_tx_slot(node: GossipNode&, ep: ie::Endpoint&, idx: i64) -> bool {
+    guard idx >= 0 && idx < node.tx_queue.len && idx < GOSSIP_MAX_TX_QUEUE else { return false; }
+    let peer = node.tx_queue[idx].peer;
+    let topic = node.tx_queue[idx].topic;
+    let wlen = node.tx_queue[idx].wire_len;
+    guard wlen > 0 && wlen <= GOSSIP_MAX_TX_WIRE
+        && !has_earlier_tx_for_topic_peer(node, idx, peer, topic) else {
+        return false;
+    }
+    let base = GOSSIP_ARENA_TX_BASE + idx * GOSSIP_MAX_TX_WIRE;
+    guard base >= 0 && base <= node.arena.len - GOSSIP_MAX_TX_WIRE else { return false; }
+    var is_new = false;
+    let cid, sid, ok_st = ensure_conn_topic_tx_stream(
+        node, ep, find_connected_peer_conn(node, peer), topic, is_new,
+    );
+    guard ok_st else { return false; }
+    if is_new {
+        return write_tx_slot_with_header(node, ep, idx, cid, sid, base, wlen);
+    }
+    let win = node.arena[base..base + GOSSIP_MAX_TX_WIRE];
+    let written, ok_w = ie::endpoint_stream_write(ep, cid, sid, win[..wlen], false);
+    guard ok_w && written > 0 else { return false; }
     if written >= wlen {
         node.tx_queue[idx] = GossipTxSlot { .. };
         return true;
     }
-    let _ = gossip_arena_shift_left(node.arena, base, GOSSIP_MAX_FRAME_WIRE, wlen, written);
+    let _ = gossip_arena_shift_left(node.arena, base, GOSSIP_MAX_TX_WIRE, wlen, written);
     node.tx_queue[idx].wire_len = wlen - written;
     return false;
-}
-
-fn open_tx_slot_stream(node: GossipNode&, ep: ie::Endpoint&, idx: i64) -> u64, u64, i64, i64, bool {
-    guard idx >= 0 && idx < node.tx_queue.len && idx < GOSSIP_MAX_TX_QUEUE else { return 0, 0, 0, 0, false; }
-    let peer = node.tx_queue[idx].peer;
-    let wlen = node.tx_queue[idx].wire_len;
-    guard wlen > 0 && wlen <= GOSSIP_MAX_FRAME_WIRE && !has_earlier_tx_for_peer(node, idx, peer) else {
-        return 0, 0, 0, 0, false;
-    }
-    let base = GOSSIP_ARENA_TX_BASE + idx * GOSSIP_MAX_FRAME_WIRE;
-    guard base >= 0 && base <= node.arena.len - GOSSIP_MAX_FRAME_WIRE else { return 0, 0, 0, 0, false; }
-    let cid, sid, ok_st = ensure_conn_tx_stream(node, ep, find_connected_peer_conn(node, peer));
-    return cid, sid, base, wlen, ok_st;
-}
-
-fn flush_single_tx_slot(node: GossipNode&, ep: ie::Endpoint&, idx: i64) -> bool {
-    let cid, sid, base, wlen, ok_st = open_tx_slot_stream(node, ep, idx);
-    guard ok_st && wlen > 0 && wlen <= GOSSIP_MAX_FRAME_WIRE else { return false; }
-    guard base >= 0 && base <= node.arena.len - GOSSIP_MAX_FRAME_WIRE else { return false; }
-    let win = node.arena[base..base + GOSSIP_MAX_FRAME_WIRE];
-    let written, ok_w = ie::endpoint_stream_write(ep, cid, sid, win[..wlen], false);
-    guard ok_w && written > 0 else { return false; }
-    return commit_tx_slot_progress(node, idx, base, wlen, written);
 }
 
 fn pick_next_tx_slot(node: const GossipNode&, skipped: const bool[:]) -> i64 {
@@ -713,13 +810,10 @@ fn pick_next_tx_slot(node: const GossipNode&, skipped: const bool[:]) -> i64 {
     var best_seq = core::U64_MAX;
     for i in node.tx_queue.len {
         let s .= node.tx_queue[i];
-        if !s.active || skipped[i] || has_earlier_tx_for_peer(node, i, s.peer) {
+        if !s.active || skipped[i] || has_earlier_tx_for_topic_peer(node, i, s.peer, s.topic) {
             continue;
         }
-        if best < 0 || s.tx_seq < best_seq {
-            best = i;
-            best_seq = s.tx_seq;
-        }
+        if best < 0 || s.tx_seq < best_seq { best = i; best_seq = s.tx_seq; }
     }
     return best;
 }
@@ -730,11 +824,7 @@ fn gossip_flush_tx_queue(node: GossipNode&, ep: ie::Endpoint&) -> i64 {
     for _ in GOSSIP_MAX_TX_QUEUE {
         let idx = pick_next_tx_slot(node, skipped[..]);
         if idx < 0 || idx >= GOSSIP_MAX_TX_QUEUE { break; }
-        if flush_single_tx_slot(node, ep, idx) {
-            flushed += 1;
-        } else {
-            skipped[idx] = true;
-        }
+        if flush_single_tx_slot(node, ep, idx) { flushed += 1; } else { skipped[idx] = true; }
     }
     return flushed;
 }
@@ -747,7 +837,7 @@ fn clear_peer_tx_queue(node: GossipNode&, peer: const ib::EndpointId&) {
     }
 }
 
-// ---- Bounded QUIC Stream RX Reassembly -------------------------------------
+// ---- Bounded QUIC Stream RX Reassembly (`StreamHeader` + Messages) ---------
 
 fn find_gossip_stream_slot(node: const GossipNode&, conn_id: u64, stream_id: u64) -> i64 {
     for &s, i in node.streams {
@@ -762,10 +852,7 @@ fn alloc_gossip_stream_slot(node: GossipNode&, conn_id: u64, stream_id: u64) -> 
     if existing >= 0 { return existing; }
     let entry = GossipStreamRxSlot { active: true, conn_id: conn_id, stream_id: stream_id, .. };
     for &s, i in node.streams {
-        if !s.active {
-            s = entry;
-            return i;
-        }
+        if !s.active { s = entry; return i; }
     }
     guard node.streams.len < GOSSIP_MAX_STREAMS else { return -1; }
     return if node.streams.try_push(entry) { node.streams.len - 1 } else { -1 };
@@ -912,7 +999,9 @@ fn prepare_gossip_stream_slice(
         return node.arena[..0], false;
     }
     let base = GOSSIP_ARENA_RX_BASE + sidx * GOSSIP_MAX_STREAM_RX;
-    guard rlen <= GOSSIP_MAX_STREAM_RX && base >= 0 && base <= node.arena.len else { return node.arena[..0], false; }
+    guard rlen <= GOSSIP_MAX_STREAM_RX && base >= 0 && base <= node.arena.len else {
+        return node.arena[..0], false;
+    }
     let tail = node.arena[base..];
     guard rlen <= tail.len else { return node.arena[..0], false; }
     let rbuf = tail[..rlen];
@@ -925,15 +1014,45 @@ fn prepare_gossip_stream_slice(
     return rbuf, true;
 }
 
+fn try_consume_gossip_stream_header(node: GossipNode&, ep: ie::Endpoint&, sidx: i64) -> bool {
+    guard sidx >= 0 && sidx < node.streams.len else { return false; }
+    if node.streams[sidx].header_parsed { return true; }
+    let cid = node.streams[sidx].conn_id;
+    let rlen = node.streams[sidx].rx_len;
+    let fin = node.streams[sidx].fin_seen;
+    let rbuf, ok_buf = prepare_gossip_stream_slice(node, ep, sidx, cid, rlen, fin);
+    guard ok_buf else { return false; }
+
+    var idx:   i64    = 0;
+    var topic: u8[32] = [0; 32];
+    var handles_close = false;
+    if !decode_gossip_stream_header_cursor(rbuf, idx, topic, handles_close) {
+        reject_gossip_stream_slot(node, ep, sidx, cid, GOSSIP_ERR_BAD_FRAME, "gossip bad stream header");
+        return false;
+    }
+    consume_gossip_stream_prefix(node, sidx, idx);
+    guard sidx < node.streams.len else { return false; }
+    let slot .= node.streams[sidx];
+    slot.header_parsed = true;
+    slot.topic = topic;
+    slot.handles_close = handles_close;
+    if slot.rx_len == 0 && slot.fin_seen { clear_gossip_stream_slot(node, sidx); return false; }
+    return slot.rx_len >= 4;
+}
+
 fn pop_gossip_stream_frame(node: GossipNode&, ep: ie::Endpoint&, sidx: i64, out_frame: GossipFrame&) -> bool {
     guard sidx >= 0 && sidx < node.streams.len && sidx < GOSSIP_MAX_STREAMS else { return false; }
+    guard node.streams[sidx].active else { return false; }
+    guard try_consume_gossip_stream_header(node, ep, sidx) else { return false; }
+    guard sidx < node.streams.len && node.streams[sidx].active else { return false; }
     let slot .= node.streams[sidx];
-    guard slot.active else { return false; }
     let cid = slot.conn_id;
+    let topic = slot.topic;
     let rbuf, ok_buf = prepare_gossip_stream_slice(node, ep, sidx, cid, slot.rx_len, slot.fin_seen);
     guard ok_buf else { return false; }
+
     var idx: i64 = 0;
-    if !decode_gossip_frame_cursor(rbuf, idx, out_frame) {
+    if !decode_gossip_frame_cursor(rbuf, idx, topic, out_frame) {
         out_frame = GossipFrame { .. };
         reject_gossip_stream_slot(node, ep, sidx, cid, GOSSIP_ERR_BAD_FRAME, "gossip decode failed");
         return false;
@@ -965,30 +1084,42 @@ fn alloc_or_evict_cache_slot(node: GossipNode&) -> i64 {
     return slot;
 }
 
-fn gossip_store_cached_msg(node: GossipNode&, msg_id: const GossipMsgId&, ev: const GossipEventPayload&, now_ns: u64) {
-    guard ev.payload.len <= GOSSIP_MAX_PAYLOAD && node.arena.len >= GOSSIP_ARENA_TOTAL_BYTES else { return; }
+fn gossip_store_cached_msg(
+    node:    GossipNode&,
+    topic:   const u8[32]&,
+    msg_id:  const GossipMsgId&,
+    content: const u8[:],
+    now_ns:  u64,
+) {
+    guard content.len <= GOSSIP_MAX_PAYLOAD && node.arena.len >= GOSSIP_ARENA_TOTAL_BYTES else { return; }
     if find_cached_msg_idx(node, msg_id) >= 0 { return; }
     let slot = alloc_or_evict_cache_slot(node);
     guard slot >= 0 && slot < node.cache.len && slot < GOSSIP_MSG_CACHE_CAP else { return; }
     node.cache[slot] = GossipCachedSlot {
-        active: true, msg_id: msg_id, topic: ev.topic, sender: ev.sender,
-        seq:    ev.seq, scope_sig: ev.scope_sig, payload_len: ev.payload.len, cached_ns: now_ns,
+        active: true, msg_id: msg_id, topic: topic, payload_len: content.len, cached_ns: now_ns,
     };
     let base = GOSSIP_ARENA_CACHE_BASE + slot * GOSSIP_MAX_PAYLOAD;
-    let _ = gossip_arena_write_at(node.arena, base, GOSSIP_MAX_PAYLOAD, 0, ev.payload[..]);
+    let _ = gossip_arena_write_at(node.arena, base, GOSSIP_MAX_PAYLOAD, 0, content);
 }
 
-fn gossip_lookup_cached_msg(node: const GossipNode&, msg_id: const GossipMsgId&, out_ev: GossipEventPayload&) -> bool {
+fn gossip_lookup_cached_msg(
+    node:        const GossipNode&,
+    msg_id:      const GossipMsgId&,
+    out_topic:   u8[32]&,
+    out_content: u8[..4096]&,
+) -> bool {
     let slot = find_cached_msg_idx(node, msg_id);
     guard slot >= 0 && slot < node.cache.len && slot < GOSSIP_MSG_CACHE_CAP else { return false; }
     let c .= node.cache[slot];
     let base = GOSSIP_ARENA_CACHE_BASE + slot * GOSSIP_MAX_PAYLOAD;
     let plen = c.payload_len;
-    guard plen >= 0 && plen <= GOSSIP_MAX_PAYLOAD && base >= 0 && base <= node.arena.len else { return false; }
+    guard plen >= 0 && plen <= GOSSIP_MAX_PAYLOAD && base >= 0 && base <= node.arena.len else {
+        return false;
+    }
     let tail = node.arena[base..];
     guard plen <= tail.len else { return false; }
-    out_ev = GossipEventPayload { topic: c.topic, sender: c.sender, seq: c.seq, scope_sig: c.scope_sig, .. };
-    return out_ev.payload.try_set(tail[..plen]);
+    out_topic = c.topic;
+    return out_content.try_set(tail[..plen]);
 }
 
 fn alloc_gossip_delivered_slot(node: GossipNode&) -> i64 {
@@ -1000,19 +1131,27 @@ fn alloc_gossip_delivered_slot(node: GossipNode&) -> i64 {
 }
 
 fn enqueue_gossip_delivery(
-    node: GossipNode&, via_peer: const ib::EndpointId&, msg_id: const GossipMsgId&, ev: const GossipEventPayload&,
+    node:     GossipNode&,
+    topic:    const u8[32]&,
+    via_peer: const ib::EndpointId&,
+    msg_id:   const GossipMsgId&,
+    scope:    GossipDeliveryScope,
+    round:    u16,
+    content:  const u8[:],
 ) -> bool {
-    guard ev.payload.len <= GOSSIP_MAX_PAYLOAD && node.arena.len >= GOSSIP_ARENA_TOTAL_BYTES else { return false; }
+    guard content.len <= GOSSIP_MAX_PAYLOAD && node.arena.len >= GOSSIP_ARENA_TOTAL_BYTES else {
+        return false;
+    }
     let slot = alloc_gossip_delivered_slot(node);
     guard slot >= 0 && slot < node.delivered.len && slot < GOSSIP_MAX_DELIVERED else { return false; }
     let ord = node.next_delivery_order;
     node.next_delivery_order = core::add_sat_u64(ord, 1);
     node.delivered[slot] = GossipDeliveredMeta {
-        active:    true, topic: ev.topic, sender: ev.sender, seq: ev.seq,
-        scope_sig: ev.scope_sig, msg_id: msg_id, via_peer: via_peer, payload_len: ev.payload.len, order: ord,
+        active: true, topic: topic, msg_id: msg_id, via_peer: via_peer,
+        scope:  scope, round: round, payload_len: content.len, order: ord,
     };
     let base = GOSSIP_ARENA_DELIV_BASE + slot * GOSSIP_MAX_PAYLOAD;
-    return gossip_arena_write_at(node.arena, base, GOSSIP_MAX_PAYLOAD, 0, ev.payload[..]);
+    return gossip_arena_write_at(node.arena, base, GOSSIP_MAX_PAYLOAD, 0, content);
 }
 
 // Polls the oldest verified incoming gossip event into `out_ev`, returning `false` if empty.
@@ -1022,13 +1161,9 @@ fn gossip_poll_delivered(node: GossipNode&, out_ev: GossipDeliveredEvent&) -> bo
     var best_ord = core::U64_MAX;
     for i in node.delivered.len {
         let d .= node.delivered[i];
-        if d.active && (best_idx < 0 || d.order < best_ord) {
-            best_idx = i;
-            best_ord = d.order;
-        }
+        if d.active && (best_idx < 0 || d.order < best_ord) { best_idx = i; best_ord = d.order; }
     }
-    guard best_idx >= 0 && best_idx < node.delivered.len
-        && best_idx < GOSSIP_MAX_DELIVERED else {
+    guard best_idx >= 0 && best_idx < node.delivered.len && best_idx < GOSSIP_MAX_DELIVERED else {
         return false;
     }
     let d .= node.delivered[best_idx];
@@ -1041,49 +1176,15 @@ fn gossip_poll_delivered(node: GossipNode&, out_ev: GossipDeliveredEvent&) -> bo
     let tail = node.arena[base..];
     guard plen <= tail.len else { d = GossipDeliveredMeta { .. }; return false; }
     out_ev = GossipDeliveredEvent {
-        topic: d.topic, via_peer: d.via_peer, msg_id: d.msg_id,
-        event: GossipEventPayload {
-            topic: d.topic, sender: d.sender, seq: d.seq, scope_sig: d.scope_sig, ..
-        },
+        topic: d.topic, via_peer: d.via_peer, msg_id: d.msg_id, scope: d.scope, round: d.round, ..
     };
-    let ok_p = out_ev.event.payload.try_set(tail[..plen]);
+    let ok_p = out_ev.content.try_set(tail[..plen]);
     d = GossipDeliveredMeta { .. };
     if !ok_p { out_ev = GossipDeliveredEvent { .. }; }
     return ok_p;
 }
 
-// ---- Bounded Seen-Message Ring Buffer & Replay Protection ------------------
-
-fn find_sender_seq_slot(st: const GossipTopicState&, sender: const ib::EndpointId&) -> i64 {
-    for &s, i in st.sender_seqs {
-        if s.active && core::ct_eq_bytes(s.sender.bytes[..], sender.bytes[..]) { return i; }
-    }
-    return -1;
-}
-
-fn alloc_sender_seq_slot(st: GossipTopicState&, sender: const ib::EndpointId&, now_ns: u64) -> i64 {
-    let existing = find_sender_seq_slot(st, sender);
-    if existing >= 0 { return existing; }
-    var oldest_idx: i64 = 0;
-    var oldest_ns = core::U64_MAX;
-    let fresh = GossipSenderSeq { active: true, sender: sender, last_seen_ns: now_ns, .. };
-    for &s, i in st.sender_seqs {
-        if !s.active {
-            s = fresh;
-            return i;
-        }
-        if i == 0 || s.last_seen_ns < oldest_ns {
-            oldest_idx = i;
-            oldest_ns = s.last_seen_ns;
-        }
-    }
-    if st.sender_seqs.len < GOSSIP_SENDER_SEQ_CAP && st.sender_seqs.try_push(fresh) {
-        return st.sender_seqs.len - 1;
-    }
-    guard oldest_idx >= 0 && oldest_idx < st.sender_seqs.len else { return -1; }
-    st.sender_seqs[oldest_idx] = fresh;
-    return oldest_idx;
-}
+// ---- Bounded Seen-Message Ring Buffer --------------------------------------
 
 fn is_msg_id_in_seen_ring(st: const GossipTopicState&, msg_id: const GossipMsgId&) -> bool {
     for &s in st.seen_ring {
@@ -1092,72 +1193,16 @@ fn is_msg_id_in_seen_ring(st: const GossipTopicState&, msg_id: const GossipMsgId
     return false;
 }
 
-fn is_sender_seq_in_seen_ring(
-    st: const GossipTopicState&, sender: const ib::EndpointId&, seq: u64,
-) -> bool {
-    for &s in st.seen_ring {
-        if s.active && s.seq == seq && core::ct_eq_bytes(s.sender.bytes[..], sender.bytes[..]) {
-            return true;
-        }
-    }
-    return false;
-}
-
-fn is_gossip_replay_rejected(
-    st:     const GossipTopicState&,
-    sender: const ib::EndpointId&,
-    seq:    u64,
-) -> bool {
-    guard seq > 0 else { return true; }
-    let sidx = find_sender_seq_slot(st, sender);
-    guard sidx >= 0 && sidx < st.sender_seqs.len else { return false; }
-    return seq <= st.sender_seqs[sidx].evicted_floor_seq;
-}
-
-fn evict_seen_ring_slot(st: GossipTopicState&, slot: i64, entry: const GossipSeenEntry&) {
-    guard slot >= 0 && slot < st.seen_ring.len else { return; }
-    let old .= st.seen_ring[slot];
-    if old.active {
-        let ev_idx = find_sender_seq_slot(st, old.sender);
-        if ev_idx >= 0 && ev_idx < st.sender_seqs.len {
-            let seq_slot .= st.sender_seqs[ev_idx];
-            if old.seq > seq_slot.evicted_floor_seq {
-                seq_slot.evicted_floor_seq = old.seq;
-            }
-        }
-    }
-    st.seen_ring[slot] = entry;
-}
-
-fn record_gossip_seen(
-    st:     GossipTopicState&,
-    msg_id: const GossipMsgId&,
-    sender: const ib::EndpointId&,
-    seq:    u64,
-    now_ns: u64,
-) {
-    let entry = GossipSeenEntry {
-        active:  true,
-        msg_id:  msg_id,
-        sender:  sender,
-        seq:     seq,
-        seen_ns: now_ns,
-    };
+fn record_gossip_seen(st: GossipTopicState&, msg_id: const GossipMsgId&, now_ns: u64) {
+    let entry = GossipSeenEntry { active: true, msg_id: msg_id, seen_ns: now_ns };
     if st.seen_ring.len < GOSSIP_SEEN_RING_CAP {
         let _ = st.seen_ring.try_push(entry);
-    } else {
-        let slot = st.seen_head % GOSSIP_SEEN_RING_CAP;
-        st.seen_head = (slot + 1) % GOSSIP_SEEN_RING_CAP;
-        evict_seen_ring_slot(st, slot, entry);
+        return;
     }
-    let sidx = alloc_sender_seq_slot(st, sender, now_ns);
-    if sidx >= 0 && sidx < st.sender_seqs.len {
-        let seq_slot .= st.sender_seqs[sidx];
-        if seq > seq_slot.highest_seq {
-            seq_slot.highest_seq = seq;
-        }
-        seq_slot.last_seen_ns = now_ns;
-    }
+    let slot = st.seen_head % GOSSIP_SEEN_RING_CAP;
+    st.seen_head = (slot + 1) % GOSSIP_SEEN_RING_CAP;
+    guard slot >= 0 && slot < st.seen_ring.len else { return; }
+    st.seen_ring[slot] = entry;
 }
 
 // ---- HyParView Active & Passive View Management ----------------------------
@@ -1171,9 +1216,7 @@ fn find_active_peer_idx(st: const GossipTopicState&, peer: const ib::EndpointId&
 
 fn count_active_peers(st: const GossipTopicState&) -> i64 {
     var cnt: i64 = 0;
-    for &p in st.active_peers {
-        if p.active { cnt += 1; }
-    }
+    for &p in st.active_peers { if p.active { cnt += 1; } }
     return cnt;
 }
 
@@ -1186,9 +1229,28 @@ fn find_passive_peer_idx(st: const GossipTopicState&, peer: const ib::EndpointId
 
 fn remove_passive_peer(st: GossipTopicState&, peer: const ib::EndpointId&) {
     let idx = find_passive_peer_idx(st, peer);
-    if idx >= 0 && idx < st.passive_peers.len {
-        st.passive_peers[idx] = GossipPassivePeer { .. };
+    if idx >= 0 && idx < st.passive_peers.len { st.passive_peers[idx] = GossipPassivePeer { .. }; }
+}
+
+fn add_pending_neighbor_peer(st: GossipTopicState&, peer: const ib::EndpointId&) {
+    for &p in st.pending_peers {
+        if core::ct_eq_bytes(p.bytes[..], peer.bytes[..]) { return; }
     }
+    if st.pending_peers.len < GOSSIP_PENDING_PEER_CAP {
+        let _ = st.pending_peers.try_push(peer);
+    }
+}
+
+fn take_pending_neighbor_peer(st: GossipTopicState&, peer: const ib::EndpointId&) -> bool {
+    for &p, i in st.pending_peers {
+        if core::ct_eq_bytes(p.bytes[..], peer.bytes[..]) {
+            let last = st.pending_peers.len - 1;
+            if i < last { st.pending_peers[i] = st.pending_peers[last]; }
+            st.pending_peers.pop();
+            return true;
+        }
+    }
+    return false;
 }
 
 fn make_passive_peer_entry(
@@ -1221,24 +1283,13 @@ fn add_passive_peer_entry(
     let entry = make_passive_peer_entry(node, peer, now_ns);
     let st .= node.topics[tidx];
     let existing = find_passive_peer_idx(st, peer);
-    if existing >= 0 && existing < st.passive_peers.len {
-        st.passive_peers[existing] = entry;
-        return;
-    }
+    if existing >= 0 && existing < st.passive_peers.len { st.passive_peers[existing] = entry; return; }
     for &pp in st.passive_peers {
-        if !pp.active {
-            pp = entry;
-            return;
-        }
+        if !pp.active { pp = entry; return; }
     }
-    if st.passive_peers.len < node.cfg.max_passive {
-        let _ = st.passive_peers.try_push(entry);
-        return;
-    }
+    if st.passive_peers.len < node.cfg.max_passive { let _ = st.passive_peers.try_push(entry); return; }
     let drop_i = gossip_rand_idx(node, st.passive_peers.len);
-    if drop_i >= 0 && drop_i < st.passive_peers.len {
-        st.passive_peers[drop_i] = entry;
-    }
+    if drop_i >= 0 && drop_i < st.passive_peers.len { st.passive_peers[drop_i] = entry; }
 }
 
 fn pick_random_active_idx(
@@ -1264,15 +1315,11 @@ fn send_gossip_disconnect(
     ep:     ie::Endpoint&,
     topic:  const u8[32]&,
     peer:   const ib::EndpointId&,
-    wait:   bool,
+    alive:  bool,
     now_ns: u64,
 ) {
     let frame = GossipFrame {
-        kind:                  GossipFrameKind.Disconnect,
-        topic:                 topic,
-        sender:                node.local_id,
-        wait_before_reconnect: wait,
-        ..
+        kind: GossipFrameKind.Disconnect, topic: topic, alive: alive, respond: false, ..
     };
     let _ = gossip_send_frame_to_peer(node, ep, peer, frame, now_ns);
 }
@@ -1385,15 +1432,17 @@ fn promote_passive_peer(
     let pidx = pick_passive_candidate_idx(node, tidx, exclude_peer);
     let cand, ok_cand = take_promoted_passive_cand(node, tidx, pidx);
     guard ok_cand && tidx < node.topics.len else { return false; }
-    let prio = if count_active_peers(node.topics[tidx]) == 0 { NeighborPriority.High } else { NeighborPriority.Low };
-    guard add_active_peer(node, ep, tidx, cand.peer, now_ns) else { return false; }
-    var frame = GossipFrame {
-        kind: GossipFrameKind.Neighbor, topic: topic, sender: node.local_id, priority: prio, ..
+    let prio = if count_active_peers(node.topics[tidx]) == 0 {
+        NeighborPriority.High
+    } else {
+        NeighborPriority.Low
     };
-    attach_local_addr_to_frame(node, frame);
-    let _ = gossip_send_frame_to_peer(node, ep, cand.peer, frame, now_ns);
-    node.failover_promotions += 1;
-    return true;
+    add_pending_neighbor_peer(node.topics[tidx], cand.peer);
+    var frame = GossipFrame { kind: GossipFrameKind.Neighbor, topic: topic, priority: prio, .. };
+    attach_local_peer_data(node, frame.peer_info);
+    let ok_s = gossip_send_frame_to_peer(node, ep, cand.peer, frame, now_ns);
+    if ok_s { node.failover_promotions += 1; }
+    return ok_s;
 }
 
 // ---- Plumtree Eager/Lazy Push, IHave Batching & Repair Timers --------------
@@ -1414,6 +1463,7 @@ fn queue_ihave_for_peer(
     tidx:   i64,
     peer:   const ib::EndpointId&,
     msg_id: const GossipMsgId&,
+    round:  u16,
     now_ns: u64,
 ) {
     guard tidx >= 0 && tidx < node.topics.len else { return; }
@@ -1428,16 +1478,11 @@ fn queue_ihave_for_peer(
             return;
         }
     }
-    let item = GossipPendingIHave { active: true, peer: peer, msg_id: msg_id };
+    let item = GossipPendingIHave { active: true, peer: peer, msg_id: msg_id, round: round };
     for i in st.ihave_queue.len {
-        if !st.ihave_queue[i].active {
-            st.ihave_queue[i] = item;
-            return;
-        }
+        if !st.ihave_queue[i].active { st.ihave_queue[i] = item; return; }
     }
-    if st.ihave_queue.len < GOSSIP_IHAVE_QUEUE_CAP {
-        let _ = st.ihave_queue.try_push(item);
-    }
+    if st.ihave_queue.len < GOSSIP_IHAVE_QUEUE_CAP { let _ = st.ihave_queue.try_push(item); }
 }
 
 fn add_missing_candidate(entry: GossipMissingEntry&, peer: const ib::EndpointId&) {
@@ -1451,6 +1496,7 @@ fn add_or_update_missing_msg(
     node:   GossipNode&,
     tidx:   i64,
     msg_id: const GossipMsgId&,
+    round:  u16,
     peer:   const ib::EndpointId&,
     now_ns: u64,
 ) {
@@ -1463,15 +1509,11 @@ fn add_or_update_missing_msg(
         }
     }
     var entry = GossipMissingEntry {
-        active:      true,
-        msg_id:      msg_id,
-        deadline_ns: core::add_sat_u64(now_ns, node.cfg.ihave_timeout_ns),
-        ..
+        active:      true, msg_id: msg_id, round: round,
+        deadline_ns: core::add_sat_u64(now_ns, node.cfg.ihave_timeout_ns), ..
     };
     let _ = entry.candidates.try_push(peer);
-    for &m in st.missing {
-        if !m.active { m = entry; return; }
-    }
+    for &m in st.missing { if !m.active { m = entry; return; } }
     if st.missing.len < GOSSIP_MISSING_CAP { let _ = st.missing.try_push(entry); }
 }
 
@@ -1493,18 +1535,15 @@ fn flush_topic_ihave_for_peer(
 ) {
     guard tidx >= 0 && tidx < node.topics.len else { return; }
     let st .= node.topics[tidx];
-    var frame = GossipFrame {
-        kind: GossipFrameKind.IHave, topic: st.topic, sender: node.local_id, ..
-    };
+    var frame = GossipFrame { kind: GossipFrameKind.IHave, topic: st.topic, .. };
     for &item in st.ihave_queue {
         if item.active && core::ct_eq_bytes(item.peer.bytes[..], target.bytes[..]) {
-            if frame.msg_ids.try_push(item.msg_id) {
-                item = GossipPendingIHave { .. };
-            }
-            if frame.msg_ids.len >= GOSSIP_MAX_MSG_IDS { break; }
+            let ih = GossipIHaveItem { id: item.msg_id, round: item.round };
+            if frame.ihaves.try_push(ih) { item = GossipPendingIHave { .. }; }
+            if frame.ihaves.len >= GOSSIP_MAX_IHAVE_ITEMS { break; }
         }
     }
-    if frame.msg_ids.len > 0 {
+    if frame.ihaves.len > 0 {
         let _ = gossip_send_frame_to_peer(node, ep, target, frame, now_ns);
     }
 }
@@ -1539,11 +1578,7 @@ fn pop_missing_candidate(entry: GossipMissingEntry&) -> ib::EndpointId, bool {
 }
 
 fn trigger_missing_repair(
-    node:   GossipNode&,
-    ep:     ie::Endpoint&,
-    tidx:   i64,
-    midx:   i64,
-    now_ns: u64,
+    node: GossipNode&, ep: ie::Endpoint&, tidx: i64, midx: i64, now_ns: u64,
 ) {
     guard tidx >= 0 && tidx < node.topics.len else { return; }
     let st .= node.topics[tidx];
@@ -1551,16 +1586,15 @@ fn trigger_missing_repair(
     let topic = st.topic;
     let m .= st.missing[midx];
     let msg_id = m.msg_id;
+    let round = m.round;
     let cand, ok = pop_missing_candidate(m);
     if !ok { m = GossipMissingEntry { .. }; return; }
     let _ = set_active_peer_eager(st, cand, true);
-    let graft_f = GossipFrame { kind: GossipFrameKind.Graft, topic: topic, sender: node.local_id, .. };
+    let graft_f = GossipFrame {
+        kind: GossipFrameKind.Graft, topic: topic, has_msg_id: true, msg_id: msg_id, round: round, ..
+    };
     let _ = gossip_send_frame_to_peer(node, ep, cand, graft_f, now_ns);
 
-    var iwant_f = GossipFrame { kind: GossipFrameKind.IWant, topic: topic, sender: node.local_id, .. };
-    if iwant_f.msg_ids.try_push(msg_id) {
-        let _ = gossip_send_frame_to_peer(node, ep, cand, iwant_f, now_ns);
-    }
     guard tidx < node.topics.len else { return; }
     let st2 .= node.topics[tidx];
     guard midx < st2.missing.len else { return; }
@@ -1590,25 +1624,29 @@ fn distribute_gossip_msg(
     node:         GossipNode&,
     ep:           ie::Endpoint&,
     tidx:         i64,
+    topic:        const u8[32]&,
     exclude_peer: const ib::EndpointId&,
     msg_id:       const GossipMsgId&,
-    ev:           const GossipEventPayload&,
+    scope:        GossipDeliveryScope,
+    round:        u16,
+    content:      const u8[:],
     now_ns:       u64,
 ) {
-    guard tidx >= 0 && tidx < node.topics.len else { return; }
+    guard tidx >= 0 && tidx < node.topics.len && content.len <= GOSSIP_MAX_PAYLOAD else { return; }
     let st .= node.topics[tidx];
-    let frame = GossipFrame {
-        kind: GossipFrameKind.GossipMsg, topic: ev.topic, sender: node.local_id, event: ev, ..
+    var frame = GossipFrame {
+        kind: GossipFrameKind.GossipMsg, topic: topic, msg_id: msg_id, scope: scope, round: round, ..
     };
+    guard frame.content.try_set(content) else { return; }
     let peers = st.active_peers;
     for &p in peers {
         guard p.active && !core::ct_eq_bytes(p.peer.bytes[..], exclude_peer.bytes[..]) else {
             continue;
         }
-        if p.eager {
+        if p.eager || scope == GossipDeliveryScope.Neighbors {
             let _ = gossip_send_frame_to_peer(node, ep, p.peer, frame, now_ns);
         } else {
-            queue_ihave_for_peer(node, tidx, p.peer, msg_id, now_ns);
+            queue_ihave_for_peer(node, tidx, p.peer, msg_id, round, now_ns);
         }
     }
 }

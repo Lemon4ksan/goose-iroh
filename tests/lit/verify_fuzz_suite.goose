@@ -68,16 +68,15 @@ fn test_valid_wire_seeds(t: lit::T&) {
         sub.assert_true(ok_sk);
         let id = ib::secret_key_public(sk);
         let topic = ip::gossip_topic_from_name("fuzz:topic");
-        let ev, _, ok_ev = ip::gossip_sign_event(sk, topic, 1, "hello-gossip");
-        sub.assert_true(ok_ev);
+        let mid = ip::gossip_content_msg_id("hello-gossip");
 
         var gf = ip::GossipFrame {
             kind:   ip::GossipFrameKind.GossipMsg,
             topic:  topic,
-            sender: id,
-            event:  ev,
+            msg_id: mid,
             ..
         };
+        sub.assert_true(gf.content.try_set("hello-gossip"));
         var wire: u8[>..] = [];
         sub.assert_true(ip::encode_gossip_frame(gf, wire));
         sub.assert_true(fuzz_target_gossip_frames(wire[..]) != 0);
@@ -176,7 +175,8 @@ fn test_malformed_and_cursor_rollback_stress(t: lit::T&) {
         sub.assert_true(!ip::decode_agent_frame_cursor("\xAA\xBB\xCC\x00\x00\x00\x04bad!", idx, af));
         sub.assert_eq(idx, 3, "agent frame cursor rolls back");
         var gf = ip::GossipFrame { .. };
-        sub.assert_true(!ip::decode_gossip_frame_cursor("\xAA\xBB\xCC\x00\x00\x00\x04bad!", idx, gf));
+        let topic_zero: u8[32] = [0; 32];
+        sub.assert_true(!ip::decode_gossip_frame_cursor("\xAA\xBB\xCC\x00\x00\x00\x04bad!", idx, topic_zero, gf));
         sub.assert_eq(idx, 3, "gossip frame cursor rolls back");
         let _, ok_tok = ie::parse_peer_cap_token_at("\xAA\xBB\xCC\x00\x05bad!!", idx);
         sub.assert_true(!ok_tok && idx == 3, "peer cap token cursor rolls back");

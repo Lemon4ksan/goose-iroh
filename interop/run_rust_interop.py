@@ -1383,6 +1383,194 @@ def run_mdns_interop_both(rust_exe: Path, goose_id: str) -> None:
         disc_srv.close()
 
 
+GOSSIP_TOPIC_HEX = "5a" * 32
+
+
+def run_gossip_goose_joins_rust(rust_exe: Path) -> None:
+    srv = ManagedProc(
+        [
+            str(rust_exe),
+            "--mode",
+            "gossip-bootstrap",
+            "--seed-hex",
+            SEED_RUST_HEX,
+            "--topic-hex",
+            GOSSIP_TOPIC_HEX,
+            "--msg",
+            "swarm:from-goose",
+            "--reply-msg",
+            "swarm:from-rust",
+            "--timeout-ms",
+            "15000",
+        ],
+        "rust_gossip_bootstrap",
+    )
+    try:
+        ready = srv.wait_ready(timeout_s=12.0)
+        run_oneshot(
+            [
+                str(GOOSE_PEER_EXE),
+                "--mode",
+                "gossip-join",
+                "--seed-hex",
+                SEED_GOOSE_HEX,
+                "--topic-hex",
+                GOSSIP_TOPIC_HEX,
+                "--peer-id-hex",
+                ready["id"],
+                "--peer-port",
+                ready["udp_port"],
+                "--msg",
+                "swarm:from-goose",
+                "--expect-reply",
+                "swarm:from-rust",
+                "--timeout-ms",
+                "15000",
+            ],
+            "goose_gossip_join",
+            "GOOSE_GOSSIP_JOIN_OK",
+            timeout_s=18.0,
+        )
+        srv.wait_ok("RUST_GOSSIP_BOOTSTRAP_OK", timeout_s=15.0)
+    finally:
+        srv.close()
+
+
+def run_gossip_rust_joins_goose(rust_exe: Path) -> None:
+    srv = ManagedProc(
+        [
+            str(GOOSE_PEER_EXE),
+            "--mode",
+            "gossip-bootstrap",
+            "--seed-hex",
+            SEED_GOOSE_HEX,
+            "--topic-hex",
+            GOSSIP_TOPIC_HEX,
+            "--msg",
+            "swarm:from-rust",
+            "--reply-msg",
+            "swarm:from-goose",
+            "--timeout-ms",
+            "15000",
+        ],
+        "goose_gossip_bootstrap",
+    )
+    try:
+        ready = srv.wait_ready(timeout_s=12.0)
+        run_oneshot(
+            [
+                str(rust_exe),
+                "--mode",
+                "gossip-join",
+                "--seed-hex",
+                SEED_RUST_HEX,
+                "--topic-hex",
+                GOSSIP_TOPIC_HEX,
+                "--peer-id-hex",
+                ready["id"],
+                "--peer-port",
+                ready["udp_port"],
+                "--msg",
+                "swarm:from-rust",
+                "--expect-reply",
+                "swarm:from-goose",
+                "--timeout-ms",
+                "15000",
+            ],
+            "rust_gossip_join",
+            "RUST_GOSSIP_JOIN_OK",
+            timeout_s=18.0,
+        )
+        srv.wait_ok("GOOSE_GOSSIP_BOOTSTRAP_OK", timeout_s=15.0)
+    finally:
+        srv.close()
+
+
+def run_gossip_3node_hybrid_mesh(rust_exe: Path) -> None:
+    seed_a = "61" * 32
+    seed_b = "62" * 32
+    seed_c = "63" * 32
+    hub = ManagedProc(
+        [
+            str(GOOSE_PEER_EXE),
+            "--mode",
+            "gossip-mesh-hub",
+            "--seed-hex",
+            seed_b,
+            "--topic-hex",
+            GOSSIP_TOPIC_HEX,
+            "--msg",
+            "from-rust-a",
+            "--expect-reply",
+            "from-rust-c",
+            "--reply-msg",
+            "from-goose-b",
+            "--timeout-ms",
+            "15000",
+        ],
+        "goose_gossip_mesh_hub",
+    )
+    try:
+        ready = hub.wait_ready(timeout_s=12.0)
+        peer_a = ManagedProc(
+            [
+                str(rust_exe),
+                "--mode",
+                "gossip-mesh-peer",
+                "--seed-hex",
+                seed_a,
+                "--topic-hex",
+                GOSSIP_TOPIC_HEX,
+                "--peer-id-hex",
+                ready["id"],
+                "--peer-port",
+                ready["udp_port"],
+                "--msg",
+                "from-rust-a",
+                "--expect-reply",
+                "from-goose-b",
+                "--reply-msg",
+                "from-rust-c",
+                "--timeout-ms",
+                "15000",
+            ],
+            "rust_gossip_mesh_a",
+        )
+        peer_c = ManagedProc(
+            [
+                str(rust_exe),
+                "--mode",
+                "gossip-mesh-peer",
+                "--seed-hex",
+                seed_c,
+                "--topic-hex",
+                GOSSIP_TOPIC_HEX,
+                "--peer-id-hex",
+                ready["id"],
+                "--peer-port",
+                ready["udp_port"],
+                "--msg",
+                "from-rust-c",
+                "--expect-reply",
+                "from-goose-b",
+                "--reply-msg",
+                "from-rust-a",
+                "--timeout-ms",
+                "15000",
+            ],
+            "rust_gossip_mesh_c",
+        )
+        try:
+            peer_a.wait_ok("RUST_GOSSIP_MESH_OK", timeout_s=18.0)
+            peer_c.wait_ok("RUST_GOSSIP_MESH_OK", timeout_s=18.0)
+            hub.wait_ok("GOOSE_GOSSIP_MESH_OK", timeout_s=18.0)
+        finally:
+            peer_a.close()
+            peer_c.close()
+    finally:
+        hub.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run goose-iroh <-> Rust vendor/iroh interop suite")
     parser.add_argument("--offline", action="store_true", help="Pass --offline to cargo build")
@@ -1524,6 +1712,18 @@ def main() -> int:
         (
             "mdns_interop_both",
             lambda: run_mdns_interop_both(rust_exe, goose_id),
+        ),
+        (
+            "gossip_goose_joins_rust_swarm",
+            lambda: run_gossip_goose_joins_rust(rust_exe),
+        ),
+        (
+            "gossip_rust_joins_goose_swarm",
+            lambda: run_gossip_rust_joins_goose(rust_exe),
+        ),
+        (
+            "gossip_3node_hybrid_mesh_interop",
+            lambda: run_gossip_3node_hybrid_mesh(rust_exe),
         ),
     ]
 
