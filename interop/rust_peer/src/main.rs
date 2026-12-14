@@ -2,8 +2,10 @@
 // Copyright (c) 2026 Lemon4ksan
 
 mod blobs_peer;
+mod dgram_mp_peer;
 mod dns_peer;
 mod irpc_interop;
+mod mdns_peer;
 mod node_peer;
 mod pkarr_srv;
 mod relay_peer;
@@ -19,8 +21,17 @@ use n0_error::{Result, StdResultExt, anyerr};
 
 use crate::{
     blobs_peer::{BlobsClientArgs, BlobsServerArgs, run_blobs_client_mode, run_blobs_server_mode},
+    dgram_mp_peer::{
+        DgramMpClientArgs, DgramMpServerArgs, run_dgram_mp_client_mode, run_dgram_mp_server_mode,
+    },
     dns_peer::{DnsCheckArgs, DnsServerArgs, run_dns_check_mode, run_dns_server_mode},
-    irpc_interop::{IrpcClientArgs, IrpcServerArgs, run_irpc_client_mode, run_irpc_server_mode},
+    irpc_interop::{
+        IrpcClientArgs, IrpcInteropMode, IrpcServerArgs, run_irpc_client_mode,
+        run_irpc_server_mode,
+    },
+    mdns_peer::{
+        MdnsAnnounceArgs, MdnsVerifyArgs, run_mdns_announce_mode, run_mdns_verify_goose_mode,
+    },
     node_peer::{NodeArgs, run_iroh_node_mode},
     relay_peer::{RelayArgs, RelayClientArgs, run_relay_client_mode, run_relay_server_mode},
 };
@@ -79,6 +90,8 @@ async fn main() -> Result<()> {
     let mut blob_seed: u8 = 7;
     let mut tamper_bao = false;
     let mut skip_bad = false;
+    let mut irpc_mode_str = String::new();
+    let mut quic_port: u16 = 0;
     let mut timeout_ms: u64 = 15000;
 
     let mut i = 1;
@@ -123,6 +136,8 @@ async fn main() -> Result<()> {
             "--blob-seed" => blob_seed = take_val(&args, &mut i)?.parse().anyerr()?,
             "--tamper-bao" => tamper_bao = take_val(&args, &mut i)? == "1",
             "--skip-bad" => skip_bad = take_val(&args, &mut i)? == "1",
+            "--irpc-mode" => irpc_mode_str = take_val(&args, &mut i)?,
+            "--quic-port" => quic_port = take_val(&args, &mut i)?.parse().anyerr()?,
             "--timeout-ms" => timeout_ms = take_val(&args, &mut i)?.parse().anyerr()?,
             other => return Err(anyerr!("unknown flag: {other}")),
         }
@@ -216,22 +231,88 @@ async fn main() -> Result<()> {
             .await
         }
         "irpc-server" => {
+            let irpc_mode = if irpc_mode_str.is_empty() && skip_bad {
+                IrpcInteropMode::SkipBad
+            } else {
+                IrpcInteropMode::parse(&irpc_mode_str)?
+            };
             run_irpc_server_mode(IrpcServerArgs {
                 seed_bytes,
                 alpn,
-                skip_bad,
+                irpc_mode,
                 timeout_ms,
             })
             .await
         }
         "irpc-client" => {
+            let irpc_mode = if irpc_mode_str.is_empty() && skip_bad {
+                IrpcInteropMode::SkipBad
+            } else {
+                IrpcInteropMode::parse(&irpc_mode_str)?
+            };
             run_irpc_client_mode(IrpcClientArgs {
                 seed_bytes,
                 peer_id: peer_id.ok_or_else(|| anyerr!("--peer-id-hex required"))?,
                 peer_port,
                 alpn,
-                skip_bad,
+                irpc_mode,
                 timeout_ms,
+            })
+            .await
+        }
+        "dgram-server" => {
+            run_dgram_mp_server_mode(DgramMpServerArgs {
+                seed_bytes,
+                alpn,
+                multipath: false,
+                timeout_ms,
+            })
+            .await
+        }
+        "dgram-client" => {
+            run_dgram_mp_client_mode(DgramMpClientArgs {
+                seed_bytes,
+                peer_id: peer_id.ok_or_else(|| anyerr!("--peer-id-hex required"))?,
+                peer_port,
+                alpn,
+                multipath: false,
+                timeout_ms,
+            })
+            .await
+        }
+        "mp-server" => {
+            run_dgram_mp_server_mode(DgramMpServerArgs {
+                seed_bytes,
+                alpn,
+                multipath: true,
+                timeout_ms,
+            })
+            .await
+        }
+        "mp-client" => {
+            run_dgram_mp_client_mode(DgramMpClientArgs {
+                seed_bytes,
+                peer_id: peer_id.ok_or_else(|| anyerr!("--peer-id-hex required"))?,
+                peer_port,
+                alpn,
+                multipath: true,
+                timeout_ms,
+            })
+            .await
+        }
+        "mdns-verify-goose" => {
+            run_mdns_verify_goose_mode(MdnsVerifyArgs {
+                expect_peer: peer_id.ok_or_else(|| anyerr!("--peer-id-hex required"))?,
+                expect_quic_port: quic_port,
+                timeout_ms,
+            })
+            .await
+        }
+        "mdns-announce" => {
+            run_mdns_announce_mode(MdnsAnnounceArgs {
+                seed_bytes,
+                target_port: peer_port,
+                quic_port,
             })
             .await
         }

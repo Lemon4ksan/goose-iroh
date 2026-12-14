@@ -1066,98 +1066,116 @@ def run_blobs_bao_rust_to_goose(rust_exe: Path, goose_id: str, *, tamper: bool) 
 IRPC_INTEROP_ALPN = "iroh-irpc-interop/1"
 
 
-def run_irpc_goose_to_rust(rust_exe: Path, skip_bad: bool = False) -> None:
-    tag = "skip_bad" if skip_bad else "full"
-    srv = ManagedProc(
-        [
-            str(rust_exe),
-            "--mode",
-            "irpc-server",
-            "--seed-hex",
-            SEED_RUST_HEX,
-            "--alpn",
-            IRPC_INTEROP_ALPN,
-            "--skip-bad",
-            "1" if skip_bad else "0",
-            "--timeout-ms",
-            "15000",
-        ],
-        f"rust_irpc_server_{tag}",
-    )
+def run_irpc_goose_to_rust(
+    rust_exe: Path,
+    skip_bad: bool = False,
+    irpc_mode: str = "",
+) -> None:
+    tag = irpc_mode if irpc_mode else ("skip_bad" if skip_bad else "full")
+    srv_cmd = [
+        str(rust_exe),
+        "--mode",
+        "irpc-server",
+        "--seed-hex",
+        SEED_RUST_HEX,
+        "--alpn",
+        IRPC_INTEROP_ALPN,
+        "--skip-bad",
+        "1" if skip_bad else "0",
+        "--timeout-ms",
+        "20000",
+    ]
+    cli_cmd = [
+        str(GOOSE_PEER_EXE),
+        "--mode",
+        "irpc-client",
+        "--seed-hex",
+        SEED_GOOSE_HEX,
+        "--peer-id-hex",
+        "",
+        "--peer-ip",
+        "127.0.0.1",
+        "--peer-port",
+        "",
+        "--alpn",
+        IRPC_INTEROP_ALPN,
+        "--skip-bad",
+        "1" if skip_bad else "0",
+        "--timeout-ms",
+        "18000",
+    ]
+    if irpc_mode:
+        srv_cmd.extend(["--irpc-mode", irpc_mode])
+        cli_cmd.extend(["--irpc-mode", irpc_mode])
+
+    srv = ManagedProc(srv_cmd, f"rust_irpc_server_{tag}")
     try:
         ready = srv.wait_ready(timeout_s=15.0)
+        cli_cmd[cli_cmd.index("--peer-id-hex") + 1] = ready["id"]
+        cli_cmd[cli_cmd.index("--peer-port") + 1] = ready["udp_port"]
         run_oneshot(
-            [
-                str(GOOSE_PEER_EXE),
-                "--mode",
-                "irpc-client",
-                "--seed-hex",
-                SEED_GOOSE_HEX,
-                "--peer-id-hex",
-                ready["id"],
-                "--peer-ip",
-                "127.0.0.1",
-                "--peer-port",
-                ready["udp_port"],
-                "--alpn",
-                IRPC_INTEROP_ALPN,
-                "--skip-bad",
-                "1" if skip_bad else "0",
-                "--timeout-ms",
-                "12000",
-            ],
+            cli_cmd,
             f"goose_irpc_client_{tag}",
             "GOOSE_IRPC_CLIENT_OK",
-            timeout_s=15.0,
+            timeout_s=20.0,
         )
-        srv.wait_ok("RUST_IRPC_SERVER_OK", timeout_s=15.0)
+        srv.wait_ok("RUST_IRPC_SERVER_OK", timeout_s=20.0)
     finally:
         srv.close()
 
 
-def run_irpc_rust_to_goose(rust_exe: Path, skip_bad: bool = False) -> None:
-    tag = "skip_bad" if skip_bad else "full"
-    srv = ManagedProc(
-        [
-            str(GOOSE_PEER_EXE),
-            "--mode",
-            "irpc-server",
-            "--seed-hex",
-            SEED_GOOSE_HEX,
-            "--alpn",
-            IRPC_INTEROP_ALPN,
-            "--skip-bad",
-            "1" if skip_bad else "0",
-            "--timeout-ms",
-            "15000",
-        ],
-        f"goose_irpc_server_{tag}",
-    )
+def run_irpc_rust_to_goose(
+    rust_exe: Path,
+    skip_bad: bool = False,
+    irpc_mode: str = "",
+) -> None:
+    tag = irpc_mode if irpc_mode else ("skip_bad" if skip_bad else "full")
+    srv_cmd = [
+        str(GOOSE_PEER_EXE),
+        "--mode",
+        "irpc-server",
+        "--seed-hex",
+        SEED_GOOSE_HEX,
+        "--alpn",
+        IRPC_INTEROP_ALPN,
+        "--skip-bad",
+        "1" if skip_bad else "0",
+        "--timeout-ms",
+        "20000",
+    ]
+    cli_cmd = [
+        str(rust_exe),
+        "--mode",
+        "irpc-client",
+        "--seed-hex",
+        SEED_RUST_HEX,
+        "--peer-id-hex",
+        "",
+        "--peer-port",
+        "",
+        "--alpn",
+        IRPC_INTEROP_ALPN,
+        "--skip-bad",
+        "1" if skip_bad else "0",
+        "--timeout-ms",
+        "18000",
+    ]
+    if irpc_mode:
+        srv_cmd.extend(["--irpc-mode", irpc_mode])
+        cli_cmd.extend(["--irpc-mode", irpc_mode])
+
+    srv = ManagedProc(srv_cmd, f"goose_irpc_server_{tag}")
     try:
         ready = srv.wait_ready(timeout_s=15.0)
+        cli_cmd[cli_cmd.index("--peer-id-hex") + 1] = ready["id"]
+        cli_cmd[cli_cmd.index("--peer-port") + 1] = ready["udp_port"]
         run_oneshot(
-            [
-                str(rust_exe),
-                "--mode",
-                "irpc-client",
-                "--seed-hex",
-                SEED_RUST_HEX,
-                "--peer-id-hex",
-                ready["id"],
-                "--peer-port",
-                ready["udp_port"],
-                "--alpn",
-                IRPC_INTEROP_ALPN,
-                "--skip-bad",
-                "1" if skip_bad else "0",
-                "--timeout-ms",
-                "12000",
-            ],
+            cli_cmd,
             f"rust_irpc_client_{tag}",
             "RUST_IRPC_CLIENT_OK",
-            timeout_s=15.0,
+            timeout_s=20.0,
         )
-        srv.wait_ok("GOOSE_IRPC_SERVER_OK", timeout_s=15.0)
+        srv.wait_ok("GOOSE_IRPC_SERVER_OK", timeout_s=20.0)
     finally:
         srv.close()
 
@@ -1165,6 +1183,204 @@ def run_irpc_rust_to_goose(rust_exe: Path, skip_bad: bool = False) -> None:
 def run_irpc_skip_bad_both(rust_exe: Path) -> None:
     run_irpc_goose_to_rust(rust_exe, skip_bad=True)
     run_irpc_rust_to_goose(rust_exe, skip_bad=True)
+
+
+def run_irpc_large_both(rust_exe: Path) -> None:
+    run_irpc_goose_to_rust(rust_exe, irpc_mode="large")
+    run_irpc_rust_to_goose(rust_exe, irpc_mode="large")
+
+
+def run_irpc_span_both(rust_exe: Path) -> None:
+    run_irpc_goose_to_rust(rust_exe, irpc_mode="span")
+    run_irpc_rust_to_goose(rust_exe, irpc_mode="span")
+
+
+def run_irpc_lazy_goose_to_rust(rust_exe: Path) -> None:
+    run_irpc_goose_to_rust(rust_exe, irpc_mode="lazy")
+
+
+def _run_dgram_or_mp_pair(
+    srv_exe: Path,
+    cli_exe: Path,
+    srv_mode: str,
+    cli_mode: str,
+    srv_seed: str,
+    cli_seed: str,
+    srv_ok: str,
+    cli_ok: str,
+    include_peer_ip: bool,
+    tag: str,
+) -> None:
+    srv = ManagedProc(
+        [
+            str(srv_exe),
+            "--mode",
+            srv_mode,
+            "--seed-hex",
+            srv_seed,
+            "--alpn",
+            INTEROP_ALPN,
+            "--timeout-ms",
+            "15000",
+        ],
+        f"{tag}_srv",
+    )
+    try:
+        ready = srv.wait_ready(timeout_s=15.0)
+        cli_cmd = [
+            str(cli_exe),
+            "--mode",
+            cli_mode,
+            "--seed-hex",
+            cli_seed,
+            "--peer-id-hex",
+            ready["id"],
+            "--peer-port",
+            ready["udp_port"],
+            "--alpn",
+            INTEROP_ALPN,
+            "--timeout-ms",
+            "12000",
+        ]
+        if include_peer_ip:
+            cli_cmd.extend(["--peer-ip", "127.0.0.1"])
+        run_oneshot(cli_cmd, f"{tag}_cli", cli_ok, timeout_s=15.0)
+        srv.wait_ok(srv_ok, timeout_s=15.0)
+    finally:
+        srv.close()
+
+
+def run_quic_datagram_both(rust_exe: Path) -> None:
+    _run_dgram_or_mp_pair(
+        rust_exe,
+        GOOSE_PEER_EXE,
+        "dgram-server",
+        "dgram-client",
+        SEED_RUST_HEX,
+        SEED_GOOSE_HEX,
+        "RUST_DGRAM_SERVER_OK",
+        "GOOSE_DGRAM_CLIENT_OK",
+        include_peer_ip=True,
+        tag="dgram_g2r",
+    )
+    _run_dgram_or_mp_pair(
+        GOOSE_PEER_EXE,
+        rust_exe,
+        "dgram-server",
+        "dgram-client",
+        SEED_GOOSE_HEX,
+        SEED_RUST_HEX,
+        "GOOSE_DGRAM_SERVER_OK",
+        "RUST_DGRAM_CLIENT_OK",
+        include_peer_ip=False,
+        tag="dgram_r2g",
+    )
+
+
+def run_quic_multipath_both(rust_exe: Path) -> None:
+    _run_dgram_or_mp_pair(
+        rust_exe,
+        GOOSE_PEER_EXE,
+        "mp-server",
+        "mp-client",
+        SEED_RUST_HEX,
+        SEED_GOOSE_HEX,
+        "RUST_MP_SERVER_OK",
+        "GOOSE_MP_CLIENT_OK",
+        include_peer_ip=True,
+        tag="mp_g2r",
+    )
+    _run_dgram_or_mp_pair(
+        GOOSE_PEER_EXE,
+        rust_exe,
+        "mp-server",
+        "mp-client",
+        SEED_GOOSE_HEX,
+        SEED_RUST_HEX,
+        "GOOSE_MP_SERVER_OK",
+        "RUST_MP_CLIENT_OK",
+        include_peer_ip=False,
+        tag="mp_r2g",
+    )
+
+
+def run_mdns_interop_both(rust_exe: Path, goose_id: str) -> None:
+    rust_id = derive_goose_id(SEED_RUST_HEX)
+    ver_srv = ManagedProc(
+        [
+            str(rust_exe),
+            "--mode",
+            "mdns-verify-goose",
+            "--peer-id-hex",
+            goose_id,
+            "--quic-port",
+            "4455",
+            "--timeout-ms",
+            "12000",
+        ],
+        "rust_mdns_verify",
+    )
+    try:
+        ready = ver_srv.wait_ready(timeout_s=10.0)
+        run_oneshot(
+            [
+                str(GOOSE_PEER_EXE),
+                "--mode",
+                "mdns-announce",
+                "--seed-hex",
+                SEED_GOOSE_HEX,
+                "--peer-port",
+                ready["udp_port"],
+                "--quic-port",
+                "4455",
+                "--timeout-ms",
+                "10000",
+            ],
+            "goose_mdns_announce",
+            "GOOSE_MDNS_ANNOUNCE_OK",
+            timeout_s=12.0,
+        )
+        ver_srv.wait_ok("RUST_MDNS_VERIFY_OK", timeout_s=12.0)
+    finally:
+        ver_srv.close()
+
+    disc_srv = ManagedProc(
+        [
+            str(GOOSE_PEER_EXE),
+            "--mode",
+            "mdns-discover",
+            "--seed-hex",
+            SEED_GOOSE_HEX,
+            "--peer-id-hex",
+            rust_id,
+            "--quic-port",
+            "4466",
+            "--timeout-ms",
+            "12000",
+        ],
+        "goose_mdns_discover",
+    )
+    try:
+        ready2 = disc_srv.wait_ready(timeout_s=10.0)
+        run_oneshot(
+            [
+                str(rust_exe),
+                "--mode",
+                "mdns-announce",
+                "--seed-hex",
+                SEED_RUST_HEX,
+                "--peer-port",
+                ready2["udp_port"],
+                "--quic-port",
+                "4466",
+            ],
+            "rust_mdns_announce",
+            "RUST_MDNS_ANNOUNCE_OK",
+            timeout_s=12.0,
+        )
+        disc_srv.wait_ok("GOOSE_MDNS_DISCOVER_OK", timeout_s=12.0)
+    finally:
+        disc_srv.close()
 
 
 def main() -> int:
@@ -1284,6 +1500,30 @@ def main() -> int:
         (
             "irpc_skip_bad_requests_interop",
             lambda: run_irpc_skip_bad_both(rust_exe),
+        ),
+        (
+            "irpc_large_300k_both",
+            lambda: run_irpc_large_both(rust_exe),
+        ),
+        (
+            "irpc_span_propagation_both",
+            lambda: run_irpc_span_both(rust_exe),
+        ),
+        (
+            "irpc_lazy_reconnect_goose_to_rust",
+            lambda: run_irpc_lazy_goose_to_rust(rust_exe),
+        ),
+        (
+            "quic_datagram_interop_both",
+            lambda: run_quic_datagram_both(rust_exe),
+        ),
+        (
+            "quic_multipath_interop_both",
+            lambda: run_quic_multipath_both(rust_exe),
+        ),
+        (
+            "mdns_interop_both",
+            lambda: run_mdns_interop_both(rust_exe, goose_id),
         ),
     ]
 

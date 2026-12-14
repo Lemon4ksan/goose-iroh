@@ -950,6 +950,28 @@ fn endpoint_stream_write(
     return quic::quic_endpoint_stream_write(ep.quic, conn_id, stream_id, data, fin);
 }
 
+// Sends a per-stream `RESET_STREAM` frame (`error_code`) on `(conn_id, stream_id)`.
+fn endpoint_stream_reset(
+    ep:         Endpoint&,
+    conn_id:    u64,
+    stream_id:  u64,
+    error_code: u64,
+) -> bool {
+    guard ep.quic.generation != 0 && conn_id > 0 else { return false; }
+    return quic::quic_endpoint_stream_reset(ep.quic, conn_id, stream_id, error_code);
+}
+
+// Sends a per-stream `STOP_SENDING` frame (`error_code`) on `(conn_id, stream_id)`.
+fn endpoint_stream_stop_sending(
+    ep:         Endpoint&,
+    conn_id:    u64,
+    stream_id:  u64,
+    error_code: u64,
+) -> bool {
+    guard ep.quic.generation != 0 && conn_id > 0 else { return false; }
+    return quic::quic_endpoint_stream_stop_sending(ep.quic, conn_id, stream_id, error_code);
+}
+
 // Initiates graceful connection close on `conn_id`.
 fn endpoint_close_conn(
     ep:         Endpoint&,

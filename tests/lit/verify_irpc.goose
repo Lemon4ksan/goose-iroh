@@ -357,6 +357,8 @@ fn run_bad_request_mode(skip_bad: bool) {
     var connected = false;
     var cli_closed = false;
     var ok_second = false;
+    var bad_rejected = false;
+    var bad_err:    u64 = 0;
     var second_sid: u64 = 0;
 
     for _ in 25 {
@@ -401,10 +403,13 @@ fn run_bad_request_mode(skip_bad: bool) {
                 if cli_ev.kind == ip::IrpcEventKind.OneshotValue && cli_ev.stream_id == second_sid &&
                     pay[..] == "pong-rpc" {
                     ok_second = true;
+                } else if cli_ev.kind == ip::IrpcEventKind.RequestRejected && cli_ev.stream_id == bad_sid {
+                    bad_rejected = true;
+                    bad_err = cli_ev.err_code;
                 }
             }
         }
-        if skip_bad && ok_second { break; }
+        if skip_bad && ok_second && bad_rejected { break; }
         if !skip_bad && cli_closed { break; }
         now_ns += 5000000;
         sleep_ms(1);
@@ -412,9 +417,274 @@ fn run_bad_request_mode(skip_bad: bool) {
     assert(srv.rejected_requests == 1);
     if skip_bad {
         assert(!cli_closed && ok_second && bad_sid != second_sid);
+        assert(bad_rejected && bad_err == ip::IRPC_ERR_REQUEST_DECODE_FAILED);
     } else {
         assert(cli_closed && srv.protocol_errors == 1);
     }
+}
+
+fn verify_big_byte_pattern(data: const u8[:], expect_seed: u8) -> bool {
+    guard data.len == 327680 else { return false; }
+    for i in data.len {
+        let want = ((i as u8) ^ expect_seed) & 0x7F;
+        if data[i] != want { return false; }
+    }
+    return true;
+}
+
+fn fill_big_byte_pattern(seed: u8, n: i64, out: u8[>..]&) {
+    out.clear();
+    for i in n {
+        let _ = out.try_push(((i as u8) ^ seed) & 0x7F);
+    }
+}
+
+fn test_irpc_large_320k_streaming_live_quic() {
+    var rb = ip::RouterBuilder { .. };
+    assert(ip::router_builder_accept(rb, IRPC_TEST_ALPN, ip::IRPC_HANDLER_ID));
+    let srv_cfg = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_port: 0, .. };
+    var router, err_r = ip::router_spawn(rb, srv_cfg);
+    assert(err_r == ie::IrohEndpointError.None);
+    var now_ns: u64 = 3000000000;
+    defer ip::router_shutdown(router, now_ns);
+
+    let cli_cfg = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_port: 0, .. };
+    var cli_ep, err_c = ie::endpoint_bind(cli_cfg);
+    assert(err_c == ie::IrohEndpointError.None);
+    defer ie::endpoint_close(cli_ep);
+
+    let dial_addr = ie::endpoint_addr(router.ep);
+    var cli_cid, err_d = ie::endpoint_dial(cli_ep, dial_addr, IRPC_TEST_ALPN, now_ns);
+    assert(err_d == ie::IrohEndpointError.None);
+
+    var big_req:  u8[>..] = [];
+    var big_resp: u8[>..] = [];
+    fill_big_byte_pattern(0x21, 327680, big_req);
+    fill_big_byte_pattern(0x5A, 327680, big_resp);
+
+    var srv = ip::IrpcPeer { .. };
+    var cli = ip::IrpcPeer { .. };
+    var ep_ev = ie::IrohEndpointEvent { .. };
+    var srv_ev = ip::IrpcEvent { .. };
+    var cli_ev = ip::IrpcEvent { .. };
+    var pay: u8[>..] = [];
+    var connected = false;
+    var opened = false;
+    var got_req = false;
+    var got_resp = false;
+
+    for _ in 250 {
+        let _ = ip::router_step(router, now_ns) { hid, ep, rev =>
+            if hid == ip::IRPC_HANDLER_ID && ip::irpc_poll_event(srv, ep, rev, srv_ev, pay) {
+                if srv_ev.kind == ip::IrpcEventKind.Request {
+                    assert(verify_big_byte_pattern(pay[..], 0x21));
+                    got_req = true;
+                    assert(ip::irpc_server_send_oneshot(srv, ep, srv_ev.conn_id, srv_ev.stream_id, big_resp[..]));
+                }
+            }
+        };
+        let _ = ip::irpc_flush_tx(srv, router.ep);
+        ie::endpoint_step(cli_ep, now_ns);
+        while ie::endpoint_poll_event(cli_ep, ep_ev) {
+            if ep_ev.kind == ie::IrohEndpointEventKind.Connected {
+                cli_cid = ep_ev.conn_id;
+                connected = true;
+            } else if ip::irpc_poll_event(cli, cli_ep, ep_ev, cli_ev, pay) {
+                if cli_ev.kind == ip::IrpcEventKind.OneshotValue {
+                    assert(verify_big_byte_pattern(pay[..], 0x5A));
+                    got_resp = true;
+                }
+            }
+        }
+        let _ = ip::irpc_flush_tx(cli, cli_ep);
+        if connected && !opened {
+            let _, ok_o = ip::irpc_client_open(cli, cli_ep, cli_cid, ip::IrpcPattern.Rpc, big_req[..]);
+            assert(ok_o);
+            opened = true;
+        }
+        if got_req && got_resp { break; }
+        now_ns += 5000000;
+        sleep_ms(1);
+    }
+    assert(got_req && got_resp);
+}
+
+fn test_irpc_span_propagation_codec_and_live() {
+    var none_ctx = ip::IrpcSpanContext { .. };
+    var wire_none: u8[..16] = [];
+    assert(ip::encode_irpc_span_context(none_ctx, wire_none));
+    assert(wire_none.len == 1 && wire_none[0] == 0);
+
+    var idx_n: i64 = 0;
+    var dec_none = ip::IrpcSpanContext { .. };
+    assert(ip::decode_irpc_span_context_cursor(wire_none[..], idx_n, dec_none));
+    assert(idx_n == 1 && !dec_none.present);
+
+    var ctx = ip::IrpcSpanContext { .. };
+    assert(ip::irpc_span_set(ctx, "traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"));
+    assert(ip::irpc_span_set(ctx, "tracestate", "congo=t61rcWkgMzE"));
+    var wire_some: u8[..512] = [];
+    assert(ip::encode_irpc_span_context(ctx, wire_some));
+    var idx_s: i64 = 0;
+    var dec_some = ip::IrpcSpanContext { .. };
+    assert(ip::decode_irpc_span_context_cursor(wire_some[..], idx_s, dec_some));
+    assert(idx_s == wire_some.len && dec_some.present && dec_some.headers.len == 2);
+
+    var bad_tag: u8[2] = [0x02, 0x00];
+    var bad_idx: i64   = 0;
+    assert(!ip::decode_irpc_span_context_cursor(bad_tag[..], bad_idx, dec_some));
+    assert(bad_idx == 0 && !dec_some.present);
+
+    // Live QUIC roundtrip with `span_propagation: true`.
+    var rb = ip::RouterBuilder { .. };
+    assert(ip::router_builder_accept(rb, IRPC_TEST_ALPN, ip::IRPC_HANDLER_ID));
+    let srv_cfg = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_port: 0, .. };
+    var router, err_r = ip::router_spawn(rb, srv_cfg);
+    assert(err_r == ie::IrohEndpointError.None);
+    var now_ns: u64 = 4000000000;
+    defer ip::router_shutdown(router, now_ns);
+
+    let cli_cfg = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_port: 0, .. };
+    var cli_ep, err_c = ie::endpoint_bind(cli_cfg);
+    assert(err_c == ie::IrohEndpointError.None);
+    defer ie::endpoint_close(cli_ep);
+
+    let dial_addr = ie::endpoint_addr(router.ep);
+    var cli_cid, err_d = ie::endpoint_dial(cli_ep, dial_addr, IRPC_TEST_ALPN, now_ns);
+    assert(err_d == ie::IrohEndpointError.None);
+
+    var srv = ip::IrpcPeer { cfg: ip::IrpcConfig { span_propagation: true, .. }, .. };
+    var cli = ip::IrpcPeer { cfg: ip::IrpcConfig { span_propagation: true, .. }, .. };
+    var ep_ev = ie::IrohEndpointEvent { .. };
+    var srv_ev = ip::IrpcEvent { .. };
+    var cli_ev = ip::IrpcEvent { .. };
+    var pay: u8[>..] = [];
+    var got_tp = false;
+    var got_reply = false;
+    var sent_req = false;
+    var tp_val: u8[..256] = [];
+
+    for _ in 40 {
+        let _ = ip::router_step(router, now_ns) { hid, ep, rev =>
+            if hid == ip::IRPC_HANDLER_ID && ip::irpc_poll_event(srv, ep, rev, srv_ev, pay) {
+                if srv_ev.kind == ip::IrpcEventKind.Request && pay[..] == "span-req" {
+                    if ip::irpc_span_get(srv.last_rx_span, "traceparent", tp_val) &&
+                        tp_val[..] == "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" {
+                        got_tp = true;
+                    }
+                    assert(ip::irpc_server_send_oneshot(srv, ep, srv_ev.conn_id, srv_ev.stream_id, "span-ok"));
+                }
+            }
+        };
+        ie::endpoint_step(cli_ep, now_ns);
+        while ie::endpoint_poll_event(cli_ep, ep_ev) {
+            if ep_ev.kind == ie::IrohEndpointEventKind.Connected {
+                cli_cid = ep_ev.conn_id;
+                if !sent_req {
+                    let _, ok_s = ip::irpc_client_open_with_span(
+                        cli, cli_ep, cli_cid, ip::IrpcPattern.Rpc, ctx, "span-req",
+                    );
+                    assert(ok_s);
+                    sent_req = true;
+                }
+            } else if ip::irpc_poll_event(cli, cli_ep, ep_ev, cli_ev, pay) {
+                if cli_ev.kind == ip::IrpcEventKind.OneshotValue && pay[..] == "span-ok" {
+                    got_reply = true;
+                }
+            }
+        }
+        if got_tp && got_reply { break; }
+        now_ns += 5000000;
+        sleep_ms(1);
+    }
+    assert(got_tp && got_reply);
+}
+
+fn step_lazy_pair(
+    router:     ip::Router&,
+    cli_ep:     ie::Endpoint&,
+    srv:        ip::IrpcPeer&,
+    cli:        ip::IrpcPeer&,
+    lazy:       ip::IrpcLazyClient&,
+    now_ns:     u64&,
+    bounce_cid: u64&,
+    req_count:  i64&,
+    reply_n:    i64&,
+) {
+    var ep_ev = ie::IrohEndpointEvent { .. };
+    var srv_ev = ip::IrpcEvent { .. };
+    var cli_ev = ip::IrpcEvent { .. };
+    var pay: u8[>..] = [];
+    for _ in 4 {
+        let _ = ip::router_step(router, now_ns) { hid, ep, rev =>
+            if hid == ip::IRPC_HANDLER_ID && ip::irpc_poll_event(srv, ep, rev, srv_ev, pay) {
+                if srv_ev.kind == ip::IrpcEventKind.Request {
+                    if pay[..] == "lazy-1" { bounce_cid = srv_ev.conn_id; }
+                    assert(ip::irpc_server_send_oneshot(srv, ep, srv_ev.conn_id, srv_ev.stream_id, "lazy-ok"));
+                }
+            }
+        };
+        ie::endpoint_step(cli_ep, now_ns);
+        while ie::endpoint_poll_event(cli_ep, ep_ev) {
+            ip::irpc_lazy_on_event(lazy, ep_ev);
+            if ip::irpc_poll_event(cli, cli_ep, ep_ev, cli_ev, pay) {
+                if cli_ev.kind == ip::IrpcEventKind.OneshotValue && pay[..] == "lazy-ok" {
+                    reply_n += 1;
+                }
+            }
+        }
+        if req_count == 0 {
+            let _, ok1 = ip::irpc_lazy_open(lazy, cli, cli_ep, ip::IrpcPattern.Rpc, "lazy-1", now_ns);
+            if ok1 { req_count = 1; }
+        } else if req_count == 2 {
+            let _, ok2 = ip::irpc_lazy_open(lazy, cli, cli_ep, ip::IrpcPattern.Rpc, "lazy-2", now_ns);
+            if ok2 { req_count = 3; }
+        }
+        now_ns += 5000000;
+        sleep_ms(1);
+    }
+}
+
+fn test_irpc_lazy_client_reconnect() {
+    var rb = ip::RouterBuilder { .. };
+    assert(ip::router_builder_accept(rb, IRPC_TEST_ALPN, ip::IRPC_HANDLER_ID));
+    let srv_cfg = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_port: 0, .. };
+    var router, err_r = ip::router_spawn(rb, srv_cfg);
+    assert(err_r == ie::IrohEndpointError.None);
+    var now_ns: u64 = 5000000000;
+    defer ip::router_shutdown(router, now_ns);
+
+    let cli_cfg = ie::EndpointConfig { bind_ip: "127.0.0.1", bind_port: 0, .. };
+    var cli_ep, err_c = ie::endpoint_bind(cli_cfg);
+    assert(err_c == ie::IrohEndpointError.None);
+    defer ie::endpoint_close(cli_ep);
+
+    let dial_addr = ie::endpoint_addr(router.ep);
+    var lazy, ok_init = ip::irpc_lazy_init(dial_addr, IRPC_TEST_ALPN, 4);
+    assert(ok_init);
+    var srv = ip::IrpcPeer { .. };
+    var cli = ip::IrpcPeer { .. };
+    var bounce_cid: u64 = 0;
+    var req_count:  i64 = 0;
+    var reply_n:    i64 = 0;
+
+    for _ in 15 {
+        step_lazy_pair(router, cli_ep, srv, cli, lazy, now_ns, bounce_cid, req_count, reply_n);
+        if reply_n == 1 && bounce_cid > 0 { break; }
+    }
+    assert(reply_n == 1 && bounce_cid > 0);
+    ie::endpoint_close_conn(router.ep, bounce_cid, 0, "bounce");
+    for _ in 10 {
+        step_lazy_pair(router, cli_ep, srv, cli, lazy, now_ns, bounce_cid, req_count, reply_n);
+        if lazy.state == ip::IrpcLazyState.Idle { break; }
+    }
+    assert(lazy.state == ip::IrpcLazyState.Idle);
+    req_count = 2;
+    for _ in 15 {
+        step_lazy_pair(router, cli_ep, srv, cli, lazy, now_ns, bounce_cid, req_count, reply_n);
+        if reply_n == 2 { break; }
+    }
+    assert(reply_n == 2);
 }
 
 fn test_irpc_stream_reset_and_stop_sending_zero() {
@@ -457,6 +727,14 @@ fn test_irpc_stream_reset_and_stop_sending_zero() {
     assert(out_ev.kind == ip::IrpcEventKind.RequestRejected && out_ev.stream_id == 4);
     assert(out_ev.err_code == ip::IRPC_ERR_REQUEST_DECODE_FAILED);
     assert(ip::find_irpc_stream_slot(peer, 1, 4) < 0);
+
+    // Exercise `irpc_stop_stream_rx` and `irpc_abort_stream` cleanup on a pending stream slot.
+    let sidx3 = ip::alloc_irpc_stream_slot(peer, 1, 8);
+    assert(sidx3 >= 0);
+    assert(!ip::irpc_stop_stream_rx(peer, ep, 1, 8, ip::IRPC_ERR_MESSAGE_DECODE_FAILED));
+    assert(ip::find_irpc_stream_slot(peer, 1, 8) >= 0);
+    assert(!ip::irpc_abort_stream(peer, ep, 1, 8, ip::IRPC_ERR_REQUEST_ABORTED));
+    assert(ip::find_irpc_stream_slot(peer, 1, 8) < 0);
 }
 
 fn main() {
@@ -466,6 +744,9 @@ fn main() {
     test_irpc_all_six_patterns_live_quic();
     run_bad_request_mode(true);
     run_bad_request_mode(false);
+    test_irpc_large_320k_streaming_live_quic();
+    test_irpc_span_propagation_codec_and_live();
+    test_irpc_lazy_client_reconnect();
     test_irpc_stream_reset_and_stop_sending_zero();
     print("IROH_IRPC_OK\n");
 }

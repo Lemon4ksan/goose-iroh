@@ -41,6 +41,8 @@ struct PeerArgs {
     min_ver:       u8[..16]  = "v2",
     expect_ver:    u8[..16]  = "",
     expect_auth:   u8[..32]  = "",
+    irpc_mode:     u8[..16]  = "",
+    quic_port:     u16       = 0,
     require_qad:   bool      = false,
     expect_rej:    bool      = false,
     skip_bad:      bool      = false,
@@ -122,34 +124,47 @@ fn apply_msg_arg(flag: const u8[:], val: const u8[:], out: PeerArgs&) -> bool, b
     if flag == "--min-ver" { return true, out.min_ver.try_set(val); }
     if flag == "--expect-ver" { return true, out.expect_ver.try_set(val); }
     if flag == "--expect-auth" { return true, out.expect_auth.try_set(val); }
+    if flag == "--irpc-mode" { return true, out.irpc_mode.try_set(val); }
+    return false, true;
+}
+
+fn apply_port_or_blob_arg(flag: const u8[:], val: const u8[:], out: PeerArgs&) -> bool, bool {
+    if flag == "--peer-port" {
+        let p, ok_p = core::parse_i64_dec(val);
+        guard ok_p && p >= 0 && p <= 65535 else { return true, false; }
+        out.peer_port = p as u16;
+        return true, true;
+    }
+    if flag == "--dns-port" {
+        let p, ok_p = core::parse_i64_dec(val);
+        guard ok_p && p >= 0 && p <= 65535 else { return true, false; }
+        out.dns_port = p as u16;
+        return true, true;
+    }
+    if flag == "--quic-port" {
+        let p, ok_p = core::parse_i64_dec(val);
+        guard ok_p && p >= 0 && p <= 65535 else { return true, false; }
+        out.quic_port = p as u16;
+        return true, true;
+    }
+    if flag == "--blob-len" {
+        let n, ok_n = core::parse_i64_dec(val);
+        guard ok_n && n >= 0 && n <= 16777216 else { return true, false; }
+        out.blob_len = n;
+        return true, true;
+    }
+    if flag == "--blob-seed" {
+        let s, ok_s = core::parse_i64_dec(val);
+        guard ok_s && s >= 0 && s <= 255 else { return true, false; }
+        out.blob_seed = s as u8;
+        return true, true;
+    }
     return false, true;
 }
 
 fn apply_num_arg(flag: const u8[:], val: const u8[:], out: PeerArgs&) -> bool {
-    if flag == "--peer-port" {
-        let p, ok_p = core::parse_i64_dec(val);
-        guard ok_p && p >= 0 && p <= 65535 else { return false; }
-        out.peer_port = p as u16;
-        return true;
-    }
-    if flag == "--dns-port" {
-        let p, ok_p = core::parse_i64_dec(val);
-        guard ok_p && p >= 0 && p <= 65535 else { return false; }
-        out.dns_port = p as u16;
-        return true;
-    }
-    if flag == "--blob-len" {
-        let n, ok_n = core::parse_i64_dec(val);
-        guard ok_n && n >= 0 && n <= 16777216 else { return false; }
-        out.blob_len = n;
-        return true;
-    }
-    if flag == "--blob-seed" {
-        let s, ok_s = core::parse_i64_dec(val);
-        guard ok_s && s >= 0 && s <= 255 else { return false; }
-        out.blob_seed = s as u8;
-        return true;
-    }
+    let h, ok_h = apply_port_or_blob_arg(flag, val, out);
+    if h { return ok_h; }
     if flag == "--require-qad" {
         out.require_qad = val == "1";
         return true;
@@ -957,9 +972,8 @@ fn run_pubkey_mode(args: const PeerArgs&) {
 const IROH_IRPC_HANDLER_ID: u32 = 10;
 
 struct InteropRpcReq {
-    tag:  u32       = 0,
-    n:    u64       = 0,
-    text: u8[..512] = [],
+    tag: u32 = 0,
+    n:   u64 = 0,
 }
 
 struct IrpcServerSumState {
@@ -969,12 +983,17 @@ struct IrpcServerSumState {
     sum:       u64  = 0,
 }
 
-// Decodes an `InteropProto` postcard request payload into `(InteropRpcReq, ok)`.
+// Decodes an `InteropProto` postcard request payload into `(InteropRpcReq, text, ok)`.
 //
 // Example:
-//   decode_interop_rpc_req([0x02], req) -> ok == true, req.tag == 2
-fn decode_interop_rpc_req(payload: const u8[:], out: InteropRpcReq&) -> bool {
+//   decode_interop_rpc_req([0x02], req, text) -> ok == true, req.tag == 2
+fn decode_interop_rpc_req(
+    payload:  const u8[:],
+    out:      InteropRpcReq&,
+    out_text: u8[>..]&,
+) -> bool {
     out = InteropRpcReq { .. };
+    out_text.clear();
     var idx: i64 = 0;
     let tag, ok_t = ip::decode_postcard_enum_tag_cursor(payload, idx);
     guard ok_t else { return false; }
@@ -987,7 +1006,7 @@ fn decode_interop_rpc_req(payload: const u8[:], out: InteropRpcReq&) -> bool {
         }
         let end = off + blen;
         guard off >= 0 && blen >= 0 && end >= off && end <= payload.len else { return false; }
-        return out.text.try_set(payload[off..end]);
+        return out_text.try_append(payload[off..end]);
     }
     if tag == 1 {
         let n, ok_n = ir::decode_postcard_uvarint_cursor(payload, idx);
@@ -1027,20 +1046,32 @@ fn decode_irpc_u64_exact(payload: const u8[:]) -> u64, bool {
     return v, true;
 }
 
+const IRPC_SPAN_TEST_TP: const u8[:] = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
 fn send_irpc_srv_echo(
     peer:      ip::IrpcPeer&,
     ep:        ie::Endpoint&,
     conn_id:   u64,
     stream_id: u64,
     text:      const u8[:],
+    msg_buf:   u8[>..]&,
+    wire_buf:  u8[>..]&,
 ) -> bool {
-    var msg: u8[..600] = [];
-    guard msg.try_append("echo:") && msg.try_append(text) else { return false; }
-    var wire: u8[..640] = [];
-    guard ip::encode_postcard_bytes(msg[..], wire) else { return false; }
-    let ok = ip::irpc_server_send_oneshot(peer, ep, conn_id, stream_id, wire[..]);
-    ip::irpc_cleanup_stream(peer, conn_id, stream_id);
-    return ok;
+    msg_buf.clear();
+    wire_buf.clear();
+    if peer.cfg.span_propagation {
+        var tp_val: u8[..256] = [];
+        guard ip::irpc_span_get(peer.last_rx_span, "traceparent", tp_val) else { return false; }
+        guard tp_val[..] == IRPC_SPAN_TEST_TP else { return false; }
+        guard msg_buf.try_append("span:") && msg_buf.try_append(tp_val[..]) &&
+            msg_buf.try_push(':') else { return false; }
+    } else {
+        guard msg_buf.try_append("echo:") else { return false; }
+    }
+    guard msg_buf.try_append(text) && ip::encode_postcard_bytes(msg_buf[..], wire_buf) else {
+        return false;
+    }
+    return ip::irpc_server_send_oneshot(peer, ep, conn_id, stream_id, wire_buf[..]);
 }
 
 fn send_irpc_srv_count(
@@ -1075,20 +1106,25 @@ fn send_irpc_srv_count(
 }
 
 fn dispatch_irpc_srv_event(
-    peer:   ip::IrpcPeer&,
-    ep:     ie::Endpoint&,
-    ev:     const ip::IrpcEvent&,
-    pay:    const u8[:],
-    sum_st: IrpcServerSumState&,
+    peer:     ip::IrpcPeer&,
+    ep:       ie::Endpoint&,
+    ev:       const ip::IrpcEvent&,
+    pay:      const u8[:],
+    sum_st:   IrpcServerSumState&,
+    req_text: u8[>..]&,
+    msg_buf:  u8[>..]&,
+    wire_buf: u8[>..]&,
 ) -> bool {
     if ev.kind == ip::IrpcEventKind.Request {
         var req = InteropRpcReq { .. };
-        if !decode_interop_rpc_req(pay, req) {
+        if !decode_interop_rpc_req(pay, req, req_text) {
             ip::irpc_server_reject_request(peer, ep, ev.conn_id, ev.stream_id);
             return peer.cfg.skip_bad_requests;
         }
         if req.tag == 0 {
-            return send_irpc_srv_echo(peer, ep, ev.conn_id, ev.stream_id, req.text[..]);
+            return send_irpc_srv_echo(
+                peer, ep, ev.conn_id, ev.stream_id, req_text[..], msg_buf, wire_buf,
+            );
         }
         if req.tag == 1 {
             return send_irpc_srv_count(peer, ep, ev.conn_id, ev.stream_id, req.n);
@@ -1119,21 +1155,49 @@ fn dispatch_irpc_srv_event(
 }
 
 fn handle_irpc_srv_router_ev(
-    peer:   ip::IrpcPeer&,
-    ep:     ie::Endpoint&,
-    rev:    const ie::IrohEndpointEvent&,
-    ev:     ip::IrpcEvent&,
-    pay:    u8[>..]&,
-    sum_st: IrpcServerSumState&,
+    peer:     ip::IrpcPeer&,
+    ep:       ie::Endpoint&,
+    rev:      const ie::IrohEndpointEvent&,
+    ev:       ip::IrpcEvent&,
+    pay:      u8[>..]&,
+    sum_st:   IrpcServerSumState&,
+    req_text: u8[>..]&,
+    msg_buf:  u8[>..]&,
+    wire_buf: u8[>..]&,
 ) -> bool {
     if ip::irpc_poll_event(peer, ep, rev, ev, pay) {
-        guard dispatch_irpc_srv_event(peer, ep, ev, pay[..], sum_st) else { return false; }
+        guard dispatch_irpc_srv_event(peer, ep, ev, pay[..], sum_st, req_text, msg_buf, wire_buf)
+        else { return false; }
     }
     for _ in 16 {
         if !ip::irpc_drain_event(peer, ep, ev, pay) { break; }
-        guard dispatch_irpc_srv_event(peer, ep, ev, pay[..], sum_st) else { return false; }
+        guard dispatch_irpc_srv_event(peer, ep, ev, pay[..], sum_st, req_text, msg_buf, wire_buf)
+        else { return false; }
     }
     return true;
+}
+
+fn step_irpc_srv_once(
+    router:     ip::Router&,
+    peer:       ip::IrpcPeer&,
+    ev:         ip::IrpcEvent&,
+    pay:        u8[>..]&,
+    sum_st:     IrpcServerSumState&,
+    req_text:   u8[>..]&,
+    msg_buf:    u8[>..]&,
+    wire_buf:   u8[>..]&,
+    now_ns:     u64,
+    saw_closed: bool&,
+    ok_all:     bool&,
+) {
+    let _ = ip::router_step(router, now_ns) { hid, ep, rev =>
+        if rev.kind == ie::IrohEndpointEventKind.ConnectionClosed { saw_closed = true; }
+        if hid == IROH_IRPC_HANDLER_ID {
+            if !handle_irpc_srv_router_ev(
+                peer, ep, rev, ev, pay, sum_st, req_text, msg_buf, wire_buf,
+            ) { ok_all = false; }
+        }
+    };
 }
 
 fn pump_irpc_server_until_closed(
@@ -1145,22 +1209,30 @@ fn pump_irpc_server_until_closed(
     var saw_closed = false;
     var ok_all = true;
     var ev = ip::IrpcEvent { .. };
-    var pay: u8[>..] = [];
+    var pay:      u8[>..] = [];
+    var req_text: u8[>..] = [];
+    var msg_buf:  u8[>..] = [];
+    var wire_buf: u8[>..] = [];
     var sum_st = IrpcServerSumState { .. };
     let deadline_ns = clock_ns() + timeout_ms * 1000000;
     while clock_ns() < deadline_ns {
-        let _ = ip::router_step(router, now_ns) { hid, ep, rev =>
-            if rev.kind == ie::IrohEndpointEventKind.ConnectionClosed { saw_closed = true; }
-            if hid == IROH_IRPC_HANDLER_ID {
-                if !handle_irpc_srv_router_ev(peer, ep, rev, ev, pay, sum_st) { ok_all = false; }
-            }
-        };
+        step_irpc_srv_once(
+            router, peer, ev, pay, sum_st, req_text, msg_buf, wire_buf,
+            now_ns, saw_closed, ok_all,
+        );
+        let _ = ip::irpc_flush_tx(peer, router.ep);
         if !ok_all { return false; }
         if saw_closed { return true; }
         now_ns += 5000000;
         sleep_ms(2);
     }
     return false;
+}
+
+fn resolved_irpc_mode(args: const PeerArgs&) -> const u8[:] {
+    if args.irpc_mode.len > 0 { return args.irpc_mode[..]; }
+    if args.skip_bad { return "skip-bad"; }
+    return "full";
 }
 
 fn run_irpc_server_mode(args: const PeerArgs&) {
@@ -1184,7 +1256,15 @@ fn run_irpc_server_mode(args: const PeerArgs&) {
     print("READY id=", id_hex[..], " udp_port=", router.ep.local_port, "\n");
     flush_stdout();
 
-    var peer = ip::IrpcPeer { cfg: ip::IrpcConfig { skip_bad_requests: args.skip_bad, .. }, .. };
+    let mode = resolved_irpc_mode(args);
+    var peer = ip::IrpcPeer {
+        cfg: ip::IrpcConfig {
+            skip_bad_requests: mode == "skip-bad",
+            span_propagation:  mode == "span",
+            ..
+        },
+        ..
+    };
     if !pump_irpc_server_until_closed(router, peer, args.timeout_ms, now_ns) {
         fail_msg("irpc server session failed or timed out");
     }
@@ -1229,6 +1309,7 @@ fn wait_irpc_client_oneshot(
             let rc = step_irpc_oneshot_ev(ep, rpc, ep_ev, sid, out_pay);
             if rc != 0 { return rc > 0; }
         }
+        let _ = ip::irpc_flush_tx(rpc, ep);
         sleep_ms(2);
     }
     return false;
@@ -1247,7 +1328,7 @@ fn step_irpc_reset_ev(
         if ev.kind == ip::IrpcEventKind.RequestRejected {
             return if ev.err_code == ip::IRPC_ERR_REQUEST_DECODE_FAILED { 1 } else { -1 };
         }
-        if ev.kind == ip::IrpcEventKind.StreamClosed { return 1; }
+        if ev.kind == ip::IrpcEventKind.StreamClosed { return -1; }
     }
     return if ep_ev.kind == ie::IrohEndpointEventKind.ConnectionClosed { -1 } else { 0 };
 }
@@ -1393,16 +1474,172 @@ fn run_irpc_client_skip_bad(ep: ie::Endpoint&, rpc: ip::IrpcPeer&, cid: u64, tim
     return reply[..] == "echo:after-bad";
 }
 
+fn run_irpc_client_large(ep: ie::Endpoint&, rpc: ip::IrpcPeer&, cid: u64, timeout_ms: i64) -> bool {
+    var payload: u8[>..] = [];
+    for _ in 307200 {
+        guard payload.try_push('A') else { return false; }
+    }
+    var req: u8[>..] = [];
+    guard ir::encode_postcard_uvarint(0, req) && ip::encode_postcard_bytes(payload[..], req) else {
+        return false;
+    }
+    let sid, ok_o = ip::irpc_client_open(rpc, ep, cid, ip::IrpcPattern.Rpc, req[..]);
+    guard ok_o else { return false; }
+    var out_pay: u8[>..] = [];
+    var reply:   u8[>..] = [];
+    guard wait_irpc_client_oneshot(ep, rpc, sid, out_pay, timeout_ms) &&
+        decode_irpc_str_exact(out_pay[..], reply) else { return false; }
+    guard reply.len == 307205 && reply[..5] == "echo:" else { return false; }
+    for i in 307200 {
+        guard reply[5 + i] == 'A' else { return false; }
+    }
+    return true;
+}
+
+fn run_irpc_client_span(ep: ie::Endpoint&, rpc: ip::IrpcPeer&, cid: u64, timeout_ms: i64) -> bool {
+    var ctx = ip::IrpcSpanContext { .. };
+    guard ip::irpc_span_set(ctx, "traceparent", IRPC_SPAN_TEST_TP) else { return false; }
+    var req: u8[..32] = [];
+    guard ir::encode_postcard_uvarint(0, req) && ip::encode_postcard_bytes("span-hello", req) else {
+        return false;
+    }
+    let sid, ok_o = ip::irpc_client_open_with_span(
+        rpc, ep, cid, ip::IrpcPattern.Rpc, ctx, req[..],
+    );
+    guard ok_o else { return false; }
+    var out_pay: u8[>..] = [];
+    var reply:   u8[>..] = [];
+    guard wait_irpc_client_oneshot(ep, rpc, sid, out_pay, timeout_ms) &&
+        decode_irpc_str_exact(out_pay[..], reply) else { return false; }
+    var expected: u8[..128] = [];
+    guard expected.try_append("span:") && expected.try_append(IRPC_SPAN_TEST_TP) &&
+        expected.try_append(":span-hello") else { return false; }
+    return reply[..] == expected[..];
+}
+
+fn encode_echo_req_str(text: const u8[:], out: u8[..64]&) -> bool {
+    out.clear();
+    return ir::encode_postcard_uvarint(0, out) && ip::encode_postcard_bytes(text, out);
+}
+
+fn poll_lazy_step(
+    ep:       ie::Endpoint&,
+    rpc:      ip::IrpcPeer&,
+    lazy:     ip::IrpcLazyClient&,
+    sid:      u64,
+    expect:   const u8[:],
+    got_rep:  bool&,
+    saw_idle: bool&,
+) -> bool {
+    var ep_ev = ie::IrohEndpointEvent { .. };
+    var ev = ip::IrpcEvent { .. };
+    var pay:   u8[>..] = [];
+    var reply: u8[>..] = [];
+    while ie::endpoint_poll_event(ep, ep_ev) {
+        ip::irpc_lazy_on_event(lazy, ep_ev);
+        if lazy.state == ip::IrpcLazyState.Idle { saw_idle = true; }
+        if !ip::irpc_poll_event(rpc, ep, ep_ev, ev, pay) || ev.stream_id != sid { continue; }
+        if ev.kind == ip::IrpcEventKind.OneshotValue {
+            guard decode_irpc_str_exact(pay[..], reply) && reply[..] == expect else {
+                return false;
+            }
+            got_rep = true;
+        }
+        return ev.kind != ip::IrpcEventKind.RequestRejected &&
+            ev.kind != ip::IrpcEventKind.ProtocolError;
+    }
+    return true;
+}
+
+fn call_lazy_echo(
+    ep:         ie::Endpoint&,
+    rpc:        ip::IrpcPeer&,
+    lazy:       ip::IrpcLazyClient&,
+    msg:        const u8[:],
+    expect:     const u8[:],
+    timeout_ms: i64,
+) -> bool {
+    var req: u8[..64] = [];
+    guard encode_echo_req_str(msg, req) else { return false; }
+    var sid: u64 = 0;
+    var opened = false;
+    var got_rep = false;
+    var saw_idle = false;
+    let deadline_ns = clock_ns() + timeout_ms * 1000000;
+    while clock_ns() < deadline_ns {
+        let now_ns = clock_ns() as u64;
+        ie::endpoint_step(ep, now_ns);
+        guard poll_lazy_step(ep, rpc, lazy, sid, expect, got_rep, saw_idle) else { return false; }
+        if !opened {
+            let s, ok_s = ip::irpc_lazy_open(lazy, rpc, ep, ip::IrpcPattern.Rpc, req[..], now_ns);
+            if ok_s {
+                sid = s;
+                opened = true;
+            }
+        }
+        if got_rep { return true; }
+        sleep_ms(2);
+    }
+    return false;
+}
+
+fn wait_lazy_idle(
+    ep:         ie::Endpoint&,
+    rpc:        ip::IrpcPeer&,
+    lazy:       ip::IrpcLazyClient&,
+    timeout_ms: i64,
+) -> bool {
+    var got_rep = false;
+    var saw_idle = lazy.state == ip::IrpcLazyState.Idle;
+    let deadline_ns = clock_ns() + timeout_ms * 1000000;
+    while clock_ns() < deadline_ns && !saw_idle {
+        ie::endpoint_step(ep, clock_ns() as u64);
+        guard poll_lazy_step(ep, rpc, lazy, 0, "", got_rep, saw_idle) else { return false; }
+        if lazy.state == ip::IrpcLazyState.Idle { return true; }
+        sleep_ms(2);
+    }
+    return saw_idle;
+}
+
+fn run_irpc_client_lazy_mode(args: const PeerArgs&, addr: const ib::EndpointAddr&) {
+    var ep = bind_ep_from_args(args, EpBindRole.DirectDial);
+    defer ie::endpoint_close(ep);
+    var lazy, ok_init = ip::irpc_lazy_init(addr, args.alpn[..], 8);
+    if !ok_init { fail_msg("irpc_lazy_init failed"); }
+    var rpc = ip::IrpcPeer { .. };
+    if !call_lazy_echo(ep, rpc, lazy, "lazy-1", "echo:lazy-1", args.timeout_ms) {
+        fail_msg("irpc lazy-1 failed");
+    }
+    if !wait_lazy_idle(ep, rpc, lazy, args.timeout_ms) {
+        fail_msg("irpc lazy bounce wait failed");
+    }
+    if !call_lazy_echo(ep, rpc, lazy, "lazy-2", "echo:lazy-2", args.timeout_ms) {
+        fail_msg("irpc lazy-2 reconnect failed");
+    }
+    if lazy.conn_id != 0 {
+        ie::endpoint_close_conn(ep, lazy.conn_id, 0, "done");
+        flush_ep_ticks(ep, 6);
+    }
+    print("GOOSE_IRPC_CLIENT_OK\n");
+    flush_stdout();
+}
+
 fn run_irpc_client_mode(args: const PeerArgs&) {
     var peer_id = ib::EndpointId { .. };
     if !parse_peer_id_hex(args.peer_id_hex[..], peer_id) { fail_msg("invalid --peer-id-hex"); }
-    var ep = bind_ep_from_args(args, EpBindRole.DirectDial);
-    defer ie::endpoint_close(ep);
-
     let ip_addr, ok_ip = core::parse_ip_addr(args.peer_ip[..]);
     if !ok_ip { fail_msg("invalid --peer-ip"); }
     var addr = ib::EndpointAddr { id: peer_id, .. };
     if !ib::endpoint_addr_add_ip(addr, ip_addr, args.peer_port) { fail_msg("bad peer addr"); }
+
+    let mode = resolved_irpc_mode(args);
+    if mode == "lazy" {
+        run_irpc_client_lazy_mode(args, addr);
+        return;
+    }
+
+    var ep = bind_ep_from_args(args, EpBindRole.DirectDial);
+    defer ie::endpoint_close(ep);
     let cid, err_d = ie::endpoint_dial(ep, addr, args.alpn[..], clock_ns() as u64);
     if err_d != ie::IrohEndpointError.None || cid == 0 { fail_msg("irpc dial failed"); }
 
@@ -1411,9 +1648,20 @@ fn run_irpc_client_mode(args: const PeerArgs&) {
     if !pump_until_dial_connected(ep, st, chunk, args.timeout_ms) {
         fail_msg("irpc quic handshake failed");
     }
-    var rpc = ip::IrpcPeer { cfg: ip::IrpcConfig { skip_bad_requests: args.skip_bad, .. }, .. };
-    let ok = if args.skip_bad {
+    var rpc = ip::IrpcPeer {
+        cfg: ip::IrpcConfig {
+            skip_bad_requests: mode == "skip-bad",
+            span_propagation:  mode == "span",
+            ..
+        },
+        ..
+    };
+    let ok = if mode == "skip-bad" {
         run_irpc_client_skip_bad(ep, rpc, cid, args.timeout_ms)
+    } else if mode == "large" {
+        run_irpc_client_large(ep, rpc, cid, args.timeout_ms)
+    } else if mode == "span" {
+        run_irpc_client_span(ep, rpc, cid, args.timeout_ms)
     } else {
         run_irpc_client_full_rpcs(ep, rpc, cid, args.timeout_ms)
     };
@@ -1422,6 +1670,381 @@ fn run_irpc_client_mode(args: const PeerArgs&) {
     flush_ep_ticks(ep, 6);
     print("GOOSE_IRPC_CLIENT_OK\n");
     flush_stdout();
+}
+
+enum MpDgramRole {
+    DgramServer,
+    DgramClient,
+    MpServer,
+    MpClient,
+}
+
+fn bind_dgram_mp_ep(args: const PeerArgs&, role: MpDgramRole) -> ie::Endpoint {
+    let sk, ok_sk = build_secret_key(args.seed_hex[..]);
+    if !ok_sk { fail_msg("invalid --seed-hex"); }
+    let is_srv = role == MpDgramRole.DgramServer || role == MpDgramRole.MpServer;
+    let use_mp = role == MpDgramRole.MpServer || role == MpDgramRole.MpClient;
+    var cfg = ie::EndpointConfig {
+        secret_key:              sk,
+        has_secret_key:          true,
+        bind_ip:                 "127.0.0.1",
+        bind_port:               0,
+        bind_udp:                true,
+        max_conns:               16,
+        idle_timeout_ms:         15000,
+        max_datagram_frame_size: 1200,
+        enable_multipath:        use_mp,
+        initial_max_path_id:     if use_mp { 4 } else { 0 },
+        ..
+    };
+    if is_srv && !ie::append_alpn_label(cfg.alpn_wire, args.alpn[..]) {
+        fail_msg("invalid --alpn");
+    }
+    let ep, err = ie::endpoint_bind(cfg);
+    if err != ie::IrohEndpointError.None { fail_msg("dgram/mp endpoint_bind failed"); }
+    return ep;
+}
+
+fn echo_prefixed_datagram(ep: ie::Endpoint&, conn_id: u64, data: const u8[:]) -> bool {
+    var reply: u8[..1500] = [];
+    guard reply.try_append("echo:") && reply.try_append(data) else { return false; }
+    return ie::endpoint_send_datagram(ep, conn_id, reply[..]);
+}
+
+fn poll_dgram_srv_events(ep: ie::Endpoint&, echoed: i64&, closed: bool&) {
+    var ev = ie::IrohEndpointEvent { .. };
+    while ie::endpoint_poll_event(ep, ev) {
+        if ev.kind == ie::IrohEndpointEventKind.DatagramReceived {
+            if !echo_prefixed_datagram(ep, ev.conn_id, ev.data[..]) {
+                fail_msg("dgram server send failed");
+            }
+            echoed += 1;
+        } else if ev.kind == ie::IrohEndpointEventKind.ConnectionClosed {
+            closed = true;
+        }
+    }
+}
+
+fn run_dgram_server_mode(args: const PeerArgs&) {
+    var ep = bind_dgram_mp_ep(args, MpDgramRole.DgramServer);
+    defer ie::endpoint_close(ep);
+    var id_hex: u8[..64] = [];
+    format_hex32(ep.local_id.bytes, id_hex);
+    print("READY id=", id_hex[..], " udp_port=", ep.local_port, "\n");
+    flush_stdout();
+
+    var echoed: i64 = 0;
+    var closed = false;
+    let deadline_ns = clock_ns() + args.timeout_ms * 1000000;
+    while clock_ns() < deadline_ns && !closed {
+        step_ep_now(ep);
+        poll_dgram_srv_events(ep, echoed, closed);
+        sleep_ms(2);
+    }
+    if echoed != 3 || !closed { fail_msg("dgram server session failed"); }
+    print("GOOSE_DGRAM_SERVER_OK\n");
+    flush_stdout();
+}
+
+fn wait_expected_datagram(
+    ep:         ie::Endpoint&,
+    coord:      ie::MultipathEndpointCoord&,
+    expect:     const u8[:],
+    timeout_ms: i64,
+) -> bool {
+    var ev = ie::IrohEndpointEvent { .. };
+    let deadline_ns = clock_ns() + timeout_ms * 1000000;
+    while clock_ns() < deadline_ns {
+        step_ep_now(ep);
+        while ie::endpoint_poll_event(ep, ev) {
+            let _ = ie::mp_coord_on_event(coord, ev);
+            if ev.kind == ie::IrohEndpointEventKind.DatagramReceived {
+                return ev.data[..] == expect;
+            }
+            if ev.kind == ie::IrohEndpointEventKind.ConnectionClosed ||
+                ev.kind == ie::IrohEndpointEventKind.AuthRejected { return false; }
+        }
+        sleep_ms(2);
+    }
+    return false;
+}
+
+fn dial_peer_addr_from_args(args: const PeerArgs&) -> ib::EndpointAddr {
+    var peer_id = ib::EndpointId { .. };
+    if !parse_peer_id_hex(args.peer_id_hex[..], peer_id) { fail_msg("invalid --peer-id-hex"); }
+    let ip, ok_ip = core::parse_ip_addr(args.peer_ip[..]);
+    if !ok_ip { fail_msg("invalid --peer-ip"); }
+    var addr = ib::EndpointAddr { id: peer_id, .. };
+    if !ib::endpoint_addr_add_ip(addr, ip, args.peer_port) { fail_msg("bad peer addr"); }
+    return addr;
+}
+
+fn run_dgram_client_mode(args: const PeerArgs&) {
+    let addr = dial_peer_addr_from_args(args);
+    var ep = bind_dgram_mp_ep(args, MpDgramRole.DgramClient);
+    defer ie::endpoint_close(ep);
+    let cid, err_d = ie::endpoint_dial(ep, addr, args.alpn[..], clock_ns() as u64);
+    if err_d != ie::IrohEndpointError.None || cid == 0 { fail_msg("dgram dial failed"); }
+
+    var st = PeerState { .. };
+    var chunk: u8[>..] = [];
+    if !pump_until_dial_connected(ep, st, chunk, args.timeout_ms) {
+        fail_msg("dgram handshake failed");
+    }
+    var coord = ie::MultipathEndpointCoord { .. };
+    var send_buf: u8[..32] = [];
+    var exp_buf:  u8[..32] = [];
+    for i in 3 {
+        send_buf.clear();
+        exp_buf.clear();
+        if !send_buf.try_append("dgram-") { fail_msg("buf"); }
+        core::format_u64_dec(i as u64, send_buf);
+        if !exp_buf.try_append("echo:") || !exp_buf.try_append(send_buf[..]) { fail_msg("buf"); }
+        if !ie::endpoint_send_datagram(ep, cid, send_buf[..]) ||
+            !wait_expected_datagram(ep, coord, exp_buf[..], args.timeout_ms) {
+            fail_msg("dgram echo roundtrip failed");
+        }
+    }
+    ie::endpoint_close_conn(ep, cid, 0, "done");
+    flush_ep_ticks(ep, 6);
+    print("GOOSE_DGRAM_CLIENT_OK\n");
+    flush_stdout();
+}
+
+struct MpSrvTrack {
+    cid:        u64  = 0,
+    got_stream: bool = false,
+    got_dgram:  bool = false,
+    closed:     bool = false,
+}
+
+fn handle_mp_srv_event(
+    ep:    ie::Endpoint&,
+    coord: ie::MultipathEndpointCoord&,
+    ev:    const ie::IrohEndpointEvent&,
+    chunk: u8[>..]&,
+    tr:    MpSrvTrack&,
+) -> bool {
+    let _ = ie::mp_coord_on_event(coord, ev);
+    if ev.kind == ie::IrohEndpointEventKind.IncomingReady {
+        tr.cid = ev.conn_id;
+        return true;
+    }
+    if ev.kind == ie::IrohEndpointEventKind.StreamReadable {
+        chunk.clear();
+        var fin = false;
+        let n = ie::endpoint_stream_read(ep, ev.conn_id, ev.stream_id, chunk, fin);
+        if n > 0 && chunk[..n] == "mp-stream" && fin {
+            let _, ok_w = ie::endpoint_stream_write(ep, ev.conn_id, ev.stream_id, "echo:mp-stream", true);
+            guard ok_w else { return false; }
+            tr.got_stream = true;
+        }
+        return true;
+    }
+    if ev.kind == ie::IrohEndpointEventKind.DatagramReceived {
+        guard ev.data[..] == "mp-dgram" else { return false; }
+        let pid, ok_p = ie::mp_coord_find_best_path(coord, ep, ev.conn_id, true);
+        let send_pid: i64 = if ok_p { pid as i64 } else { -1 };
+        guard ie::endpoint_send_datagram(ep, ev.conn_id, "echo:mp-dgram", send_pid) else {
+            return false;
+        }
+        tr.got_dgram = true;
+        return true;
+    }
+    if ev.kind == ie::IrohEndpointEventKind.ConnectionClosed { tr.closed = true; }
+    return ev.kind != ie::IrohEndpointEventKind.AuthRejected;
+}
+
+fn run_mp_server_mode(args: const PeerArgs&) {
+    var ep = bind_dgram_mp_ep(args, MpDgramRole.MpServer);
+    defer ie::endpoint_close(ep);
+    var id_hex: u8[..64] = [];
+    format_hex32(ep.local_id.bytes, id_hex);
+    print("READY id=", id_hex[..], " udp_port=", ep.local_port, "\n");
+    flush_stdout();
+
+    var coord = ie::MultipathEndpointCoord { .. };
+    var ev = ie::IrohEndpointEvent { .. };
+    var chunk: u8[>..] = [];
+    var tr = MpSrvTrack { .. };
+    let deadline_ns = clock_ns() + args.timeout_ms * 1000000;
+    while clock_ns() < deadline_ns && !tr.closed {
+        step_ep_now(ep);
+        while ie::endpoint_poll_event(ep, ev) {
+            if !handle_mp_srv_event(ep, coord, ev, chunk, tr) { fail_msg("mp server event error"); }
+        }
+        sleep_ms(2);
+    }
+    if !tr.got_stream || !tr.got_dgram || !tr.closed { fail_msg("mp server incomplete"); }
+    print("GOOSE_MP_SERVER_OK\n");
+    flush_stdout();
+}
+
+fn run_mp_client_mode(args: const PeerArgs&) {
+    let addr = dial_peer_addr_from_args(args);
+    var ep = bind_dgram_mp_ep(args, MpDgramRole.MpClient);
+    defer ie::endpoint_close(ep);
+    let cid, err_d = ie::endpoint_dial(ep, addr, args.alpn[..], clock_ns() as u64);
+    if err_d != ie::IrohEndpointError.None || cid == 0 { fail_msg("mp dial failed"); }
+
+    var st = PeerState { .. };
+    var chunk: u8[>..] = [];
+    if !pump_until_dial_connected(ep, st, chunk, args.timeout_ms) { fail_msg("mp handshake failed"); }
+    var coord = ie::MultipathEndpointCoord { .. };
+    let _ = ie::mp_coord_register_conn(
+        coord, cid, st.remote_id, ie::MultipathTransport.DirectUdp, args.peer_ip[..], args.peer_port,
+    );
+
+    let sid, ok_s = ie::endpoint_open_bidi_stream(ep, cid);
+    if !ok_s { fail_msg("mp open_bidi_stream failed"); }
+    let _, ok_w = ie::endpoint_stream_write(ep, cid, sid, "mp-stream", true);
+    if !ok_w || !pump_until_dial_reply(ep, st, chunk, false, args.timeout_ms) ||
+        st.rx_buf[..] != "echo:mp-stream" {
+        fail_msg("mp stream echo failed");
+    }
+
+    let pid, ok_p = ie::mp_coord_find_best_path(coord, ep, cid, true);
+    let send_pid: i64 = if ok_p { pid as i64 } else { -1 };
+    if !ie::endpoint_send_datagram(ep, cid, "mp-dgram", send_pid) ||
+        !wait_expected_datagram(ep, coord, "echo:mp-dgram", args.timeout_ms) {
+        fail_msg("mp datagram echo failed");
+    }
+    ie::endpoint_close_conn(ep, cid, 0, "done");
+    flush_ep_ticks(ep, 6);
+    print("GOOSE_MP_CLIENT_OK\n");
+    flush_stdout();
+}
+
+fn run_mdns_announce_mode(args: const PeerArgs&) {
+    let sk, ok_sk = build_secret_key(args.seed_hex[..]);
+    if !ok_sk { fail_msg("invalid --seed-hex"); }
+    let local_id = ib::secret_key_public(sk);
+    let ip127, ok_ip = core::parse_ip_addr("127.0.0.1");
+    if !ok_ip || args.peer_port == 0 || args.quic_port == 0 { fail_msg("bad mdns-announce args"); }
+
+    var cfg = il::MdnsConfig {
+        local_id:    local_id,
+        quic_port:   args.quic_port,
+        advertise:   true,
+        bind_ip:     "127.0.0.1",
+        bind_port:   0,
+        target_ip:   "127.0.0.1",
+        target_port: args.peer_port,
+        ttl_sec:     120,
+        ..
+    };
+    if !cfg.local_addrs.try_push(ip127) { fail_msg("mdns addr push failed"); }
+    var disc = il::MdnsDiscovery { .. };
+    if !il::mdns_discovery_open(cfg, disc) { fail_msg("mdns_discovery_open failed"); }
+    defer il::mdns_discovery_close(disc);
+
+    if !il::mdns_discovery_send_announce(disc) { fail_msg("mdns_discovery_send_announce failed"); }
+    var evs: il::MdnsDiscoveryEvent[..16] = [];
+    let deadline_ns = clock_ns() + args.timeout_ms * 1000000;
+    while clock_ns() < deadline_ns && disc.announces_sent < 2 {
+        let rc = il::mdns_discovery_poll(disc, evs, clock_ns());
+        if rc < 0 { fail_msg("mdns_discovery_poll failed"); }
+        sleep_ms(5);
+    }
+    if disc.announces_sent < 2 { fail_msg("mdns probe auto-reply did not fire"); }
+    print("GOOSE_MDNS_ANNOUNCE_OK\n");
+    flush_stdout();
+}
+
+fn match_mdns_discovered_peer(
+    evs:       const il::MdnsDiscoveryEvent[..16]&,
+    peer_id:   const ib::EndpointId&,
+    quic_port: u16,
+) -> bool {
+    for &ev in evs {
+        if ev.kind == il::MdnsEventKind.Discovered &&
+            core::ct_eq_bytes(ev.endpoint_id.bytes[..], peer_id.bytes[..]) &&
+            ev.quic_port == quic_port {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn run_mdns_discover_mode(args: const PeerArgs&) {
+    let sk, ok_sk = build_secret_key(args.seed_hex[..]);
+    if !ok_sk { fail_msg("invalid --seed-hex"); }
+    var peer_id = ib::EndpointId { .. };
+    if !parse_peer_id_hex(args.peer_id_hex[..], peer_id) { fail_msg("invalid --peer-id-hex"); }
+
+    var cfg = il::MdnsConfig {
+        local_id:  ib::secret_key_public(sk),
+        advertise: false,
+        bind_ip:   "127.0.0.1",
+        bind_port: 0,
+        ..
+    };
+    var disc = il::MdnsDiscovery { .. };
+    if !il::mdns_discovery_open(cfg, disc) { fail_msg("mdns_discovery_open failed"); }
+    defer il::mdns_discovery_close(disc);
+    print("READY udp_port=", disc.bound_port, "\n");
+    flush_stdout();
+
+    var evs: il::MdnsDiscoveryEvent[..16] = [];
+    var found = false;
+    let deadline_ns = clock_ns() + args.timeout_ms * 1000000;
+    while clock_ns() < deadline_ns && !found {
+        let rc = il::mdns_discovery_poll(disc, evs, clock_ns());
+        if rc < 0 { fail_msg("mdns_discovery_poll failed"); }
+        if match_mdns_discovered_peer(evs, peer_id, args.quic_port) { found = true; }
+        sleep_ms(5);
+    }
+    var rec = il::MdnsPeerRecord { .. };
+    if !found || !il::mdns_discovery_lookup(disc, peer_id, rec, clock_ns()) ||
+        rec.quic_port != args.quic_port || rec.info.addrs.len == 0 {
+        fail_msg("mdns discovery verification failed");
+    }
+    print("GOOSE_MDNS_DISCOVER_OK\n");
+    flush_stdout();
+}
+
+fn dispatch_peer_mode_extra(parsed: const PeerArgs&) -> bool {
+    if parsed.mode[..] == "dgram-server" {
+        run_dgram_server_mode(parsed);
+        return true;
+    }
+    if parsed.mode[..] == "dgram-client" {
+        run_dgram_client_mode(parsed);
+        return true;
+    }
+    if parsed.mode[..] == "mp-server" {
+        run_mp_server_mode(parsed);
+        return true;
+    }
+    if parsed.mode[..] == "mp-client" {
+        run_mp_client_mode(parsed);
+        return true;
+    }
+    if parsed.mode[..] == "mdns-announce" {
+        run_mdns_announce_mode(parsed);
+        return true;
+    }
+    if parsed.mode[..] == "mdns-discover" {
+        run_mdns_discover_mode(parsed);
+        return true;
+    }
+    if parsed.mode[..] == "quic-dial" {
+        run_dial_mode(parsed, false);
+        return true;
+    }
+    if parsed.mode[..] == "pkarr-dial" {
+        run_dial_mode(parsed, true);
+        return true;
+    }
+    if parsed.mode[..] == "quic-accept" {
+        run_accept_mode(parsed, false);
+        return true;
+    }
+    if parsed.mode[..] == "pkarr-accept" {
+        run_accept_mode(parsed, true);
+        return true;
+    }
+    return false;
 }
 
 fn main() {
@@ -1445,15 +2068,7 @@ fn main() {
         run_irpc_server_mode(parsed);
     } else if parsed.mode[..] == "irpc-client" {
         run_irpc_client_mode(parsed);
-    } else if parsed.mode[..] == "quic-dial" {
-        run_dial_mode(parsed, false);
-    } else if parsed.mode[..] == "pkarr-dial" {
-        run_dial_mode(parsed, true);
-    } else if parsed.mode[..] == "quic-accept" {
-        run_accept_mode(parsed, false);
-    } else if parsed.mode[..] == "pkarr-accept" {
-        run_accept_mode(parsed, true);
-    } else {
+    } else if !dispatch_peer_mode_extra(parsed) {
         fail_msg("unknown --mode");
     }
 }
