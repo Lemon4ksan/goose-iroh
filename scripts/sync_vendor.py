@@ -20,6 +20,8 @@ from pathlib import Path
 
 VENDOR_REPOS: tuple[tuple[str, str], ...] = (
     ("vendor/iroh", "https://github.com/n0-computer/iroh.git"),
+    ("vendor/iroh-gossip", "https://github.com/n0-computer/iroh-gossip.git"),
+    ("vendor/iroh-blobs", "https://github.com/n0-computer/iroh-blobs.git"),
     ("vendor/irpc", "https://github.com/n0-computer/irpc.git"),
     ("vendor/noq", "https://github.com/n0-computer/noq.git"),
     ("vendor/net-tools", "https://github.com/n0-computer/net-tools.git"),
