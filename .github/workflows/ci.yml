@@ -139,7 +139,7 @@ jobs:
           fn main() {
               var id = iroh_base::EndpointId { .. };
               id.bytes[0] = 0xAB;
-              var host: u8[..64] = [];
+              var host: u8[..80] = [];
               assert(iroh_base::format_dns_domain(id, host));
               print("IROH_LIB_OK");
           }
@@ -150,9 +150,13 @@ jobs:
           rm -rf "$TMP_DIR"
 
   lit-verification:
-    name: Native Goose LIT verification
+    name: Native Goose LIT verification (shard ${{ matrix.shard }}/4)
     needs: changes
     if: needs.changes.outputs.lit == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -171,4 +175,4 @@ jobs:
         run: |
           goose check workspace.goose
           goose check --offline iroh.goose
-          python scripts/test_lit.py
+          python scripts/test_lit.py --shard "${{ matrix.shard }}/4"
