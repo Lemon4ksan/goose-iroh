@@ -4,8 +4,8 @@
 // Coverage-guided fuzz harness, libFuzzer-style mutation engine, and
 // protocol wire parser targets for `goose-iroh`.
 import std;
-import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import crypto from "SorinS/goose-crypto@v0.9.9";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import iroh from "..";
 
 namespace core = wing_core;

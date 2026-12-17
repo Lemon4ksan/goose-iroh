@@ -12,8 +12,8 @@ form the two-part rulebook for `goose-iroh`.
 ## Repository architecture and dependencies
 
 - [`iroh.goose`](file:///iroh.goose) (`namespace iroh;`): Umbrella library
-  package importing `crypto from "SorinS/goose-crypto@v0.9.8"` and
-  `wing from "github.com/Lemon4ksan/goose-wing@main"`.
+  package importing `crypto from "SorinS/goose-crypto@v0.9.9"` and
+  `wing from "github.com/Lemon4ksan/goose-wing@v0.4.0"`.
 - [`workspace.goose`](file:///workspace.goose): Workspace umbrella entry for
   `goose lsp` and offline repo-wide `goose check`.
 - Modules:

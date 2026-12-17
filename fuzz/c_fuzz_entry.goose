@@ -7,8 +7,8 @@
 //     -o .lit/cache/fuzz/lit_fuzz_entry.c fuzz/c_fuzz_entry.goose
 
 import std;
-import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import crypto from "SorinS/goose-crypto@v0.9.9";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import iroh from "..";
 import .iroh_fuzz;
 

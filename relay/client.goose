@@ -6,7 +6,7 @@
 namespace iroh_relay;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import base.endpoint_id;
 import .proto;
 import .handshake;
@@ -55,7 +55,7 @@ fn configure_relay_http_session(cfg: const RelayClientConfig&, sess: client::Ses
     sess.set_allow_loopback_ssrf(cfg.allow_loopback_ssrf);
     if cfg.custom_ca_der.len > 0 {
         sess.set_tls_use_system_roots(false);
-        guard tls::add_trust_anchor_cert_der(sess.trust_store, cfg.custom_ca_der[..]) else {
+        guard client::add_trust_anchor_cert_der(sess, cfg.custom_ca_der[..]) else {
             return false;
         }
     } else if cfg.allow_insecure_tls {

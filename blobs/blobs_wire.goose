@@ -5,7 +5,7 @@
 namespace iroh_blobs;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import relay.handshake;
 import .ticket;
 

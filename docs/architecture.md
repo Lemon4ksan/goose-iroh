@@ -16,7 +16,7 @@ non-P2P applications can reuse them:
   (`ADD_ADDRESS`, `REACH_OUT`, `REMOVE_ADDRESS`), and path probing.
 
 `goose-iroh` builds the P2P session orchestration on top of `wing`, imported as
-`wing from "github.com/Lemon4ksan/goose-wing@main"`:
+`wing from "github.com/Lemon4ksan/goose-wing@v0.4.0"`:
 
 - `base/`: `EndpointId` (32-byte Ed25519 key), `RelayUrl`, `EndpointAddr`, and
   lowercase base32hex `.iroh.invalid` DNS labels.

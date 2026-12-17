@@ -9,7 +9,7 @@ import base.endpoint_id;
 import relay.proto;
 import relay.client;
 import .relay_route;
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 
 namespace core = wing_core;
 namespace ib = iroh_base;

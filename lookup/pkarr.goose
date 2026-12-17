@@ -6,7 +6,7 @@
 namespace iroh_lookup;
 
 import std;
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import base.endpoint_id;
 import .attrs;
 
@@ -57,7 +57,7 @@ fn init_lookup_http_session(opts: const LookupTlsOpts&, sess: client::Session&) 
     sess.set_allow_loopback_ssrf(opts.allow_loopback_ssrf);
     if opts.custom_ca_der.len > 0 {
         sess.set_tls_use_system_roots(false);
-        guard tls::add_trust_anchor_cert_der(sess.trust_store, opts.custom_ca_der[..]) else {
+        guard client::add_trust_anchor_cert_der(sess, opts.custom_ca_der[..]) else {
             return false;
         }
     } else if opts.allow_insecure_tls {

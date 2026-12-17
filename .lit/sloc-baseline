@@ -1,14 +1,14 @@
 # goose-sloc baseline v1 bce_measured=0
-TOTAL 38 23503 17663 187619 1441 -1 0
+TOTAL 38 23503 17663 187613 1441 -1 0
 DIR . 2 39 39 189 6 0
 DIR apps 4 3699 2664 27988 95 0
 DIR base 1 305 266 2780 76 0
 DIR blobs 5 4007 3178 32434 265 0
 DIR endpoint 6 3331 2227 25247 160 0
-DIR lookup 7 2952 2410 24415 261 0
-DIR net_report 2 1218 855 9623 89 0
+DIR lookup 7 2952 2410 24413 261 0
+DIR net_report 2 1218 855 9621 89 0
 DIR protocol 6 5748 4361 47228 349 0
-DIR relay 5 2204 1663 17715 140 0
+DIR relay 5 2204 1663 17713 140 0
 FILE iroh.goose 34 34 166 3 100 -1 0
 FILE workspace.goose 5 5 23 3 100 -1 0
 FILE apps/iroh_agentd.goose 1178 925 9703 39 79 -1 0
@@ -31,10 +31,10 @@ FILE lookup/attrs.goose 425 414 3919 60 97 -1 0
 FILE lookup/dns.goose 78 58 641 7 74 -1 0
 FILE lookup/mdns.goose 1144 866 9102 79 76 -1 0
 FILE lookup/memory.goose 131 105 1090 14 80 -1 0
-FILE lookup/pkarr.goose 235 209 2011 27 89 -1 0
+FILE lookup/pkarr.goose 235 209 2009 27 89 -1 0
 FILE lookup/pkarr_http.goose 299 241 2528 22 81 -1 0
 FILE lookup/service_dir.goose 640 517 5124 52 81 -1 0
-FILE net_report/probe.goose 735 566 6161 67 77 -1 0
+FILE net_report/probe.goose 735 566 6159 67 77 -1 0
 FILE net_report/report.goose 483 289 3462 22 60 -1 0
 FILE protocol/agent_rpc.goose 1018 798 8176 68 78 -1 0
 FILE protocol/gossip.goose 678 458 5848 19 68 -1 0
@@ -42,7 +42,7 @@ FILE protocol/gossip_state.goose 1491 1150 13447 30 77 -1 0
 FILE protocol/gossip_wire.goose 817 737 6869 115 90 -1 0
 FILE protocol/irpc.goose 1461 1030 10886 100 70 -1 0
 FILE protocol/router.goose 283 188 2002 17 66 -1 0
-FILE relay/client.goose 265 180 1795 11 68 -1 0
+FILE relay/client.goose 265 180 1793 11 68 -1 0
 FILE relay/handshake.goose 295 302 2616 47 102 -1 0
 FILE relay/pool.goose 588 372 4574 20 63 -1 0
 FILE relay/proto.goose 438 329 3474 48 75 -1 0

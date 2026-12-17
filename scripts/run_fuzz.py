@@ -46,21 +46,14 @@ _SANCOV_METRIC_RE = re.compile(
 
 def find_wing_shim_dir() -> Path:
     goose_home = os.environ.get("GOOSE_HOME", "").strip()
-    candidates: list[Path] = []
+    roots: list[Path] = []
     if goose_home:
-        candidates.append(
-            Path(goose_home) / "pkg" / "github.com" / "Lemon4ksan" / "goose-wing" / "main" / "shim"
-        )
-    candidates.append(
-        Path.home()
-        / ".goose"
-        / "pkg"
-        / "github.com"
-        / "Lemon4ksan"
-        / "goose-wing"
-        / "main"
-        / "shim"
-    )
+        roots.append(Path(goose_home))
+    roots.append(Path.home() / ".goose")
+    candidates: list[Path] = []
+    for base in roots:
+        for ref in ("v0.4.0", "main"):
+            candidates.append(base / "pkg" / "github.com" / "Lemon4ksan" / "goose-wing" / ref / "shim")
     candidates.append(ROOT / "vendor" / "goose-wing" / "shim")
     for cand in candidates:
         if cand.is_dir():

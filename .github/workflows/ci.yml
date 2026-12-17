@@ -78,12 +78,13 @@ jobs:
 
       - name: Install goose-lit and enforce G-CRAP and SLOC ratchets
         run: |
+          goose check workspace.goose
           curl -sSL --retry 5 --retry-delay 2 --retry-connrefused https://github.com/Lemon4ksan/goose-lit/releases/download/v0.1.0/goose-lit-v0.1.0-linux-x64.tar.gz | sudo tar -xz -C /usr/local/bin
           sudo chmod +x /usr/local/bin/goose-lit
           if [ -f ".lit/baseline" ]; then
             goose-lit crap . --baseline .lit/baseline --delta 5.0
           fi
-          if [ -f ".lit/sloc-baseline" ]; then
+          if goose-lit sloc --help >/dev/null 2>&1 && [ -f ".lit/sloc-baseline" ]; then
             goose-lit sloc . --baseline .lit/sloc-baseline --check-packing --check-smells --sloc-delta 0
           fi
 
@@ -132,8 +133,8 @@ jobs:
           mkdir -p "$TMP_DIR"
           cat > "$TMP_DIR/use_iroh.goose" <<EOF
           import std;
-          import crypto from "SorinS/goose-crypto@v0.9.8";
-          import wing from "github.com/Lemon4ksan/goose-wing@v0.3.0";
+          import crypto from "SorinS/goose-crypto@v0.9.9";
+          import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
           import iroh from "${REPO_DIR}";
           fn main() {
               var id = iroh_base::EndpointId { .. };

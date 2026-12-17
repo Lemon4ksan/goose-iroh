@@ -6,7 +6,7 @@ namespace iroh_net_report;
 
 import std;
 import base.endpoint_id;
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 
 namespace client = wing_client;
 namespace core = wing_core;
@@ -144,7 +144,7 @@ fn configure_probe_session(cfg: const HttpProbeConfig&, sess: client::Session&) 
     sess.set_allow_loopback_ssrf(cfg.allow_loopback_ssrf);
     if cfg.custom_ca_der.len > 0 {
         sess.set_tls_use_system_roots(false);
-        guard tls::add_trust_anchor_cert_der(sess.trust_store, cfg.custom_ca_der[..]) else {
+        guard client::add_trust_anchor_cert_der(sess, cfg.custom_ca_der[..]) else {
             return false;
         }
     } else if cfg.allow_insecure_tls {

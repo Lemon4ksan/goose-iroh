@@ -6,7 +6,7 @@ namespace iroh_blobs;
 
 import std;
 import os;
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import base.endpoint_id;
 import .ticket;
 import .bao_stream;

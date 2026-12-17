@@ -12,7 +12,7 @@ import lookup.pkarr;
 import lookup.dns;
 import .relay_route;
 import .endpoint;
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 
 namespace ib = iroh_base;
 namespace il = iroh_lookup;

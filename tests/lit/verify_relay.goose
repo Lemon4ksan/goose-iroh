@@ -18,8 +18,8 @@
 
 import std;
 import os;
-import crypto from "SorinS/goose-crypto@v0.9.8";
-import wing from "github.com/Lemon4ksan/goose-wing@main";
+import crypto from "SorinS/goose-crypto@v0.9.9";
+import wing from "github.com/Lemon4ksan/goose-wing@v0.4.0";
 import iroh from "../..";
 
 namespace client = wing_client;
@@ -682,7 +682,7 @@ fn verify_https_get_contains(
     sess.tls_backend = tls::TlsBackendKind.PureGoose;
     sess.set_allow_loopback_ssrf(true);
     sess.set_tls_use_system_roots(false);
-    assert(tls::add_trust_anchor_cert_der(sess.trust_store, cert_der));
+    assert(client::add_trust_anchor_cert_der(sess, cert_der));
     let resp, err = sess.get(url_str);
     assert(http::ok(err) && resp.status_code == 200);
     assert(core::contains(resp.body[..], needle));

@@ -34,8 +34,8 @@ protocol primitives:
   `/iroh-agent/1` streaming RPC, HyParView + Plumtree gossip, and disk-to-disk
   BLAKE3/Bao blob transfer.
 
-`goose-iroh` tracks `wing from "github.com/Lemon4ksan/goose-wing@main"` and
-`crypto from "SorinS/goose-crypto@v0.9.8"`.
+`goose-iroh` tracks `wing from "github.com/Lemon4ksan/goose-wing@v0.4.0"` and
+`crypto from "SorinS/goose-crypto@v0.9.9"`.
 
 ## Module overview
 
